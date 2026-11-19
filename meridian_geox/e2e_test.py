@@ -15,8 +15,10 @@
 """End-to-end tests for GeoX design and analysis."""
 
 import datetime
+import math
 import os
 from absl.testing import absltest
+import meridian_geox
 from meridian_geox import analysis
 from meridian_geox import api
 from meridian_geox import design
@@ -395,6 +397,102 @@ class SingleCellE2ETest(absltest.TestCase):
     self.assertLessEqual(metrics.lift.p_value, 1.0)
     self.assertIsNotNone(metrics.percent_lift.point_estimate)
 
+  def test_single_cell_weekly_design_and_analysis(self):
+    dates = pd.date_range('2023-01-01', periods=20, freq='7D')
+    geos = [f'G{i}' for i in range(1, 21)]
+    rows = []
+    for week_index, date in enumerate(dates):
+      for geo_index, geo in enumerate(geos):
+        scale = 1.0 + 0.05 * geo_index
+        noise = math.sin(1.7 * geo_index + 2.3 * week_index)
+        conversions = (
+            scale * (200.0 + 15.0 * (week_index % 4) + 3.0 * week_index)
+            + 2.0 * noise
+        )
+        spend = (
+            scale * (40.0 + 3.0 * (week_index % 4) + 0.5 * week_index)
+            + 0.4 * noise
+        )
+        rows.append({
+            'date': date,
+            'location': geo,
+            'conversions': conversions,
+            'spend': spend,
+        })
+    full_data = pd.DataFrame(rows)
+    design_data = full_data[full_data['date'] < dates[16]].copy()
+
+    design_config = api.DesignConfig(
+        experiment_duration=datetime.timedelta(weeks=4),
+        time_granularity=meridian_geox.TimeGranularity.WEEKLY,
+        experiment_types=api.ExperimentType.HOLDBACK,
+        methodology=api.Methodology.TBR,
+        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        cost_per_incremental_conversion=1.0,
+        cell_count=1,
+        design_output_count=3,
+        n_candidates=200,
+        n_ranked_candidates=20,
+    )
+    constraints = api.Constraints(
+        budget_constraint=api.Budget(budget=500000.0),
+        max_conversions_percent=0.4,
+    )
+    design_set = design.run_design(design_data, design_config, constraints)
+    self.assertNotEmpty(design_set.designs)
+
+    design_id = design_set.design_metrics.design_id.iloc[0]
+    selected_design = design_set.designs[design_id]
+    self.assertIsNotNone(selected_design.quality_check_result)
+    assert selected_design.quality_check_result is not None
+    self.assertTrue(selected_design.quality_check_result.quality_metrics.empty)
+
+    loaded_design = api.Design.load_from_json(selected_design.export_to_json())
+    self.assertIsNotNone(loaded_design.design_config)
+    assert loaded_design.design_config is not None
+    self.assertEqual(
+        loaded_design.design_config.time_granularity,
+        meridian_geox.TimeGranularity.WEEKLY,
+    )
+
+    treated_geos = loaded_design.designs['cell_1'].treatment_geos
+    control_geos = loaded_design.control_geos
+    analysis_data = full_data.copy()
+    is_test_treated = (analysis_data['date'] >= dates[16]) & (
+        analysis_data['location'].isin(treated_geos)
+    )
+    is_test_control = (analysis_data['date'] >= dates[16]) & (
+        analysis_data['location'].isin(control_geos)
+    )
+    analysis_data.loc[is_test_treated, 'conversions'] += 50.0
+    analysis_data.loc[is_test_control, 'spend'] = 0.0
+
+    analysis_config = api.AnalysisConfig(
+        design=loaded_design,
+        analysis_start_date=dates[16],
+        analysis_end_date=dates[19],
+        n_placebo_candidates=200,
+        n_top_placebos=50,
+    )
+    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    self.assertIsNotNone(analysis_result.quality_check_result)
+    assert analysis_result.quality_check_result is not None
+    self.assertTrue(analysis_result.quality_check_result.quality_metrics.empty)
+    self.assertIn('cell_1', analysis_result.results)
+    metrics = analysis_result.results['cell_1']
+    self.assertGreater(metrics.lift.point_estimate, 0.0)
+    self.assertTrue(math.isfinite(metrics.lift.lower_bound))
+    self.assertTrue(math.isfinite(metrics.lift.upper_bound))
+    self.assertTrue(math.isfinite(metrics.lift.standard_deviation))
+    self.assertGreaterEqual(metrics.lift.p_value, 0.0)
+    self.assertLessEqual(metrics.lift.p_value, 1.0)
+    self.assertIsNotNone(metrics.icpd)
+    assert metrics.icpd is not None
+    self.assertTrue(math.isfinite(metrics.icpd.point_estimate))
+    self.assertGreater(metrics.icpd.point_estimate, 0.0)
+    self.assertLen(metrics.counterfactual_conversions, 20)
+    self.assertLen(metrics.cumulative_lift, 4)
+
 
 class MulticellE2ETest(absltest.TestCase):
 
@@ -502,6 +600,119 @@ class MulticellE2ETest(absltest.TestCase):
       self.assertGreaterEqual(metrics.lift.p_value, 0.0)
       self.assertLessEqual(metrics.lift.p_value, 1.0)
       self.assertIsNotNone(metrics.percent_lift.point_estimate)
+
+  def test_multicell_weekly_design_and_analysis(self):
+    dates = pd.date_range('2023-01-01', periods=20, freq='7D')
+    geos = [f'G{i}' for i in range(1, 25)]
+    rows = []
+    for week_index, date in enumerate(dates):
+      for geo_index, geo in enumerate(geos):
+        scale = 1.0 + 0.04 * geo_index
+        noise = math.sin(1.7 * geo_index + 2.3 * week_index)
+        conversions = (
+            scale * (300.0 + 20.0 * (week_index % 4) + 4.0 * week_index)
+            + 2.0 * noise
+        )
+        spend_cell_1 = (
+            scale * (50.0 + 4.0 * (week_index % 4) + 0.8 * week_index)
+            + 0.4 * noise
+        )
+        spend_cell_2 = (
+            scale * (60.0 + 5.0 * (week_index % 4) + 1.0 * week_index)
+            + 0.5 * noise
+        )
+        rows.append({
+            'date': date,
+            'location': geo,
+            'conversions': conversions,
+            'spend_cell_1': spend_cell_1,
+            'spend_cell_2': spend_cell_2,
+        })
+    full_data = pd.DataFrame(rows)
+    design_data = full_data[full_data['date'] < dates[16]].copy()
+
+    design_config = api.DesignConfig(
+        experiment_duration=datetime.timedelta(weeks=4),
+        experiment_types={
+            'cell_1': api.ExperimentType.GO_DARK,
+            'cell_2': api.ExperimentType.HEAVY_UP,
+        },
+        methodology=api.Methodology.TBR,
+        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        cell_count=2,
+        design_output_count=3,
+        n_candidates=200,
+        n_ranked_candidates=20,
+        time_granularity=meridian_geox.TimeGranularity.WEEKLY,
+    )
+    constraints = api.Constraints(
+        budget_constraint={
+            'cell_1': api.Budget(budget_pct=-1.0),
+            'cell_2': api.Budget(budget_pct=1.0),
+        },
+        max_conversions_percent=0.3,
+    )
+    design_set = design.run_design(design_data, design_config, constraints)
+    self.assertNotEmpty(design_set.designs)
+
+    design_id = design_set.design_metrics.design_id.iloc[0]
+    selected_design = design_set.designs[design_id]
+    self.assertIsNotNone(selected_design.quality_check_result)
+    assert selected_design.quality_check_result is not None
+    self.assertTrue(selected_design.quality_check_result.quality_metrics.empty)
+
+    loaded_design = api.Design.load_from_json(selected_design.export_to_json())
+    self.assertIsNotNone(loaded_design.design_config)
+    assert loaded_design.design_config is not None
+    self.assertEqual(
+        loaded_design.design_config.time_granularity,
+        meridian_geox.TimeGranularity.WEEKLY,
+    )
+
+    analysis_data = full_data.copy()
+    is_test = analysis_data['date'] >= dates[16]
+    cell_1_geos = loaded_design.designs['cell_1'].treatment_geos
+    cell_2_geos = loaded_design.designs['cell_2'].treatment_geos
+    analysis_data.loc[
+        is_test & analysis_data['location'].isin(cell_1_geos), 'spend_cell_1'
+    ] = 0.0
+    analysis_data.loc[
+        is_test & analysis_data['location'].isin(cell_1_geos), 'conversions'
+    ] -= 50.0
+    analysis_data.loc[
+        is_test & analysis_data['location'].isin(cell_2_geos), 'spend_cell_2'
+    ] *= 2.0
+    analysis_data.loc[
+        is_test & analysis_data['location'].isin(cell_2_geos), 'conversions'
+    ] += 60.0
+
+    analysis_config = api.AnalysisConfig(
+        design=loaded_design,
+        analysis_start_date=dates[16],
+        analysis_end_date=dates[19],
+        n_placebo_candidates=200,
+        n_top_placebos=50,
+    )
+    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    self.assertIsNotNone(analysis_result.quality_check_result)
+    assert analysis_result.quality_check_result is not None
+    self.assertTrue(analysis_result.quality_check_result.quality_metrics.empty)
+    self.assertIn('cell_1', analysis_result.results)
+    self.assertIn('cell_2', analysis_result.results)
+    for cell_key in ['cell_1', 'cell_2']:
+      cell_metrics = analysis_result.results[cell_key]
+      self.assertGreater(cell_metrics.lift.point_estimate, 0.0)
+      self.assertTrue(math.isfinite(cell_metrics.lift.lower_bound))
+      self.assertTrue(math.isfinite(cell_metrics.lift.upper_bound))
+      self.assertTrue(math.isfinite(cell_metrics.lift.standard_deviation))
+      self.assertGreaterEqual(cell_metrics.lift.p_value, 0.0)
+      self.assertLessEqual(cell_metrics.lift.p_value, 1.0)
+      self.assertIsNotNone(cell_metrics.icpd)
+      assert cell_metrics.icpd is not None
+      self.assertTrue(math.isfinite(cell_metrics.icpd.point_estimate))
+      self.assertGreater(cell_metrics.icpd.point_estimate, 0.0)
+      self.assertLen(cell_metrics.counterfactual_conversions, 20)
+      self.assertLen(cell_metrics.cumulative_lift, 4)
 
 
 if __name__ == '__main__':
