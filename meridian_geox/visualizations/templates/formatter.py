@@ -12,15 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Specs for the GeoX design and analysis HTML reports.
+"""Specs and HTML rendering for the GeoX design and analysis reports.
 
 Each card is described by a `CardSpec` and a list of block specs. Block specs
-can be limited to one report view (`report_view`).
+can be limited to one report view (`report_view`). `create_card_html` renders
+a card through the Jinja templates next to this module and
+`create_summary_html` wraps the cards in the page.
 """
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+import os
 from typing import Any, Literal
+
+import jinja2
+import markupsafe
 
 # Executive view hides blocks shown only in the Full report
 # (report_view='full_only').
@@ -120,3 +126,153 @@ class ChipSpec:
 
   label: str
   value: str
+
+
+Spec = StatsSectionSpec | CustomBlockSpec
+
+_TEMPLATES = {
+    StatsSectionSpec: 'stats_section.html.jinja',
+}
+
+_template_loader = jinja2.FileSystemLoader(
+    os.path.abspath(os.path.dirname(__file__))
+)
+
+
+def create_template_env() -> jinja2.Environment:
+  """Creates a Jinja2 template environment for one report page."""
+  env = jinja2.Environment(
+      loader=_template_loader,
+      autoescape=jinja2.select_autoescape(
+          enabled_extensions=('html', 'htm', 'xml', 'jinja')
+      ),
+      trim_blocks=True,
+      lstrip_blocks=True,
+      undefined=jinja2.StrictUndefined,
+  )
+  return env
+
+
+def create_summary_html(
+    template_env: jinja2.Environment,
+    title: str,
+    cards: Sequence[str],
+    *,
+    subtitle: str,
+    chips: Sequence[ChipSpec],
+) -> str:
+  """Creates the HTML for the summary page.
+
+  Args:
+    template_env: The environment the cards were rendered with.
+    title: Page title.
+    cards: Card HTML snippets from `create_card_html`.
+    subtitle: Line under the title.
+    chips: Header chips.
+
+  Returns:
+    A self-contained HTML page.
+  """
+  return template_env.get_template('summary.html.jinja').render(
+      title=title,
+      cards=[markupsafe.Markup(card) for card in cards],
+      subtitle=subtitle,
+      chips=chips,
+  )
+
+
+def create_card_html(
+    template_env: jinja2.Environment,
+    card_spec: CardSpec,
+    specs: Sequence[Spec | None] | None = None,
+) -> str:
+  """Creates a card's HTML from its card spec and the blocks inside it.
+
+  Args:
+    template_env: The page's template environment.
+    card_spec: The card.
+    specs: Blocks shown in order, any `Spec` type; None entries are
+      skipped.
+
+  Returns:
+    The card HTML.
+  """
+  card_params: dict[str, Any] = dataclasses.asdict(card_spec)
+  blocks = [spec for spec in specs or () if spec is not None]
+  card_params['blocks'] = (
+      [_create_spec_html(template_env, b) for b in blocks] if blocks else None
+  )
+  return template_env.get_template('card.html.jinja').render(card_params)
+
+
+def _create_stats_htmls(
+    template_env: jinja2.Environment, specs: Sequence[StatsSpec]
+) -> Sequence[str]:
+  """Creates a list of stats HTML snippets given a list of stats specs."""
+  return [
+      markupsafe.Markup(
+          template_env.get_template('stats.html.jinja').render(
+              dataclasses.asdict(spec)
+          )
+      )
+      for spec in specs
+  ]
+
+
+def _create_spec_html(template_env: jinja2.Environment, spec: Spec) -> str:
+  """Renders one spec through its template."""
+  if isinstance(spec, CustomBlockSpec):
+    return markupsafe.Markup(
+        template_env.get_template(spec.template).render(
+            **spec.params, report_view=spec.report_view,
+        )
+    )
+  template = template_env.get_template(_TEMPLATES[type(spec)])
+  params: dict[str, Any] = {
+      field.name: getattr(spec, field.name)
+      for field in dataclasses.fields(spec)
+  }
+  if isinstance(spec, StatsSectionSpec):
+    params['stats'] = _create_stats_htmls(template_env, spec.stats)
+  return markupsafe.Markup(template.render(params))
+
+
+def iframe(html: str, height: int = 1100) -> str:
+  """Wraps a full report page in an `<iframe srcdoc>` for notebook display.
+
+  Notebook frontends (Colab, Cider, Jupyter) drop the `<html>`/`<body>` tags of
+  displayed HTML and may not run its scripts, which breaks charts, candidate
+  selection and the Executive/Full toggle. Inside an iframe the page keeps its
+  own document, exactly as when the saved file is opened in a browser.
+
+  Args:
+    html: The full report HTML.
+    height: Frame height in pixels; the report scrolls inside the frame.
+
+  Returns:
+    An HTML fragment holding the iframe.
+  """
+  if height <= 0:
+    raise ValueError(f'height must be positive, got {height}.')
+  # str() first: escape() returns Markup input unchanged, which would end the
+  # srcdoc attribute at the page's first quote.
+  # Sandboxed so the report's scripts, downloads and popups work, but without
+  # allow-same-origin it cannot reach the notebook page.
+  return (
+      f'<iframe srcdoc="{markupsafe.escape(str(html))}" sandbox="allow-scripts'
+      ' allow-downloads allow-popups allow-modals'
+      ' allow-popups-to-escape-sandbox"'
+      f' style="width:100%;height:{int(height)}px;border:0" '
+      'title="Meridian GeoX report"></iframe>'
+  )
+
+
+def write_html(html: str, filename: str, filepath: str) -> str:
+  """Writes `html` to `<filepath>/<filename>` and returns the local path."""
+  if not filename:
+    raise ValueError('filename must be non-empty.')
+  os.makedirs(filepath or '.', exist_ok=True)
+  path = os.path.join(filepath or '.', filename)
+  with open(path, 'w', encoding='utf-8') as f:
+    f.write(html)
+  return path
