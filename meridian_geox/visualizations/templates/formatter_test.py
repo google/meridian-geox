@@ -19,6 +19,7 @@ import json
 import os
 import re
 import tempfile
+import types
 from typing import Any
 
 from absl.testing import absltest
@@ -97,6 +98,24 @@ class SafetyTest(absltest.TestCase):
         't': (1.5, float('inf')),
     })
     self.assertEqual(json.loads(text), {'n': 2, 'nan': None, 't': [1.5, None]})
+
+  def test_callout_and_text_reject_non_http_links(self):
+    with self.assertRaises(ValueError):
+      formatter.CalloutSpec('x', links=[('Bad', 'javascript:alert(1)')])
+    with self.assertRaises(ValueError):
+      formatter.TextSpec('x', links=[('Bad', 'javascript:alert(1)')])
+
+
+class SpecTest(absltest.TestCase):
+
+  def test_defaults(self):
+    callout = formatter.CalloutSpec(
+        'x', links=[('Docs', 'https://example.com')]
+    )
+    self.assertEqual(callout.tone, 'info')
+    self.assertEqual(callout.report_view, 'all_views')
+    self.assertIsNone(callout.candidate)
+    self.assertEqual(list(callout.links), [('Docs', 'https://example.com')])
 
 
 class PageTest(absltest.TestCase):
@@ -180,13 +199,14 @@ class PageTest(absltest.TestCase):
     analyst = formatter.StatsSectionSpec(
         [formatter.StatsSpec('Analyst only', 'x')], report_view='full_only'
     )
+    note = formatter.CalloutSpec('Inspecting Option 2', candidate='d2')
     card = formatter.create_card_html(
         env,
         formatter.CardSpec(
             'recommended', 'Recommended design', report_view='full_only',
             cue='Select one',
         ),
-        [banner, None, tiles, analyst],
+        [banner, None, tiles, note, analyst],
     )
     for text in ('Option 1', 'Detects 1.3%.', 'href="https://example.com/doc"',
                  '<card id="recommended" data-report-view="full_only">',
@@ -194,6 +214,7 @@ class PageTest(absltest.TestCase):
                  '<stats-section data-report-view="full_only">',
                  '<stats class="geox-tone-success">', 'Feasibility',
                  'High chance', '99% chance', '<card-cue>Select one</card-cue>',
+                 'Inspecting Option 2', 'data-candidate="d1"',
                  'class="geox-banner geox-banner-warn"',
                  '<stats-note>90% CI 1.1% to 1.5%</stats-note>'):
       self.assertIn(text, card)
@@ -479,11 +500,23 @@ class CreateSummaryHtmlTest(absltest.TestCase):
 
 class SpecValidationTest(absltest.TestCase):
 
+  def test_callout_links_are_stored_as_tuple(self):
+    links = [('Docs', 'https://example.com')]
+    spec = formatter.CalloutSpec('x', links=links)
+    links.append(('More', 'https://example.org'))
+    self.assertEqual(spec.links, (('Docs', 'https://example.com'),))
+
   def test_template_params_reject_reserved_keys(self):
     for key in ('report_view', 'candidate'):
       with self.assertRaisesRegex(ValueError, key):
         formatter.CustomBlockSpec('x.html.jinja', {key: 'y'})
     formatter.CustomBlockSpec('x.html.jinja', {'name': 'y'})
+
+  def test_callout_and_stats_reject_unsupported_tones(self):
+    with self.assertRaisesRegex(ValueError, 'Unsupported Callout tone'):
+      formatter.CalloutSpec('x', tone='warn')  # type: ignore[arg-type]
+    with self.assertRaisesRegex(ValueError, 'Unsupported Stats tone'):
+      formatter.StatsSpec('Title', '10', tone='fail')  # type: ignore[arg-type]
 
 
 class DefaultCandidateTest(absltest.TestCase):
@@ -515,6 +548,90 @@ class DefaultCandidateTest(absltest.TestCase):
         r'\u003c/script\u003e";',
         html,
     )
+
+
+class TextAndSectionTest(absltest.TestCase):
+
+  def test_text_callout_and_section_render(self):
+    html = _render([
+        formatter.TextSpec('Plain.'),
+        formatter.TextSpec(
+            'Note.', detail=True, links=(('Docs', 'https://example.com/d'),)
+        ),
+        formatter.CalloutSpec(
+            'Careful',
+            title='Note',
+            tone='warning',
+            links=(
+                ('One', 'https://example.com/1'),
+                ('Two', 'https://example.com/2'),
+            ),
+        ),
+        formatter.SectionSpec(
+            title='Checks',
+            checks=[
+                {'status': 'pass', 'text': 'Fit OK', 'detail': '0.9'},
+                formatter.CheckSpec('info', 'Nominal'),
+                types.SimpleNamespace(
+                    status='warn', text='Short window', detail='10d'
+                ),
+            ],
+            paragraphs=[
+                {'label': 'Note', 'text': 'Body'},
+                formatter.ParagraphSpec('y = a + bx'),
+                types.SimpleNamespace(text='Extra note'),
+            ],
+            css_class='geox-equation',
+        ),
+        formatter.SectionSpec(title='Title only'),
+    ])
+    self.assertIn('<p data-report-view="all_views">Plain.</p>', html)
+    self.assertIn(
+        '<p class="geox-detail">Note. <a href="https://example.com/d"', html
+    )
+    self.assertIn('geox-callout geox-tone-warning', html)
+    self.assertIn('One</a> · <a href="https://example.com/2"', html)
+    self.assertIn('Fit OK', html)
+    self.assertIn('Nominal', html)
+    self.assertIn('Short window', html)
+    self.assertIn('(10d)', html)
+    self.assertIn('<strong>Note</strong>: Body', html)
+    self.assertIn('<p class="geox-equation">y = a + bx</p>', html)
+    self.assertIn('<p class="geox-equation">Extra note</p>', html)
+    self.assertIn('<h3>Title only</h3>', html)
+    self.assertIn(
+        '.geox-detail { color: var(--geox-muted); font-size: 13px; }', html
+    )
+
+  def test_section_freezes_and_validates_entries(self):
+    raw_check = {'status': 'pass', 'text': 'Fit OK'}
+    checks = [raw_check]
+    raw_para = {'text': 'Details'}
+    paragraphs = [raw_para]
+    spec = formatter.SectionSpec(checks=checks, paragraphs=paragraphs)
+
+    raw_check['status'] = 'bogus'
+    checks.append({'status': 'fail', 'text': 'Extra'})
+    raw_para['text'] = 'Changed'
+    paragraphs.append({'text': 'More'})
+
+    self.assertEqual(
+        spec.checks, (formatter.CheckSpec(status='pass', text='Fit OK'),)
+    )
+    self.assertEqual(
+        spec.paragraphs, (formatter.ParagraphSpec(text='Details'),)
+    )
+
+    with self.assertRaisesRegex(ValueError, 'Unsupported check status'):
+      formatter.SectionSpec(checks=[{'status': 'warning', 'text': 'Bad'}])
+    with self.assertRaisesRegex(ValueError, 'Check text'):
+      formatter.SectionSpec(checks=[{'status': 'pass'}])
+    with self.assertRaisesRegex(ValueError, 'Paragraph text'):
+      formatter.SectionSpec(paragraphs=[{'label': 'Note'}])
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      formatter.SectionSpec(
+          checks={'status': 'pass', 'text': 'Single'}  # type: ignore[arg-type]
+      )
 
 
 if __name__ == '__main__':
