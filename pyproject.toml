@@ -71,4 +71,6 @@ build-backend = "flit_core.buildapi"
 exclude = [
   # Do not release tests files on PyPI
   "**/*_test.py",
+  # Synthetic objects for the report tests.
+  "**/report_test_utils.py",
 ]
