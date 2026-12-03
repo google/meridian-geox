@@ -20,13 +20,18 @@ can be limited to one report view (`report_view`) and to one design
 next to this module and `create_summary_html` wraps the cards in the page.
 """
 
+import base64
 from collections.abc import Mapping, Sequence
+import csv
 import dataclasses
 import hashlib
+import io
 import json
 import math
 import os
-from typing import Any, Literal
+import re
+import string
+from typing import Any, Literal, get_args
 
 import jinja2
 import markupsafe
@@ -34,7 +39,59 @@ import markupsafe
 # Executive view shows 'all_views' and 'executive_only'; Full report shows
 # 'all_views' and 'full_only'.
 ReportView = Literal['all_views', 'full_only', 'executive_only']
-Tone = Literal['neutral', 'success', 'warning', 'error']
+# Semantic status colour applied across stats tiles and callout boxes
+# (mapped to `geox-tone-<tone>` CSS classes).
+Tone = Literal['neutral', 'info', 'success', 'warning', 'error']
+CheckStatus = Literal['pass', 'warn', 'fail', 'info']
+DownloadMime = Literal['text/csv', 'text/plain', 'application/json']
+_CHECK_STATUSES = frozenset(('pass', 'warn', 'fail', 'info'))
+
+
+def _is_hex_color(value: Any) -> bool:
+  """Returns whether `value` is a CSS `#RGB` or `#RRGGBB` hex colour."""
+  return (
+      isinstance(value, str)
+      and value.startswith('#')
+      and len(value) in (4, 7)
+      and all(ch in string.hexdigits for ch in value[1:])
+  )
+
+
+def _sequence_tuple(items: Sequence[Any], owner: str) -> tuple[Any, ...]:
+  """Converts a sequence to a tuple, rejecting strings, bytes, and mappings."""
+  if isinstance(items, (str, bytes, Mapping)):
+    raise TypeError(
+        f'{owner} must be a sequence of items, not {type(items).__name__}.'
+    )
+  return tuple(items)
+
+
+def _typed_tuple(
+    items: Sequence[Any], item_type: type[Any], owner: str
+) -> tuple[Any, ...]:
+  """Normalizes `items` to a tuple and checks each entry's type."""
+  normalized = _sequence_tuple(items, owner)
+  if not all(isinstance(item, item_type) for item in normalized):
+    raise TypeError(f'{owner} entries must be {item_type.__name__} instances.')
+  return normalized
+
+
+def _field_value(item: Any, name: str) -> Any:
+  """Reads key or attribute `name` from a mapping or object."""
+  return (
+      item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+  )
+
+
+def _validate_http_links(
+    links: Sequence[tuple[str, str]], owner: str
+) -> tuple[tuple[str, str], ...]:
+  """Normalizes links to a tuple and rejects non-HTTP(S) URLs."""
+  normalized = tuple(links)
+  for _, url in normalized:
+    if not url.startswith(('https://', 'http://')):
+      raise ValueError(f'{owner} links must be http(s) URLs, got {url!r}.')
+  return normalized
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -99,6 +156,71 @@ class ChartSpec(_Scoped):
 
 
 @dataclasses.dataclass(frozen=True)
+class TableSpec(_Scoped):
+  """A table, optionally with selectable rows.
+
+  Attributes:
+    column_headers: Header of each column.
+    row_values: Cell texts, one sequence per row.
+    title: Optional table title.
+    id: Optional element ID.
+    description: Text shown with the table.
+    errors: Error messages shown with the table.
+    warnings: Warnings shown with the table.
+    infos: Notes shown with the table.
+    row_ids: Design ID per row; with `selectable`, clicking a row selects it.
+    selectable: Whether clicking a row selects its design.
+    row_tones: Optional per-row tone used to tint the status (last) cell.
+    collapsed_summary: If set, the rows are collapsed behind a toggle with this
+      label.
+  """
+
+  column_headers: Sequence[str]
+  row_values: Sequence[Sequence[str]]
+  title: str = ''
+  id: str = ''
+  description: str | None = None
+  errors: Sequence[str] | None = None
+  warnings: Sequence[str] | None = None
+  infos: Sequence[str] | None = None
+  row_ids: Sequence[str] | None = None
+  selectable: bool = False
+  row_tones: Sequence[Tone] | None = None
+  collapsed_summary: str | None = None
+
+  def __post_init__(self):
+    headers = _sequence_tuple(self.column_headers, 'Table column_headers')
+    raw_rows = _sequence_tuple(self.row_values, 'Table row_values')
+    rows = tuple(
+        _sequence_tuple(row, 'Table row_values entries') for row in raw_rows
+    )
+    if any(len(row) != len(headers) for row in rows):
+      raise ValueError('Each row must match column_headers length.')
+    object.__setattr__(self, 'column_headers', headers)
+    object.__setattr__(self, 'row_values', rows)
+    for name in ('errors', 'warnings', 'infos', 'row_ids', 'row_tones'):
+      values = getattr(self, name)
+      if values is not None:
+        object.__setattr__(self, name, _sequence_tuple(values, f'Table {name}'))
+    for name in ('row_ids', 'row_tones'):
+      values = getattr(self, name)
+      if values is not None and len(values) != len(rows):
+        raise ValueError(f'{name} must have one entry per row.')
+    if self.row_tones is not None:
+      allowed_tones = get_args(Tone)
+      invalid_tones = [
+          tone for tone in self.row_tones if tone not in allowed_tones
+      ]
+      if invalid_tones:
+        raise ValueError(
+            f'Unsupported row_tones {invalid_tones!r}; expected values from'
+            f' {sorted(allowed_tones)}.'
+        )
+    if self.selectable and self.row_ids is None:
+      raise ValueError('Selectable tables need row_ids.')
+
+
+@dataclasses.dataclass(frozen=True)
 class StatsSpec:
   """One tile of a stats row.
 
@@ -130,11 +252,270 @@ class StatsSectionSpec(_Scoped):
 
 
 @dataclasses.dataclass(frozen=True)
+class CalloutSpec(_Scoped):
+  """A highlighted message box.
+
+  Attributes:
+    text: Message text.
+    title: Optional title.
+    tone: Colour tone of the box.
+    links: (label, url) pairs shown after the text, for example documentation.
+  """
+
+  text: str
+  title: str | None = None
+  tone: Tone = 'info'
+  links: Sequence[tuple[str, str]] = ()
+
+  def __post_init__(self):
+    object.__setattr__(
+        self, 'links', _validate_http_links(self.links, 'Callout')
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class TextSpec(_Scoped):
+  """A paragraph of plain text.
+
+  Attributes:
+    text: Paragraph text.
+    detail: Renders as a smaller, muted note instead of body text.
+    links: (label, url) documentation links shown after the text.
+  """
+
+  text: str
+  detail: bool = False
+  links: Sequence[tuple[str, str]] = ()
+
+  def __post_init__(self):
+    object.__setattr__(self, 'links', _validate_http_links(self.links, 'Text'))
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckSpec:
+  """One checklist entry in a `SectionSpec`.
+
+  Attributes:
+    status: Check outcome (`'pass'`, `'warn'`, `'fail'`, or `'info'`).
+    text: Checklist item text.
+    detail: Optional supporting detail shown in parentheses.
+  """
+
+  status: CheckStatus
+  text: str
+  detail: str | None = None
+
+  def __post_init__(self):
+    if self.status not in _CHECK_STATUSES:
+      raise ValueError(
+          f'Unsupported check status {self.status!r}; expected one of'
+          f' {sorted(_CHECK_STATUSES)}.'
+      )
+    if not isinstance(self.text, str):
+      raise ValueError(
+          f'Check text must be a string, got {type(self.text).__name__}.'
+      )
+
+
+@dataclasses.dataclass(frozen=True)
+class ParagraphSpec:
+  """One paragraph entry in a `SectionSpec`.
+
+  Attributes:
+    text: Paragraph body text.
+    label: Optional bold label prefix rendered before the paragraph text.
+  """
+
+  text: str
+  label: str | None = None
+
+  def __post_init__(self):
+    if not isinstance(self.text, str):
+      raise ValueError(
+          f'Paragraph text must be a string, got {type(self.text).__name__}.'
+      )
+
+
+def _as_check_spec(item: Any) -> CheckSpec:
+  """Normalizes a `CheckSpec`, mapping, or check object to `CheckSpec`."""
+  return CheckSpec(
+      status=_field_value(item, 'status'),
+      text=_field_value(item, 'text'),
+      detail=_field_value(item, 'detail'),
+  )
+
+
+def _as_paragraph_spec(item: Any) -> ParagraphSpec:
+  """Normalizes a `ParagraphSpec`, mapping, or object to `ParagraphSpec`."""
+  return ParagraphSpec(
+      text=_field_value(item, 'text'),
+      label=_field_value(item, 'label'),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class SectionSpec(_Scoped):
+  """A titled section containing checklist items and/or paragraphs.
+
+  Attributes:
+    title: Optional heading.
+    checks: Checklist entries (`CheckSpec`, mapping with `status`/`text` and
+      optional `detail`, or object with matching attributes).
+    paragraphs: Paragraph entries (`ParagraphSpec`, mapping with `text` and
+      optional `label`, or object with matching attributes).
+    css_class: Optional CSS class applied to rendered paragraphs.
+  """
+
+  title: str = ''
+  checks: Sequence[Any] = ()
+  paragraphs: Sequence[Any] = ()
+  css_class: str = ''
+
+  def __post_init__(self):
+    for field_name in ('checks', 'paragraphs'):
+      raw = getattr(self, field_name)
+      if isinstance(raw, (str, bytes, Mapping)):
+        raise TypeError(
+            f'Section {field_name} must be a sequence of items, not '
+            f'{type(raw).__name__}.'
+        )
+    object.__setattr__(
+        self, 'checks', tuple(_as_check_spec(c) for c in self.checks)
+    )
+    object.__setattr__(
+        self,
+        'paragraphs',
+        tuple(_as_paragraph_spec(p) for p in self.paragraphs),
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class Button:
+  """A button that downloads `payload` as `filename`.
+
+  Attributes:
+    label: Button text.
+    payload: Text to download, for example CSV.
+    filename: Download file name.
+    mime: MIME type of the download.
+  """
+
+  label: str
+  payload: str
+  filename: str = 'download.csv'
+  mime: DownloadMime = 'text/csv'
+
+  def __post_init__(self):
+    allowed_mimes = get_args(DownloadMime)
+    if self.mime not in allowed_mimes:
+      raise ValueError(
+          f'Button mime must be one of {sorted(allowed_mimes)}, '
+          f'got {self.mime!r}.'
+      )
+    allowed_exts = ('.csv', '.txt', '.json')
+    cleaned = self.filename.strip()
+    _, ext = os.path.splitext(cleaned.lower())
+    if (
+        '/' in self.filename
+        or '\\' in self.filename
+        or ext not in allowed_exts
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.filename)
+    ):
+      raise ValueError(
+          f'Button filename must be a safe {allowed_exts} file name, got '
+          f'{self.filename!r}.'
+      )
+    object.__setattr__(self, 'filename', cleaned)
+
+  @property
+  def href(self) -> str:
+    """Data URI that downloads the payload."""
+    encoded = base64.b64encode(self.payload.encode('utf-8')).decode('ascii')
+    return f'data:{self.mime};charset=utf-8;base64,{encoded}'
+
+
+@dataclasses.dataclass(frozen=True)
+class ButtonsSpec(_Scoped):
+  """A row of buttons.
+
+  Attributes:
+    buttons: Buttons of the row.
+  """
+
+  buttons: Sequence[Button]
+
+  def __post_init__(self):
+    object.__setattr__(
+        self, 'buttons', _typed_tuple(self.buttons, Button, 'ButtonsSpec')
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class LegendItem:
+  """One group entry in a map legend.
+
+  Attributes:
+    color: Validated CSS hex colour (`#RGB` or `#RRGGBB`).
+    title: Display title of the group.
+    count: Number of geos in the group.
+    share: Formatted conversion share.
+    names: Comma-separated sample geo names.
+  """
+
+  color: str
+  title: str
+  count: int
+  share: str
+  names: str
+
+  def __post_init__(self):
+    if not _is_hex_color(self.color):
+      raise ValueError(
+          'LegendItem color must be a hex colour (#RGB or #RRGGBB), got '
+          f'{self.color!r}.'
+      )
+
+
+@dataclasses.dataclass(frozen=True)
+class LegendSpec(_Scoped):
+  """A validated colour-swatch legend for geo assignments.
+
+  Attributes:
+    items: Legend entries to render.
+  """
+
+  items: Sequence[LegendItem]
+
+  def __post_init__(self):
+    object.__setattr__(
+        self, 'items', _typed_tuple(self.items, LegendItem, 'LegendSpec')
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class RowSpec(_Scoped):
+  """Lays out child specs side by side.
+
+  Attributes:
+    specs: Child specs, left to right; None entries are skipped.
+  """
+
+  specs: Sequence['Spec | None']
+
+  def __post_init__(self):
+    normalized = _sequence_tuple(self.specs, 'RowSpec specs')
+    for child in normalized:
+      if child is not None and not isinstance(child, Spec):
+        raise TypeError(
+            'RowSpec specs entries must be Spec instances or None, got '
+            f'{type(child).__name__}.'
+        )
+    object.__setattr__(self, 'specs', normalized)
+
+
+@dataclasses.dataclass(frozen=True)
 class CustomBlockSpec(_Scoped):
   """A one-off block rendered from a template next to this module with params.
-
-  For example the option banner, and in later cards the launch steps,
-  how-it-works and snippet blocks.
 
   Attributes:
     template: File name of the template.
@@ -165,11 +546,29 @@ class ChipSpec:
   value: str
 
 
-Spec = ChartSpec | StatsSectionSpec | CustomBlockSpec
+Spec = (
+    ChartSpec
+    | TableSpec
+    | StatsSectionSpec
+    | CalloutSpec
+    | TextSpec
+    | ButtonsSpec
+    | LegendSpec
+    | SectionSpec
+    | RowSpec
+    | CustomBlockSpec
+)
 
 _TEMPLATES = {
     ChartSpec: 'chart.html.jinja',
+    TableSpec: 'table.html.jinja',
     StatsSectionSpec: 'stats_section.html.jinja',
+    CalloutSpec: 'callout.html.jinja',
+    TextSpec: 'text.html.jinja',
+    ButtonsSpec: 'buttons.html.jinja',
+    LegendSpec: 'legend.html.jinja',
+    SectionSpec: 'section.html.jinja',
+    RowSpec: 'row.html.jinja',
 }
 
 _template_loader = jinja2.FileSystemLoader(
@@ -285,6 +684,12 @@ def _create_spec_html(
     params['id'] = page.register_chart(spec)
   elif isinstance(spec, StatsSectionSpec):
     params['stats'] = _create_stats_htmls(template_env, spec.stats)
+  elif isinstance(spec, RowSpec):
+    params['specs'] = [
+        _create_spec_html(template_env, page, child)
+        for child in spec.specs
+        if child is not None
+    ]
   return markupsafe.Markup(template.render(params))
 
 
@@ -371,6 +776,7 @@ class _ReportEnvironment(jinja2.Environment):
         undefined=jinja2.StrictUndefined,
     )
     self.page = _Page()
+    self.tests['hex_color'] = _is_hex_color
 
 
 def _report_env(template_env: jinja2.Environment) -> _ReportEnvironment:
@@ -378,6 +784,55 @@ def _report_env(template_env: jinja2.Environment) -> _ReportEnvironment:
   if not isinstance(template_env, _ReportEnvironment):
     raise ValueError('Use create_template_env() to create the environment.')
   return template_env
+
+
+# Numbers as the reports format them ('-$1,200', '-5.00%'), optionally with an
+# interval ('-1,000 [-1,658, -342]'); these stay unprefixed.
+_AMOUNT = r'-?[$€£¥₹]?(?:[1-9]\d{0,2}(?:,\d{3})+|\d+)(?:\.\d+)?%?'
+_FORMATTED = re.compile(rf'{_AMOUNT}( \[{_AMOUNT}, {_AMOUNT}\])?')
+# Characters that make spreadsheet apps evaluate a cell as a formula.
+_FORMULA_PREFIXES = ('=', '+', '-', '@', '\t', '\r', '\n')
+
+
+def _is_finite_number(text: str) -> bool:
+  """Returns whether `text` is a finite number without `+`, `_`, or padding."""
+  if text.startswith('+') or '_' in text or text != text.strip():
+    return False
+  try:
+    return math.isfinite(float(text))
+  except ValueError:
+    return False
+
+
+def without_formulas(value: Any) -> str:
+  """Neutralises spreadsheet formulas in a CSV cell value.
+
+  Numbers (including negative ones) are kept as they are.
+
+  Args:
+    value: The cell value.
+
+  Returns:
+    The value as text, prefixed with `'` if a spreadsheet would evaluate it.
+  """
+  text = '' if value is None else str(value)
+  if _is_finite_number(text) or _FORMATTED.fullmatch(text):
+    return text
+  if text.lstrip(' ').startswith(_FORMULA_PREFIXES) or text.lstrip().startswith(
+      _FORMULA_PREFIXES
+  ):
+    return "'" + text
+  return text
+
+
+def to_csv(rows: Sequence[Mapping[str, Any]], columns: Sequence[str]) -> str:
+  """Serialises rows to CSV text with formula neutralisation."""
+  buffer = io.StringIO()
+  writer = csv.writer(buffer, lineterminator='\n')
+  writer.writerow([without_formulas(c) for c in columns])
+  for row in rows:
+    writer.writerow([without_formulas(row.get(c)) for c in columns])
+  return buffer.getvalue()
 
 
 def json_for_script(value: Any) -> str:

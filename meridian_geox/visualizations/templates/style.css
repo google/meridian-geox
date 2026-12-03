@@ -88,6 +88,7 @@ card {
   padding: 16px 32px 28px;
 }
 card-title { display: block; margin: 0; color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif; font-size: 28px; line-height: 50px; font-weight: 400; }
+card h3 { color: var(--geox-text); font-family: 'Google Sans', sans-serif; font-size: 20px; font-weight: 400; margin: 16px 0 8px; }
 card-subtitle { display: block; margin: 4px 0 0; color: var(--geox-muted); }
 card-cue {
   display: inline-block;
@@ -98,16 +99,45 @@ card-cue {
   color: var(--geox-blue);
   font-size: 12px;
 }
+.geox-row { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 24px; }
+.geox-row > * { flex: 1 1 360px; min-width: 0; }
 stats-section { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 28px 40px; margin: 20px 0; }
 stats { display: block; min-width: 0; max-width: 280px; overflow-wrap: anywhere; }
 stats-title { display: block; color: var(--geox-text); font-size: 14px; font-weight: 500; line-height: 20px; letter-spacing: .25px; }
 stat { display: block; color: #3c4043; font-size: 32px; line-height: 40px; font-weight: 400; margin-top: 4px; }
 stats-note { display: block; color: var(--geox-muted); font-size: 12px; line-height: 16px; }
 stats-detail { display: block; color: var(--geox-muted); font-size: 15px; line-height: 20px; margin-top: 2px; }
+/* Semantic status colours (`Tone` in formatter.py) for stats tiles and callouts. */
+stats.geox-tone-info stat, stats.geox-tone-info stats-detail { color: #1967d2; }
 stats.geox-tone-success stat, stats.geox-tone-success stats-detail { color: var(--geox-green); }
 stats.geox-tone-warning stat, stats.geox-tone-warning stats-detail { color: var(--geox-yellow); }
 stats.geox-tone-error stat, stats.geox-tone-error stats-detail { color: var(--geox-red); }
-stats.geox-tone-success stats-detail, stats.geox-tone-warning stats-detail, stats.geox-tone-error stats-detail { font-size: 17px; font-weight: 500; }
+stats.geox-tone-info stats-detail, stats.geox-tone-success stats-detail, stats.geox-tone-warning stats-detail, stats.geox-tone-error stats-detail { font-size: 17px; font-weight: 500; }
+.geox-callout { background: #f8f9fa; border: 0; border-left: 4px solid var(--geox-muted); border-radius: 4px; margin: 16px 0; padding: 12px 18px; }
+.geox-callout.geox-tone-neutral { background: #eee; border-left: 0; border-radius: 0; font-size: 16px; line-height: 24px; padding: 22px 24px; }
+.geox-callout.geox-tone-info { background: #f8f9fa; border-left-color: #1967d2; }
+.geox-callout.geox-tone-success { background: var(--geox-green-light); border-left-color: var(--geox-green); }
+.geox-callout.geox-tone-warning { background: var(--geox-yellow-light); border-left-color: #f9ab00; }
+.geox-callout.geox-tone-error { background: var(--geox-red-light); border-left-color: var(--geox-red); }
+.geox-callout-title { color: var(--geox-text); font-weight: 500; margin-bottom: 2px; }
+chart-table { display: block; margin: 12px 0; }
+.chart-table-content { overflow-x: auto; }
+.chart-table-title { color: var(--geox-text); font-weight: 500; padding-bottom: 6px; }
+.chart-table-details summary { color: #1967d2; cursor: pointer; font: 500 13px/20px 'Google Sans', sans-serif; padding: 4px 0; }
+.chart-table-details[open] summary { margin-bottom: 6px; }
+.chart-table-description { color: var(--geox-muted); font-size: 13px; padding-top: 6px; }
+chart-table table { border-collapse: collapse; font-size: 13px; width: 100%; }
+chart-table th { border-bottom: 1px solid var(--geox-border); color: var(--geox-muted); font-weight: 500; padding: 6px 8px; text-align: left; }
+chart-table td { border-bottom: 1px solid #f1f3f4; padding: 6px 8px; }
+.geox-selectable tr[data-design-id] { cursor: pointer; }
+.geox-selectable tr[data-design-id]:not(.geox-selected):hover { background: #f1f3f4; }
+.geox-row-select { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; text-align: left; }
+.geox-row-select:focus-visible { border-radius: 2px; outline: 2px solid var(--geox-blue); outline-offset: 2px; }
+chart-table tr.geox-selected { background: var(--geox-blue-light); box-shadow: inset 3px 0 0 var(--geox-blue); }
+.geox-row-info td:last-child { color: #1967d2; }
+.geox-row-success td:last-child { color: var(--geox-green); }
+.geox-row-warning td:last-child { color: var(--geox-yellow); }
+.geox-row-error td:last-child { color: var(--geox-red); }
 chart { display: block; margin: 12px 0; position: relative; }
 card-blocks { display: block; }
 chart-tools { display: flex; font-size: 12px; gap: 12px; justify-content: flex-end; margin-top: 4px; }
@@ -150,11 +180,31 @@ chart-embed svg, chart-embed canvas { height: auto; max-width: 100%; }
 }
 .geox-simulator .vega-bind { align-items: center; display: flex; gap: 6px; }
 .geox-simulator .vega-bind-name { color: var(--geox-muted); font-size: 12px; }
+.geox-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
+.geox-button {
+  background: var(--geox-surface); border: 1px solid var(--geox-border); border-radius: 18px;
+  color: var(--geox-blue); cursor: pointer; display: inline-block; font: inherit;
+  font-weight: 500; padding: 6px 14px; text-decoration: none;
+}
+.geox-button:hover { background: var(--geox-blue-light); }
+.geox-button:focus-visible { outline: 2px solid var(--geox-blue); outline-offset: 2px; }
 .geox-takeaway { color: var(--geox-text); display: block; font-size: 14px; margin: 6px 0 0; }
 .geox-narrative { font-size: 15px; line-height: 22px; margin: 8px 0; }
+.geox-checks { list-style: none; margin: 8px 0; padding: 0; }
+.geox-checks li { display: flex; font-size: 13px; gap: 8px; padding: 3px 0; }
+.geox-checks .geox-icon { flex: none; font-weight: 700; text-align: center; width: 18px; }
+.geox-check-pass .geox-icon { color: var(--geox-green); }
+.geox-check-warn .geox-icon { color: var(--geox-yellow); }
+.geox-check-fail .geox-icon { color: var(--geox-red); }
+.geox-check-info .geox-icon { color: var(--geox-blue); }
+.geox-detail { color: var(--geox-muted); font-size: 13px; }
+.geox-equation { background: var(--geox-background); border-radius: 8px; font-size: 15px; margin: 8px 0; padding: 8px 12px; }
 .geox-banner { background: var(--geox-blue-light); border-left: 6px solid #1967d2; border-radius: 8px; padding: 18px 22px; margin: 8px 0 16px; font-size: 15px; line-height: 22px; }
 .geox-banner .geox-option-banner { margin-top: 4px; }
 .geox-banner-warn { background: var(--geox-yellow-light); border-left-color: var(--geox-yellow); }
+.geox-legend { border: 1px solid var(--geox-border); border-radius: 8px; font-size: 13px; list-style: none; margin: 8px 0; padding: 8px 12px; }
+.geox-legend li { display: flex; gap: 8px; margin: 4px 0; }
+.geox-dot { border-radius: 50%; flex: none; height: 12px; margin-top: 4px; width: 12px; }
 .geox-option-banner { color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif; font-size: 22px; line-height: 30px; margin: 0 0 6px; }
 
 body[data-geox-view="all_views"] [data-report-view="full_only"] { display: none !important; }
@@ -163,13 +213,16 @@ body[data-geox-view="full_only"] [data-report-view="executive_only"] { display: 
 @media print {
   @page { size: landscape; margin: 12mm; }
   body { background: #fff; }
-  .geox-header-actions, card-cue, chart-tools, .vega-embed details, .vega-bindings {
+  .geox-header-actions, card-cue, chart-tools, .geox-buttons, a.geox-button, .vega-embed details, .vega-bindings {
     display: none !important;
   }
   .geox-guide-inline { display: block; }
   .header { padding-top: 0; }
   cards { gap: 20px; padding: 0; max-width: none; }
-  chart, stats-section, .geox-banner { break-inside: avoid; }
+  chart, stats-section, .geox-callout, .geox-banner, .geox-row { break-inside: avoid; }
+  .chart-table-title { break-after: avoid; }
+  .geox-legend { break-inside: avoid; font-size: 12px; margin: 4px 0; padding: 4px 8px; }
+  .geox-legend li { margin: 2px 0; }
 }
 
 /* Findings (warnings and infos), as in the Meridian reports. */
