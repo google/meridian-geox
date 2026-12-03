@@ -55,6 +55,20 @@ limitations under the License.
   <script>
   (function() {
     'use strict';
+    var selected = {{ default_candidate|tojson }};
+
+    function select(designId) {
+      if (!designId) { return; }
+      selected = designId;
+      document.querySelectorAll('[data-candidate]').forEach(function(candidateBlock) {
+        candidateBlock.hidden = candidateBlock.getAttribute('data-candidate') !== designId;
+      });
+      document.querySelectorAll('tr[data-design-id]').forEach(function(row) {
+        var isSelected = row.getAttribute('data-design-id') === designId;
+        row.classList.toggle('geox-selected', isSelected);
+        if (row.hasAttribute('aria-pressed')) { row.setAttribute('aria-pressed', String(isSelected)); }
+      });
+    }
 
     function setView(view) {
       document.body.setAttribute('data-geox-view', view);
@@ -72,8 +86,20 @@ limitations under the License.
       window.addEventListener('afterprint', function() { setView(previous); }, {once: true});
       window.print();
     });
+    document.querySelectorAll('tr[data-design-id]').forEach(function(row) {
+      if (!row.closest('.geox-selectable')) { return; }
+      row.addEventListener('click', function() { select(row.getAttribute('data-design-id')); });
+      row.addEventListener('keydown', function(event) {
+        if (event.key === 'Enter' || event.key === ' ') {
+          event.preventDefault();
+          select(row.getAttribute('data-design-id'));
+        }
+      });
+    });
 
-    if (new URLSearchParams(window.location.search).get('view') === 'full_only') { setView('full_only'); }
+    var initialView = new URLSearchParams(window.location.search).get('view');
+    if (initialView === 'full' || initialView === 'full_only') { setView('full_only'); }
+    select(selected);
   })();
   </script>
 </body>

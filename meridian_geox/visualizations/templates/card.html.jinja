@@ -14,12 +14,15 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
-<card id="{{ id }}" data-report-view="all_views">
+<card id="{{ id }}" data-report-view="{{ report_view }}">
   <card-title>
     {{ title }}
   </card-title>
   {% if subtitle %}
     <card-subtitle>{{ subtitle }}</card-subtitle>
+  {% endif %}
+  {% if cue %}
+    <card-cue>{{ cue }}</card-cue>
   {% endif %}
   {% if blocks %}
     <card-blocks>

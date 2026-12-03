@@ -15,7 +15,7 @@ limitations under the License.
 #}
 
 {% from "macros.html.jinja" import scope %}
-<stats-section {{ scope(report_view) }}>
+<stats-section {{ scope(report_view, candidate) }}>
   {% for item in stats %} {# Each `item` is pre-rendered Markup, so autoescape keeps it. #}
     {{ item }}
   {% endfor %}

@@ -18,6 +18,7 @@
   --geox-muted: #5f6368;
   --geox-border: #dadce0;
   --geox-surface: #ffffff;
+  --geox-blue: #1a73e8;
   --geox-blue-light: #e8f0fe;
   --geox-green: #188038;
   --geox-yellow: #b06000;
@@ -25,6 +26,7 @@
   --geox-red: #d93025;
 }
 * { box-sizing: border-box; }
+[hidden] { display: none !important; }
 body {
   margin: 0;
   font-family: Roboto, 'Google Sans', Arial, sans-serif;
@@ -84,6 +86,15 @@ card {
 }
 card-title { display: block; margin: 0; color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif; font-size: 28px; line-height: 50px; font-weight: 400; }
 card-subtitle { display: block; margin: 4px 0 0; color: var(--geox-muted); }
+card-cue {
+  display: inline-block;
+  margin: 8px 0 0;
+  padding: 2px 10px;
+  border-radius: 12px;
+  background: var(--geox-blue-light);
+  color: var(--geox-blue);
+  font-size: 12px;
+}
 stats-section { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 28px 40px; margin: 20px 0; }
 stats { display: block; min-width: 0; max-width: 280px; overflow-wrap: anywhere; }
 stats-title { display: block; color: var(--geox-text); font-size: 14px; font-weight: 500; line-height: 20px; letter-spacing: .25px; }
@@ -102,11 +113,12 @@ card-blocks { display: block; }
 .geox-option-banner { color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif; font-size: 22px; line-height: 30px; margin: 0 0 6px; }
 
 body[data-geox-view="all_views"] [data-report-view="full_only"] { display: none !important; }
+body[data-geox-view="full_only"] [data-report-view="executive_only"] { display: none !important; }
 
 @media print {
   @page { size: landscape; margin: 12mm; }
   body { background: #fff; }
-  .geox-header-actions {
+  .geox-header-actions, card-cue {
     display: none !important;
   }
   .header { padding-top: 0; }

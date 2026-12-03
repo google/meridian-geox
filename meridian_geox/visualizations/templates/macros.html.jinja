@@ -15,8 +15,8 @@ limitations under the License.
 #}
 
 {# Shared macros for the GeoX templates. #}
-{% macro scope(report_view) -%}
-data-report-view="{{ report_view }}"
+{% macro scope(report_view, candidate=None) -%}
+data-report-view="{{ report_view }}"{% if candidate %} data-candidate="{{ candidate }}"{% endif %}
 {%- endmacro %}
 {% macro doc_link(label, url) -%}
 {% if url and url.startswith(('https://', 'http://')) %}<a href="{{ url }}" target="_blank" rel="noopener">{{ label }}</a>{% endif %}

@@ -31,26 +31,48 @@ class PageTest(absltest.TestCase):
         'option_banner.html.jinja',
         {'warn': True, 'name': 'Option 1', 'narrative': 'Detects 1.3%.',
          'learn_more_url': 'https://example.com/doc'},
+        candidate='d1',
     )
-    tiles = formatter.StatsSectionSpec([
-        formatter.StatsSpec('Feasibility', 'High chance', detail='99% chance',
-                            tone='success'),
-        formatter.StatsSpec('MDE', '1.3%', note='90% CI 1.1% to 1.5%'),
-    ])
+    tiles = formatter.StatsSectionSpec(
+        [
+            formatter.StatsSpec(
+                'Feasibility', 'High chance', detail='99% chance',
+                tone='success',
+            ),
+            formatter.StatsSpec('MDE', '1.3%', note='90% CI 1.1% to 1.5%'),
+        ],
+        candidate='d2',
+    )
     analyst = formatter.StatsSectionSpec(
         [formatter.StatsSpec('Analyst only', 'x')], report_view='full_only'
     )
     card = formatter.create_card_html(
-        env, formatter.CardSpec('recommended', 'Recommended design'),
+        env,
+        formatter.CardSpec(
+            'recommended', 'Recommended design', report_view='full_only',
+            cue='Select one',
+        ),
         [banner, None, tiles, analyst],
     )
     for text in ('Option 1', 'Detects 1.3%.', 'href="https://example.com/doc"',
+                 '<card id="recommended" data-report-view="full_only">',
+                 '<div data-report-view="all_views" data-candidate="d1">',
+                 '<stats-section data-report-view="full_only">',
                  '<stats class="geox-tone-success">', 'Feasibility',
-                 'High chance', '99% chance',
+                 'High chance', '99% chance', '<card-cue>Select one</card-cue>',
                  'class="geox-banner geox-banner-warn"',
-                 '<stats-note>90% CI 1.1% to 1.5%</stats-note>',
-                 'data-report-view="full_only"'):
+                 '<stats-note>90% CI 1.1% to 1.5%</stats-note>'):
       self.assertIn(text, card)
+    self.assertIn(
+        '<stats-section data-report-view="all_views" data-candidate="d2">',
+        card,
+    )
+    self.assertNotIn('geox-candidate', card)
+    plain_card = formatter.create_card_html(
+        env, formatter.CardSpec('plain', 'Plain design'), []
+    )
+    self.assertIn('<card id="plain" data-report-view="all_views">', plain_card)
+    self.assertNotIn('<card-cue>', plain_card)
     page = formatter.create_summary_html(
         env, 'GeoX experiment design', [card],
         subtitle='Pick a design.',
@@ -59,14 +81,49 @@ class PageTest(absltest.TestCase):
     self.assertIn('<card id="recommended"', page.split('<cards>', 1)[1])
     self.assertIn('<span>Region:</span> US', page)
 
+  def test_executive_only_scoping_and_full_view_query_param(self):
+    env = formatter.create_template_env()
+    exec_block = formatter.StatsSectionSpec(
+        [formatter.StatsSpec('Executive only', 'y')],
+        report_view='executive_only',
+    )
+    card = formatter.create_card_html(
+        env,
+        formatter.CardSpec(
+            'exec-card', 'Executive card', report_view='executive_only',
+        ),
+        [exec_block],
+    )
+    self.assertIn(
+        '<card id="exec-card" data-report-view="executive_only">', card
+    )
+    self.assertIn('<stats-section data-report-view="executive_only">', card)
+    page = formatter.create_summary_html(
+        env, 'GeoX', [card], subtitle='S', chips=[],
+    )
+    self.assertIn(
+        'body[data-geox-view="full_only"] '
+        '[data-report-view="executive_only"] { display: none !important; }',
+        page,
+    )
+    self.assertIn(
+        "initialView === 'full' || initialView === 'full_only'", page
+    )
+
   def test_escapes_user_text(self):
     env = formatter.create_template_env()
-    tiles = formatter.StatsSectionSpec([
-        formatter.StatsSpec('<script>alert(1)</script>', 'A & B',
-                            detail='"quoted"'),
-    ])
+    tiles = formatter.StatsSectionSpec(
+        [
+            formatter.StatsSpec(
+                '<script>alert(1)</script>', 'A & B', detail='"quoted"'
+            ),
+        ],
+        candidate='d" onclick="alert(1)',
+    )
     card = formatter.create_card_html(
-        env, formatter.CardSpec('c', 'Title <b>'), [tiles]
+        env,
+        formatter.CardSpec('c', 'Title <b>', cue='Pick <1> & "done"'),
+        [tiles],
     )
     page = formatter.create_summary_html(
         env, 'Design <report>', [card], subtitle='"sub" & more', chips=[]
@@ -76,6 +133,8 @@ class PageTest(absltest.TestCase):
     self.assertIn('A &amp; B', page)
     self.assertIn('&#34;quoted&#34;', page)
     self.assertIn('Title &lt;b&gt;', page)
+    self.assertIn('Pick &lt;1&gt; &amp; &#34;done&#34;', page)
+    self.assertIn('data-candidate="d&#34; onclick=&#34;alert(1)"', page)
     self.assertIn('Design &lt;report&gt;', page)
     self.assertIn('&#34;sub&#34; &amp; more', page)
 
@@ -150,9 +209,41 @@ class CreateSummaryHtmlTest(absltest.TestCase):
 class SpecValidationTest(absltest.TestCase):
 
   def test_template_params_reject_reserved_keys(self):
-    with self.assertRaisesRegex(ValueError, 'report_view'):
-      formatter.CustomBlockSpec('x.html.jinja', {'report_view': 'y'})
+    for key in ('report_view', 'candidate'):
+      with self.assertRaisesRegex(ValueError, key):
+        formatter.CustomBlockSpec('x.html.jinja', {key: 'y'})
     formatter.CustomBlockSpec('x.html.jinja', {'name': 'y'})
+
+
+class DefaultCandidateTest(absltest.TestCase):
+
+  def test_default_candidate_is_selected_on_load(self):
+    env = formatter.create_template_env()
+    self.assertIn(
+        'var selected = "";',
+        formatter.create_summary_html(env, 'T', [], subtitle='S', chips=[]),
+    )
+    html = formatter.create_summary_html(
+        env, 'T', [], subtitle='S', chips=[], default_candidate='cand1'
+    )
+    self.assertIn('var selected = "cand1";', html)
+
+  def test_default_candidate_escapes_script_breakout(self):
+    env = formatter.create_template_env()
+    html = formatter.create_summary_html(
+        env,
+        'T',
+        [],
+        subtitle='S',
+        chips=[],
+        default_candidate='</script><script>alert(1)</script>',
+    )
+    self.assertNotIn('</script><script>alert(1)</script>', html)
+    self.assertIn(
+        r'var selected = "\u003c/script\u003e\u003cscript\u003ealert(1)'
+        r'\u003c/script\u003e";',
+        html,
+    )
 
 
 if __name__ == '__main__':

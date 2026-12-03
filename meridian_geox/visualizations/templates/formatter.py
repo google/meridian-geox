@@ -15,9 +15,9 @@
 """Specs and HTML rendering for the GeoX design and analysis reports.
 
 Each card is described by a `CardSpec` and a list of block specs. Block specs
-can be limited to one report view (`report_view`). `create_card_html` renders
-a card through the Jinja templates next to this module and
-`create_summary_html` wraps the cards in the page.
+can be limited to one report view (`report_view`) and to one design
+(`candidate`). `create_card_html` renders a card through the Jinja templates
+next to this module and `create_summary_html` wraps the cards in the page.
 """
 
 from collections.abc import Mapping, Sequence
@@ -28,22 +28,25 @@ from typing import Any, Literal
 import jinja2
 import markupsafe
 
-# Executive view hides blocks shown only in the Full report
-# (report_view='full_only').
-ReportView = Literal['all_views', 'full_only']
+# Executive view shows 'all_views' and 'executive_only'; Full report shows
+# 'all_views' and 'full_only'.
+ReportView = Literal['all_views', 'full_only', 'executive_only']
 Tone = Literal['neutral', 'success', 'warning', 'error']
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class _Scoped:
-  """Report view scoping shared by the GeoX specs.
+  """Report view and candidate scoping shared by the GeoX specs.
 
   Attributes:
-    report_view: Report view that shows the spec: 'all_views', or
-      'full_only' (Full report only).
+    report_view: Report view that shows the spec: 'all_views', 'full_only'
+      (Full report only), or 'executive_only' (Executive view only).
+    candidate: Design ID the spec belongs to, or None if it is shared by all
+      candidates.
   """
 
   report_view: ReportView = 'all_views'
+  candidate: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -54,11 +57,16 @@ class CardSpec:
     id: Element ID of the card.
     title: Card title.
     subtitle: Optional line under the title.
+    report_view: Report view that shows the card: 'all_views', 'full_only'
+      (Full report only), or 'executive_only' (Executive view only).
+    cue: Short interaction cue shown under the title.
   """
 
   id: str
   title: str
   subtitle: str | None = None
+  report_view: ReportView = 'all_views'
+  cue: str | None = None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -108,9 +116,9 @@ class CustomBlockSpec(_Scoped):
   params: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
-    # render() passes `report_view` as a keyword argument next to the params,
-    # so a param with that name would collide.
-    reserved = sorted({'report_view'} & set(self.params))
+    # render() passes `report_view` and `candidate` as keyword arguments next
+    # to the params, so a param with either name would collide.
+    reserved = sorted({'report_view', 'candidate'} & set(self.params))
     if reserved:
       raise ValueError(f'CustomBlockSpec params use reserved keys: {reserved}.')
 
@@ -160,6 +168,7 @@ def create_summary_html(
     *,
     subtitle: str,
     chips: Sequence[ChipSpec],
+    default_candidate: str | None = None,
 ) -> str:
   """Creates the HTML for the summary page.
 
@@ -169,6 +178,7 @@ def create_summary_html(
     cards: Card HTML snippets from `create_card_html`.
     subtitle: Line under the title.
     chips: Header chips.
+    default_candidate: Design ID selected when the page opens, if any.
 
   Returns:
     A self-contained HTML page.
@@ -178,6 +188,7 @@ def create_summary_html(
       cards=[markupsafe.Markup(card) for card in cards],
       subtitle=subtitle,
       chips=chips,
+      default_candidate=default_candidate or '',
   )
 
 
@@ -224,7 +235,9 @@ def _create_spec_html(template_env: jinja2.Environment, spec: Spec) -> str:
   if isinstance(spec, CustomBlockSpec):
     return markupsafe.Markup(
         template_env.get_template(spec.template).render(
-            **spec.params, report_view=spec.report_view,
+            **spec.params,
+            report_view=spec.report_view,
+            candidate=spec.candidate,
         )
     )
   template = template_env.get_template(_TEMPLATES[type(spec)])
