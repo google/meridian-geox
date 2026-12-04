@@ -6,6 +6,18 @@ to end — data prep, design, launch, analysis, and MMM calibration — inside t
 AI agent they already use. Every statistic comes from the `meridian_geox` (or
 Meridian) library, never from the agent.
 
+## Installation
+
+Install the skills into your workspace with the skills CLI:
+
+```bash
+# Install all Meridian GeoX skills in your project
+npx skills add google/meridian-geox
+
+# Or install a specific skill (e.g., experiment design)
+npx skills add google/meridian-geox --skill meridian-geox-design
+```
+
 ## Skills
 
 *   **`meridian-geox-doc-consultant`**: "How does GeoX…?", "What should I do

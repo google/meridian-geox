@@ -1,8 +1,6 @@
 # `analysis_result.json` schema (v1, skill-owned)
 
-Skill-owned until the library ships an official `AnalysisResult` export. The
-JSON Schema used by tests lives in the suite's
-`tests/schemas/analysis_result.schema.json`.
+Skill-owned until the library ships an official `AnalysisResult` export.
 
 ```json
 {
