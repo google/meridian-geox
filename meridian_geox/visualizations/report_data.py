@@ -18,18 +18,21 @@ Everything here is computed from objects `run_design` already produces
 (`DesignSet`, `Design`); no model is re-run and no chart is drawn.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 import math
+import re
 import types
+from typing import Any
 
 from meridian_geox import api
 from meridian_geox import util
 from meridian_geox.visualizations import report_text
-
+import pandas as pd
 
 # Relative tolerance of the goal checks, so float noise never misses a goal.
 _GOAL_REL_TOL = 1e-9
+_MULTICELL_SPEND = re.compile(api.MULTICELL_SPEND_REGEX)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -415,3 +418,224 @@ def design_summaries(
       dataclasses.replace(s, rank=rank, name=report_text.option_name(rank))
       for rank, s in enumerate(ranked, start=1)
   ]
+
+
+def normalize_geo_metadata(
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None,
+) -> Mapping[str, str]:
+  """Normalizes `{location: geo_name}` from a mapping, DataFrame, or None."""
+  if geo_metadata is None:
+    return {}
+  if isinstance(geo_metadata, Mapping):
+    pairs = geo_metadata.items()
+  elif isinstance(geo_metadata, pd.DataFrame):
+    name_col = next(
+        (col for col in ('geo_name', 'name') if col in geo_metadata.columns),
+        None,
+    )
+    if api.LOCATION not in geo_metadata.columns or name_col is None:
+      raise ValueError(
+          f"geo_metadata DataFrame needs {api.LOCATION!r} and 'geo_name' or"
+          " 'name'."
+      )
+    pairs = zip(geo_metadata[api.LOCATION], geo_metadata[name_col], strict=True)
+  else:
+    raise TypeError(
+        'geo_metadata must be a mapping, DataFrame, or None, got'
+        f' {type(geo_metadata).__name__}.'
+    )
+  result: dict[str, str] = {}
+  for raw_location, raw_name in pairs:
+    if not (pd.isna(raw_location) or pd.isna(raw_name)):
+      location, geo_name = str(raw_location).strip(), str(raw_name).strip()
+      if location and geo_name:
+        result[location] = geo_name
+  return result
+
+
+def _filter_excluded_dates(
+    data: pd.DataFrame, excluded_dates: Collection[Any]
+) -> pd.DataFrame:
+  if excluded_dates and api.DATE in data.columns:
+    dates = pd.to_datetime(data[api.DATE])
+    return data[~dates.isin(pd.to_datetime(list(excluded_dates)))]
+  return data
+
+
+@dataclasses.dataclass(frozen=True)
+class GeoSplit:
+  """Group geo counts and pretest conversion shares for a design."""
+
+  n_treatment: int
+  n_control: int
+  n_excluded: int
+  treatment_share: float | None
+  cell_counts: tuple[tuple[str, int], ...]
+  cell_shares: Mapping[str, float | None]
+
+
+def geo_split(design: api.Design, data: pd.DataFrame | None = None) -> GeoSplit:
+  """Computes group geo counts and conversion shares for a design."""
+  source = data if data is not None else design.data
+  totals: dict[str, float] = {}
+  if (
+      source is not None
+      and api.LOCATION in source.columns
+      and api.CONVERSIONS in source.columns
+  ):
+    frame = _filter_excluded_dates(source, design.excluded_dates)
+    grouped = frame.groupby(frame[api.LOCATION].astype(str))[
+        api.CONVERSIONS
+    ].sum()
+    totals = {
+        str(location): float(conversions)
+        for location, conversions in grouped.items()
+    }
+
+  treatment_geos: set[str] = set()
+  cell_counts: list[tuple[str, int]] = []
+  cell_conversions: dict[str, float] = {}
+  for cell, label in group_labels(design).items():
+    geos = {str(geo) for geo in design.designs[cell].treatment_geos}
+    treatment_geos.update(geos)
+    cell_counts.append((label, len(geos)))
+    cell_conversions[label] = sum(totals.get(geo, 0.0) for geo in geos)
+
+  control_geos = {str(geo) for geo in design.control_geos}
+  excluded_geos = {str(geo) for geo in design.excluded_geos}
+  all_design_geos = treatment_geos | control_geos | excluded_geos
+  total_conversions = sum(totals.get(geo, 0.0) for geo in all_design_geos)
+  denominator = total_conversions if total_conversions > 0 else None
+  return GeoSplit(
+      n_treatment=len(treatment_geos),
+      n_control=len(control_geos),
+      n_excluded=len(excluded_geos),
+      treatment_share=(
+          sum(totals.get(geo, 0.0) for geo in treatment_geos) / denominator
+          if denominator is not None
+          else None
+      ),
+      cell_counts=tuple(cell_counts),
+      cell_shares=types.MappingProxyType({
+          label: conversions / denominator if denominator is not None else None
+          for label, conversions in cell_conversions.items()
+      }),
+  )
+
+
+def spend_columns(
+    data: pd.DataFrame, cells: Sequence[str] | None = None
+) -> Mapping[str, str]:
+  """Maps cell names to spend column names in `data` in cell-ID order."""
+  column_names = {str(column) for column in data.columns}
+  target = set(cells) if cells is not None else None
+  multicell_columns = {
+      column[len('spend_') :]: column
+      for column in column_names
+      if _MULTICELL_SPEND.fullmatch(column)
+  }
+  if multicell_columns:
+    if target is not None:
+      multicell_columns = {
+          cell: column
+          for cell, column in multicell_columns.items()
+          if cell in target
+      }
+    return {
+        cell: multicell_columns[cell]
+        for cell in sorted(multicell_columns, key=util.cell_id_from_cell_name)
+    }
+  if api.SPEND in column_names and (target is None or target == {api.CELL_1}):
+    return {api.CELL_1: api.SPEND}
+  return {}
+
+
+def spend_changes(
+    design: api.Design,
+) -> Sequence[tuple[str, api.ExperimentType, float, float | None]]:
+  """Returns `(label, experiment_type, budget, planned_change)` per cell."""
+  labels, budgets = group_labels(design), _cell_budgets(design)
+  changes: list[tuple[str, api.ExperimentType, float, float | None]] = []
+  for cell, experiment_type in experiment_types(design).items():
+    amount = float(design.designs[cell].budget)
+    planned = None
+    if experiment_type != api.ExperimentType.HOLDBACK:
+      constraint = budgets.get(cell)
+      budget_pct = constraint.budget_pct if constraint is not None else None
+      if budget_pct is not None:
+        planned = float(budget_pct)
+      elif experiment_type == api.ExperimentType.GO_DARK:
+        planned = -1.0
+      else:
+        planned = 1.0
+    changes.append((labels[cell], experiment_type, amount, planned))
+  return changes
+
+
+def treatment_bau_spend(
+    design: api.Design,
+    cell: str | None = None,
+    data: pd.DataFrame | None = None,
+) -> float | None:
+  """Estimates pretest BAU spend over the test duration.
+
+  Args:
+    design: Experiment design providing cells, duration, and default data.
+    cell: Cell name to estimate; `None` sums across all cells.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    Estimated BAU spend over `design.design_config.experiment_duration`, or
+    `None` if config, required columns, spend columns, or spend rows are
+    missing for any target cell.
+
+  Raises:
+    ValueError: If `cell` is not in `design.designs`.
+  """
+  if cell is not None and cell not in design.designs:
+    raise ValueError(f'Unknown cell {cell!r}.')
+  source = data if data is not None else design.data
+  if (
+      not design.designs
+      or design.design_config is None
+      or source is None
+      or api.LOCATION not in source.columns
+      or api.DATE not in source.columns
+  ):
+    return None
+
+  target_cells = (
+      [cell]
+      if cell is not None
+      else sorted(design.designs, key=util.cell_id_from_cell_name)
+  )
+  spend_cols_by_cell = spend_columns(source, list(design.designs))
+  granularity_spec = api.GRANULARITY_SPECS[
+      design.design_config.time_granularity
+  ]
+  n_periods = granularity_spec.to_periods(
+      design.design_config.experiment_duration
+  )
+  frame = _filter_excluded_dates(source, design.excluded_dates)
+  locations = frame[api.LOCATION].astype(str)
+
+  total_bau = 0.0
+  for target_cell in target_cells:
+    spend_column = spend_cols_by_cell.get(target_cell)
+    if spend_column is None:
+      return None
+    geos = {str(geo) for geo in design.designs[target_cell].treatment_geos}
+    by_period = (
+        frame[locations.isin(geos)]
+        .groupby(api.DATE)[spend_column]
+        .sum()
+        .sort_index()
+    )
+    if by_period.empty:
+      return None
+    total_bau += float(
+        by_period.iloc[-n_periods:].sum()
+        if len(by_period) >= n_periods
+        else by_period.mean() * n_periods
+    )
+  return total_bau
