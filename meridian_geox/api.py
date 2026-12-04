@@ -566,6 +566,52 @@ class AnalysisMetrics:
   descriptive_metrics: Optional[DescriptiveMetrics] = None
 
 
+@dataclasses.dataclass(frozen=True)
+class GeoSpend:
+  """Observed and counterfactual daily spend per treatment geo.
+
+  Per-geo spend counterfactuals are estimated by fitting an independent TBR of
+  each treatment geo's spend on the control-geo mean spend, with negative slopes
+  and negative predictions clipped to zero. Caveats:
+
+  - Per-geo spend models are not validated during experiment design.
+  - Summing per-geo counterfactual spend across treatment geos is not generally
+    additive with arm-level `DescriptiveMetrics.estimated_bau_spend` (or the
+    arm-level counterfactual spend used for iCPD).
+  - In the pre-test period, `counterfactual` copies `observed` spend rather than
+    reporting in-sample model fits (unlike
+    `AnalysisMetrics.counterfactual_conversions`).
+  """
+
+  __pydantic_config__ = pydantic.ConfigDict(arbitrary_types_allowed=True)
+
+  # Daily spend of each of the cell's treatment geos (one column per geo) over
+  # the pre-test and test periods.
+  observed: pd.DataFrame = dataclasses.field(repr=False)
+  # Daily counterfactual spend of each treatment geo over the pre-test and test
+  # periods: equals `observed` in the pre-test period (unlike
+  # `AnalysisMetrics.counterfactual_conversions`), and is predicted by an
+  # unvalidated geo-level TBR on the control-geo mean spend in the test period
+  # (not additive with arm-level `DescriptiveMetrics.estimated_bau_spend`).
+  counterfactual: pd.DataFrame = dataclasses.field(repr=False)
+
+
+@dataclasses.dataclass(frozen=True)
+class CalibrationMetrics:
+  """Granular study-level metrics for prior calibration."""
+
+  __pydantic_config__ = pydantic.ConfigDict(arbitrary_types_allowed=True)
+
+  # Cell IDs and corresponding daily observed and counterfactual spend per
+  # treatment geo. Only populated if spend data is available. Per-geo spend
+  # counterfactuals are not validated in design, are not additive with arm-level
+  # `DescriptiveMetrics.estimated_bau_spend`, and copy observed spend in the
+  # pre-test period (see `GeoSpend`).
+  geo_spend: dict[str, GeoSpend] | None = dataclasses.field(
+      default=None, repr=False
+  )
+
+
 @dataclasses.dataclass
 class AnalysisResult:
   """Analysis results for a GeoX study."""
@@ -584,3 +630,6 @@ class AnalysisResult:
   # removed automatically).
   excluded_dates: SortedSet[Timestamp] = dataclasses.field(default_factory=set)
   quality_check_result: Optional[QualityCheckResult] = None
+  calibration_metrics: CalibrationMetrics | None = dataclasses.field(
+      default=None, repr=False
+  )

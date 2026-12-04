@@ -1345,6 +1345,61 @@ class AnalysisTest(parameterized.TestCase):
         places=2,
     )
 
+  def test_analyze_geo_spend(self):
+    data = self._create_noisy_sample_data()
+    config = self._create_noisy_data_analysis_config(data, n_top_placebos=2)
+
+    result = analysis.analyze(data, config)
+    metrics = result.results['cell_1']
+
+    self.assertNotIn('calibration_metrics', repr(result))
+    self.assertNotIn('GeoSpend', repr(result.results))
+    assert result.calibration_metrics is not None
+    assert result.calibration_metrics.geo_spend is not None
+    self.assertEqual(list(result.calibration_metrics.geo_spend), ['cell_1'])
+    geo_spend = result.calibration_metrics.geo_spend['cell_1']
+    observed = geo_spend.observed
+    counterfactual = geo_spend.counterfactual
+    self.assertEqual(observed.shape, (15, 2))
+    self.assertEqual(counterfactual.shape, (15, 2))
+    self.assertEqual(list(observed.columns), ['G1', 'G2'])
+    self.assertEqual(list(counterfactual.columns), ['G1', 'G2'])
+    pd.testing.assert_index_equal(
+        observed.index, metrics.counterfactual_conversions.index
+    )
+    expected_observed = data[data[api.LOCATION].isin(['G1', 'G2'])].pivot(
+        index=api.DATE, columns=api.LOCATION, values=api.SPEND
+    )[['G1', 'G2']]
+    np.testing.assert_allclose(
+        observed.values, expected_observed.values, rtol=1e-5
+    )
+    pretest = observed.index < pd.Timestamp('2024-01-11')
+    test = ~pretest
+    np.testing.assert_allclose(
+        counterfactual.values[pretest], observed.values[pretest]
+    )
+    # `_create_noisy_sample_data` scales G1/G2 test-period spend by 1.5x; the
+    # counterfactual should recover the unscaled pre-change BAU spend level.
+    bau_data = self._create_sample_data(
+        n_days=15, n_geos=10, include_spend=True
+    )
+    expected_bau = bau_data[bau_data[api.LOCATION].isin(['G1', 'G2'])].pivot(
+        index=api.DATE, columns=api.LOCATION, values=api.SPEND
+    )[['G1', 'G2']]
+    np.testing.assert_allclose(
+        counterfactual.values[test], expected_bau.values[test], rtol=0.05
+    )
+
+  def test_analyze_geo_spend_without_spend_data(self):
+    data = self._create_sample_data(n_days=15, n_geos=10)
+    config = self._create_noisy_data_analysis_config(data, n_top_placebos=2)
+
+    result = analysis.analyze(data, config)
+
+    self.assertIsNotNone(result.calibration_metrics)
+    assert result.calibration_metrics is not None
+    self.assertIsNone(result.calibration_metrics.geo_spend)
+
   @parameterized.named_parameters(
       ('go_dark', api.ExperimentType.GO_DARK),
       ('heavy_up', api.ExperimentType.HEAVY_UP),

@@ -14,6 +14,7 @@
 
 """GeoX analysis library API."""
 
+from collections.abc import Sequence
 import copy
 import dataclasses
 import logging
@@ -34,8 +35,8 @@ from meridian_geox import validation
 from meridian_geox.data_quality import data_quality
 from meridian_geox.methodology import base
 from meridian_geox.methodology import registry
-# Imported for its side effect of registering TbrMethodology with the registry.
-from meridian_geox.methodology import tbr  # pylint: disable=unused-import
+# Also imported for its side effect of registering TbrMethodology.
+from meridian_geox.methodology import tbr
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -440,6 +441,46 @@ def _get_estimated_bau_spend(
   return None
 
 
+def _get_geo_spend(
+    cell_spend: TimeSeries,
+    cell_id: int,
+    geos: Sequence[str],
+    treatment_mask: jnp.ndarray,
+) -> api.GeoSpend:
+  """Returns observed and counterfactual daily spend per treatment geo.
+
+  Args:
+    cell_spend: Pre-test and test spend time series over all geos for the cell.
+    cell_id: Numeric cell id in `treatment_mask`.
+    geos: All geos in the order of the spend columns.
+    treatment_mask: (N,) Group of each geo in the order of `geos`: 0.0 for
+      control geos, the cell id for treatment geos. Passed to
+      `tbr.compute_geo_counterfactual_spend` to identify the control geos whose
+      mean spend predicts each treatment geo's counterfactual spend.
+
+  Returns:
+    Observed and counterfactual date x treatment-geo spend DataFrames.
+  """
+  geo_idx = np.flatnonzero(np.asarray(treatment_mask) == cell_id)
+  treatment_geos = [geos[int(i)] for i in geo_idx]
+  dates = cell_spend.pretest_dates.append(cell_spend.test_dates)
+  # TODO: Support non-TBR counterfactual spends to handle
+  # calibration with other Meridian GeoX methodologies.
+  counterfactual_test = tbr.compute_geo_counterfactual_spend(
+      cell_spend.pretest, cell_spend.test, treatment_mask
+  )
+  observed = np.concatenate([cell_spend.pretest, cell_spend.test])[:, geo_idx]
+  counterfactual = np.concatenate([cell_spend.pretest, counterfactual_test])[
+      :, geo_idx
+  ]
+  return api.GeoSpend(
+      observed=pd.DataFrame(observed, index=dates, columns=treatment_geos),
+      counterfactual=pd.DataFrame(
+          counterfactual, index=dates, columns=treatment_geos
+      ),
+  )
+
+
 def _get_analysis_summary(
     methodology_results: dict[str, base.MethodologyAnalysisResult],
     pretest_dates: pd.Index,
@@ -449,6 +490,7 @@ def _get_analysis_summary(
     spend: dict[str, TimeSeries],
     conversions: TimeSeries,
     experiment_types: dict[str, api.ExperimentType],
+    treatment_mask: jnp.ndarray,
     quality_check_result: Optional[api.QualityCheckResult] = None,
 ) -> api.AnalysisResult:
   """Converts raw analysis results into an AnalysisResult object."""
@@ -505,6 +547,17 @@ def _get_analysis_summary(
         descriptive_metrics=descriptive_metrics,
     )
 
+  geo_spend = {
+      cell: _get_geo_spend(
+          cell_spend=spend[cell],
+          cell_id=util.cell_id_from_cell_name(cell),
+          geos=geos,
+          treatment_mask=treatment_mask,
+      )
+      for cell in methodology_results
+      if cell in spend
+  } or None
+
   excluded_geos = (
       set(analysis_config.design.excluded_geos)
       if analysis_config.design.excluded_geos
@@ -529,6 +582,7 @@ def _get_analysis_summary(
       excluded_geos=excluded_geos,
       excluded_dates=excluded_dates,
       quality_check_result=quality_check_result,
+      calibration_metrics=api.CalibrationMetrics(geo_spend=geo_spend),
   )
 
 
@@ -640,6 +694,7 @@ def analyze(
       spend=spend,
       conversions=conversions,
       experiment_types=experiment_types,
+      treatment_mask=treatment.mask,
       quality_check_result=quality_result,
   )
 
