@@ -1,0 +1,10 @@
+{
+  "entries": [
+    {"path": "meridian_geox_doc_consultant"},
+    {"path": "meridian_geox_data_prep"},
+    {"path": "meridian_geox_design"},
+    {"path": "meridian_geox_implementation"},
+    {"path": "meridian_geox_analysis"},
+    {"path": "meridian_geox_mmm_calibration"}
+  ]
+}
