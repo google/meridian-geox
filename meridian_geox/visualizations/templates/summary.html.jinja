@@ -19,6 +19,9 @@ limitations under the License.
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <script src="https://www.gstatic.com/external_hosted/vega/vega.js"></script>
+    <script src="https://www.gstatic.com/external_hosted/vega_lite/vega-lite.js"></script>
+    <script src="https://www.gstatic.com/external_hosted/vega_embed/vega-embed.js"></script>
     <title>
       {{ title }}
     </title>
@@ -52,10 +55,153 @@ limitations under the License.
       {% endfor %}
     </cards>
 
+  <script type="application/json" id="geox-specs">{{ chart_specs }}</script>
+  {% for key, value in resources.items() %}
+  <script type="application/json" id="geox-resource-{{ key }}">{{ value }}</script>
+  {% endfor %}
   <script>
   (function() {
     'use strict';
+    var RESOURCE_PREFIX = 'geox-resource:';
+    var SELECTION_SIGNAL = 'geox_selected_design';
+    var specs = JSON.parse(document.getElementById('geox-specs').textContent);
+    var views = {};
     var selected = {{ default_candidate|tojson }};
+
+    var resourceCache = {};
+    function decodeDataUriText(uri) {
+      var comma = uri.indexOf(',');
+      if (comma < 0) { throw new Error('Invalid data URI'); }
+      var meta = uri.substring(5, comma);
+      var payload = uri.substring(comma + 1);
+      var text;
+      if (meta.indexOf(';base64') >= 0) {
+        var raw = atob(payload);
+        var bytes = new Uint8Array(raw.length);
+        for (var i = 0; i < raw.length; i++) { bytes[i] = raw.charCodeAt(i); }
+        text = new TextDecoder('utf-8').decode(bytes);
+      } else {
+        text = decodeURIComponent(payload);
+      }
+      return text.charCodeAt(0) === 0xFEFF ? text.substring(1) : text;
+    }
+
+    function decodeDataUri(uri) {
+      return JSON.parse(decodeDataUriText(uri));
+    }
+
+    function resource(key) {
+      if (!(key in resourceCache)) {
+        var el = document.getElementById('geox-resource-' + key);
+        if (!el) { return null; }
+        var uri = JSON.parse(el.textContent);
+        if (typeof uri === 'string' && uri.indexOf('data:') === 0) {
+          try {
+            var jsonText = decodeDataUriText(uri);
+            JSON.parse(jsonText);
+            resourceCache[key] = {jsonText: jsonText};
+          } catch (e) {
+            resourceCache[key] = {url: uri};
+          }
+        } else {
+          resourceCache[key] = {url: uri};
+        }
+      }
+      var entry = resourceCache[key];
+      return 'jsonText' in entry ? {values: JSON.parse(entry.jsonText)} : {url: entry.url};
+    }
+
+    var remoteCache = {};
+    function fetchJson(url) {
+      if (!remoteCache[url]) {
+        remoteCache[url] = fetch(url).then(function(r) {
+          if (!r.ok) { throw new Error(r.status); }
+          return r.text();
+        }).then(function(text) {
+          JSON.parse(text);
+          return text;
+        }).catch(function(e) { delete remoteCache[url]; throw e; });
+      }
+      return remoteCache[url].then(JSON.parse);
+    }
+
+    // Resolves hoisted resources and remote HTTPS URLs into inline values so
+    // charts work offline and inside strict sandboxes.
+    function geoxInlineData(node) {
+      var pending = [];
+      (function walk(n, key) {
+        if (Array.isArray(n)) {
+          n.forEach(function(item) { walk(item, key); });
+          return;
+        }
+        if (!n || typeof n !== 'object') { return; }
+        if (key === 'data' && typeof n.url === 'string') {
+          var url = n.url;
+          if (url.indexOf(RESOURCE_PREFIX) === 0) {
+            var resolved = resource(url.substring(RESOURCE_PREFIX.length));
+            if (resolved && 'values' in resolved) {
+              n.values = resolved.values;
+              delete n.url;
+            } else if (resolved && typeof resolved.url === 'string') {
+              // Non-JSON resources keep the restored URI without re-decoding.
+              n.url = url = resolved.url;
+              if (url.indexOf('data:') === 0) { url = ''; }
+            }
+          }
+          if (typeof n.url === 'string' && url) {
+            if (url.indexOf('data:') === 0) {
+              try { n.values = decodeDataUri(url); delete n.url; } catch (e) { n.url = url; }
+            } else if (/^https:\/\//.test(url)) {
+              var target = n;
+              pending.push(fetchJson(url).then(function(v) {
+                target.values = v; delete target.url;
+              }).catch(function() {}));
+            }
+          }
+        }
+        Object.keys(n).forEach(function(k) {
+          if (k === 'values' || k === 'datasets') { return; }
+          walk(n[k], k);
+        });
+      })(node, '');
+      return Promise.all(pending).then(function() { return node; });
+    }
+
+    function embed(id) {
+      var el = document.getElementById(id);
+      if (!el) { return; }
+      if (!window.vegaEmbed) {
+        el.textContent = 'Chart could not be rendered: Vega library failed to load.';
+        return;
+      }
+      var spec = JSON.parse(JSON.stringify(specs[id]));
+      geoxInlineData(spec).then(function(full) {
+        return vegaEmbed(el, full, {
+          renderer: 'svg',
+          actions: {export: true, source: false, compiled: false, editor: false}
+        });
+      }).then(function(result) {
+        views[id] = result.view;
+        // Simulator controls go above the numbers and charts they change.
+        if (el.closest('.geox-simulator')) {
+          var bindings = el.querySelector('.vega-bindings');
+          if (bindings) { el.insertBefore(bindings, el.firstChild); }
+        }
+        setSignal(result.view, selected);
+        result.view.addEventListener('click', function(event, item) {
+          if (item && item.datum && item.datum.design_id != null && item.datum.design_id !== '') {
+            select(String(item.datum.design_id));
+          }
+        });
+      }).catch(function(err) {
+        el.textContent = 'Chart could not be rendered: ' + err;
+      });
+    }
+
+    function setSignal(view, value) {
+      if (!value) { return; }
+      try { view.signal(SELECTION_SIGNAL, value).runAsync(); } catch (e) {}
+    }
 
     function select(designId) {
       if (!designId) { return; }
@@ -68,6 +214,7 @@ limitations under the License.
         row.classList.toggle('geox-selected', isSelected);
         if (row.hasAttribute('aria-pressed')) { row.setAttribute('aria-pressed', String(isSelected)); }
       });
+      Object.keys(views).forEach(function(k) { setSignal(views[k], designId); });
     }
 
     function setView(view) {
@@ -96,10 +243,55 @@ limitations under the License.
         }
       });
     });
+    // "How to read": a popover on hover or focus; a click pins it open (for
+    // touch), and a click elsewhere or Escape closes it.
+    function closeTips(except) {
+      document.querySelectorAll('.geox-guide-tip.geox-open').forEach(function(tip) {
+        if (tip === except) { return; }
+        tip.classList.remove('geox-open');
+        tip.querySelector('.geox-guide-toggle').setAttribute('aria-expanded', 'false');
+      });
+    }
+    document.querySelectorAll('.geox-guide-tip').forEach(function(tip) {
+      tip.addEventListener('focusout', function(event) {
+        if (!tip.contains(event.relatedTarget) && !tip.matches(':hover')) {
+          tip.classList.remove('geox-dismissed');
+        }
+      });
+      tip.addEventListener('mouseleave', function() {
+        if (!tip.matches(':focus-within')) { tip.classList.remove('geox-dismissed'); }
+      });
+    });
+    document.querySelectorAll('.geox-guide-toggle').forEach(function(toggle) {
+      toggle.addEventListener('click', function(event) {
+        event.stopPropagation();
+        var tip = toggle.closest('.geox-guide-tip');
+        var open = !tip.classList.contains('geox-open');
+        closeTips(tip);
+        tip.classList.toggle('geox-open', open);
+        tip.classList.toggle('geox-dismissed', !open);
+        toggle.setAttribute('aria-expanded', String(open));
+      });
+    });
+    document.addEventListener('click', function(event) {
+      if (event.target && event.target.closest && event.target.closest('.geox-guide-tip')) {
+        return;
+      }
+      closeTips(null);
+    });
+    document.addEventListener('keydown', function(event) {
+      if (event.key === 'Escape') {
+        closeTips(null);
+        document.querySelectorAll('.geox-guide-tip').forEach(function(tip) {
+          if (tip.matches(':hover, :focus-within')) { tip.classList.add('geox-dismissed'); }
+        });
+      }
+    });
 
     var initialView = new URLSearchParams(window.location.search).get('view');
     if (initialView === 'full' || initialView === 'full_only') { setView('full_only'); }
     select(selected);
+    Object.keys(specs).forEach(embed);
   })();
   </script>
 </body>

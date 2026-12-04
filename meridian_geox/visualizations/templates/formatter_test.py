@@ -14,8 +14,12 @@
 
 """Tests for the GeoX report formatter."""
 
+import base64
+import json
 import os
+import re
 import tempfile
+from typing import Any
 
 from absl.testing import absltest
 import jinja2
@@ -23,7 +27,137 @@ import markupsafe
 from meridian_geox.visualizations.templates import formatter
 
 
+_SIMPLE_CHART = json.dumps({
+    'mark': 'line',
+    'encoding': {
+        'x': {'field': 'x', 'type': 'quantitative'},
+        'y': {'field': 'y', 'type': 'quantitative'},
+    },
+})
+
+
+def _extract_specs(html: str) -> dict[str, Any]:
+  match = re.search(
+      r'<script type="application/json" id="geox-specs">(.*?)</script>',
+      html,
+      re.S,
+  )
+  assert match is not None
+  return json.loads(match.group(1))
+
+
+def _chart_spec(
+    chart: dict[str, Any] | None = None, **kwargs
+) -> formatter.ChartSpec:
+  return formatter.ChartSpec(
+      '',
+      json.dumps(chart) if chart is not None else _SIMPLE_CHART,
+      **kwargs,
+  )
+
+
+def _render(specs) -> str:
+  """Renders specs in one card on a page."""
+  env = formatter.create_template_env()
+  card = formatter.create_card_html(env, formatter.CardSpec('c', 'C'), specs)
+  return formatter.create_summary_html(
+      env, 'C', [card], subtitle='S', chips=[]
+  )
+
+
+class JsonForScriptTest(absltest.TestCase):
+
+  def test_escapes_script_breakers(self):
+    text = formatter.json_for_script({'a': '</script><b>&'})
+    self.assertNotIn('<', text)
+    self.assertNotIn('>', text)
+    self.assertNotIn('&', text)
+    self.assertEqual(json.loads(text), {'a': '</script><b>&'})
+
+
+class SafetyTest(absltest.TestCase):
+
+  def test_json_replaces_nan_and_inf(self):
+    text = formatter.json_for_script({'a': float('nan'), 'b': [float('inf')]})
+    self.assertEqual(json.loads(text), {'a': None, 'b': [None]})
+
+  def test_json_unwraps_scalars_and_tuples(self):
+
+    class Scalar:  # Stands in for a NumPy scalar.
+
+      def __init__(self, value):
+        self.value = value
+
+      def item(self):
+        return self.value
+
+    text = formatter.json_for_script({
+        'n': Scalar(2),
+        'nan': Scalar(float('nan')),
+        't': (1.5, float('inf')),
+    })
+    self.assertEqual(json.loads(text), {'n': 2, 'nan': None, 't': [1.5, None]})
+
+
 class PageTest(absltest.TestCase):
+
+  def _page(self):
+    return formatter._Page()
+
+  def test_only_data_url_data_uris_are_hoisted(self):
+    uri = 'data:application/json;base64,' + 'A' * formatter.HOIST_MIN_CHARS
+    img_uri = 'data:image/png;base64,' + 'A' * formatter.HOIST_MIN_CHARS
+    https_url = 'https://example.com/' + 'A' * formatter.HOIST_MIN_CHARS
+    spec = self._page().hoist({
+        'data': {'url': uri, 'values': [{'url': uri}]},
+        'layer': [{'data': [{'url': uri}]}],
+        'mark': {'type': 'image', 'url': img_uri},
+        'datasets': {'shared': [{'url': uri}]},
+        'remote': {'data': {'url': https_url}},
+    })
+    self.assertTrue(spec['data']['url'].startswith(formatter.RESOURCE_PREFIX))
+    self.assertEqual(spec['data']['values'][0]['url'], uri)
+    self.assertTrue(
+        spec['layer'][0]['data'][0]['url'].startswith(formatter.RESOURCE_PREFIX)
+    )
+    self.assertEqual(spec['mark']['url'], img_uri)
+    self.assertEqual(spec['datasets']['shared'][0]['url'], uri)
+    self.assertEqual(spec['remote']['data']['url'], https_url)
+
+  def test_hoists_large_data_uris_once(self):
+    payload = base64.b64encode(b'x' * 2000).decode()
+    uri = 'data:application/json;base64,' + payload
+    page = self._page()
+    hoisted = page.hoist({'data': {'url': uri}, 'b': {'data': {'url': uri}}})
+    self.assertLen(page.resources, 1)
+    pointer = hoisted['data']['url']
+    self.assertTrue(pointer.startswith(formatter.RESOURCE_PREFIX))
+    self.assertEqual(hoisted['b']['data']['url'], pointer)
+
+  def test_keeps_small_values_and_hoists_at_threshold(self):
+    prefix = 'data:,{}'
+    below = prefix + ' ' * (formatter.HOIST_MIN_CHARS - len(prefix) - 1)
+    exact = prefix + ' ' * (formatter.HOIST_MIN_CHARS - len(prefix))
+    page = self._page()
+    self.assertEqual(
+        page.hoist({'data': {'url': below}}), {'data': {'url': below}}
+    )
+    self.assertEmpty(page.resources)
+    hoisted = page.hoist({'data': {'url': exact}})
+    self.assertTrue(
+        hoisted['data']['url'].startswith(formatter.RESOURCE_PREFIX)
+    )
+    self.assertLen(page.resources, 1)
+
+  def test_requires_created_environment(self):
+    with self.assertRaises(ValueError):
+      formatter.create_card_html(
+          jinja2.Environment(), formatter.CardSpec('c', 'C'), []
+      )
+    with self.assertRaises(ValueError):
+      formatter.create_summary_html(
+          jinja2.Environment(), 'T', [], subtitle='S', chips=[]
+      )
 
   def test_renders_card_blocks_into_the_page(self):
     env = formatter.create_template_env()
@@ -154,6 +288,117 @@ class PageTest(absltest.TestCase):
 
 class CreateSummaryHtmlTest(absltest.TestCase):
 
+  def test_hoists_resources(self):
+    payload = json.dumps({'type': 'FeatureCollection', 'pad': 'x' * 2000})
+    uri = (
+        'data:application/json;base64,'
+        + base64.b64encode(payload.encode()).decode()
+    )
+    chart = {
+        'data': {'url': uri, 'format': {'type': 'json'}},
+        'mark': 'geoshape',
+    }
+    html = _render([_chart_spec(chart), _chart_spec(chart)])
+    self.assertEqual(html.count('id="geox-resource-'), 1)
+    self.assertEqual(html.count(uri), 1)
+    specs = _extract_specs(html)
+    self.assertTrue(
+        specs['geox-chart-1']['data']['url'].startswith(
+            formatter.RESOURCE_PREFIX
+        )
+    )
+
+  def test_chart_ids(self):
+    explicit = formatter.ChartSpec('geox-chart-2', _SIMPLE_CHART)
+    html = _render([explicit, _chart_spec()])
+    self.assertIn('id="geox-chart-2"', html)
+    # Auto IDs skip the explicit one.
+    self.assertEqual(
+        list(_extract_specs(html)), ['geox-chart-2', 'geox-chart-3']
+    )
+    self.assertNotIn('<chart-description', html)
+    self.assertNotIn('<chart-tools>', html)
+    self.assertNotIn('<errors>', html)
+    self.assertNotIn('<warnings>', html)
+    self.assertNotIn('<infos>', html)
+
+  def test_duplicate_chart_id_raises(self):
+    env = formatter.create_template_env()
+    chart = formatter.ChartSpec('same', _SIMPLE_CHART)
+    with self.assertRaisesRegex(ValueError, 'Duplicate chart id'):
+      formatter.create_card_html(
+          env, formatter.CardSpec('c', 'C'), [chart, chart]
+      )
+
+  def test_reused_env_resets_after_create_summary_html(self):
+    env = formatter.create_template_env()
+    payload = json.dumps({'type': 'FeatureCollection', 'pad': 'x' * 2000})
+    uri = (
+        'data:application/json;base64,'
+        + base64.b64encode(payload.encode()).decode()
+    )
+    chart = json.dumps(
+        {'data': {'url': uri, 'format': {'type': 'json'}}, 'mark': 'geoshape'}
+    )
+    card1 = formatter.create_card_html(
+        env,
+        formatter.CardSpec('c1', 'C1'),
+        [formatter.ChartSpec('first-id', chart)],
+    )
+    html1 = formatter.create_summary_html(
+        env, 'One', [card1], subtitle='S', chips=[]
+    )
+    self.assertEqual(list(_extract_specs(html1)), ['first-id'])
+    self.assertEqual(html1.count('id="geox-resource-'), 1)
+
+    card2 = formatter.create_card_html(
+        env,
+        formatter.CardSpec('c2', 'C2'),
+        [formatter.ChartSpec('first-id', _SIMPLE_CHART)],
+    )
+    html2 = formatter.create_summary_html(
+        env, 'Two', [card2], subtitle='S', chips=[]
+    )
+    self.assertEqual(list(_extract_specs(html2)), ['first-id'])
+    self.assertEqual(html2.count('id="geox-resource-'), 0)
+
+  def test_findings_description_and_reading_guide(self):
+    html = _render([
+        _chart_spec(
+            description='Big <win>',
+            reading_guide='Read <this>',
+            errors=['Bad <err>'],
+            warnings=['Check <this>'],
+            infos=['FYI <note>'],
+            css_class='geox-simulator',
+            candidate='cand1',
+        )
+    ])
+    self.assertIn('→ Big &lt;win&gt;', html)
+    self.assertIn('Read &lt;this&gt;', html)
+    self.assertIn('How to read', html)
+    self.assertIn('<errors>', html)
+    self.assertIn('Bad &lt;err&gt;', html)
+    self.assertIn('<warnings>', html)
+    self.assertIn('Check &lt;this&gt;', html)
+    self.assertIn('<infos>', html)
+    self.assertIn('FYI &lt;note&gt;', html)
+    self.assertIn(
+        '<chart data-report-view="all_views" data-candidate="cand1"'
+        ' class="geox-chart-frame geox-simulator">',
+        html,
+    )
+    self.assertNotIn('geox-candidate', html)
+
+  def test_hardened_vega_embed_script(self):
+    html = _render([_chart_spec()])
+    self.assertIn('editor: false', html)
+    self.assertIn('if (!r.ok)', html)
+    self.assertIn('/^https:\\/\\//.test(url)', html)
+    self.assertIn("SELECTION_SIGNAL = 'geox_selected_design'", html)
+    self.assertIn('.vega-bindings', html)
+    self.assertNotIn('innerHTML', html)
+
   def test_write_html(self):
     tmp = self.enter_context(tempfile.TemporaryDirectory())
     path = formatter.write_html('<html></html>', 'out.html', tmp)
@@ -204,6 +449,32 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     env = formatter.create_template_env()
     with self.assertRaises(jinja2.UndefinedError):
       env.from_string('{{ missing }}').render()
+
+  def test_chart_embed_and_reading_guide_safeguards(self):
+    html = _render([_chart_spec(reading_guide='Read this')])
+    self.assertIn("k === 'values' || k === 'datasets'", html)
+    self.assertIn("key === 'data'", html)
+    self.assertIn('resourceCache', html)
+    self.assertIn('remoteCache[url].then(JSON.parse)', html)
+    self.assertIn("throw new Error('Invalid data URI')", html)
+    self.assertIn("tip.classList.toggle('geox-dismissed', !open)", html)
+    self.assertIn(
+        "!tip.contains(event.relatedTarget) && !tip.matches(':hover')", html
+    )
+    self.assertIn("!tip.matches(':focus-within')", html)
+    self.assertIn("event.target.closest('.geox-guide-tip')", html)
+    self.assertNotIn('specs[id] = full;', html)
+    self.assertIn('Vega library failed to load.', html)
+    self.assertIn(
+        "item.datum.design_id != null && item.datum.design_id !== ''", html
+    )
+    self.assertIn('geox-dismissed', html)
+    self.assertIn('aria-controls="geox-chart-1-tip"', html)
+    self.assertNotIn('aria-describedby=', html)
+    self.assertNotIn('role="tooltip"', html)
+    self.assertIn("body[data-geox-view='all_views'] chart-tools", html)
+    self.assertIn("if (url.indexOf('data:') === 0) { url = ''; }", html)
+    self.assertNotRegex(html, r'chart-embed\s*\{[^}]*overflow:\s*hidden')
 
 
 class SpecValidationTest(absltest.TestCase):
