@@ -26,7 +26,7 @@ import hashlib
 import json
 import math
 import os
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 import jinja2
 import markupsafe
@@ -34,7 +34,38 @@ import markupsafe
 # Executive view shows 'all_views' and 'executive_only'; Full report shows
 # 'all_views' and 'full_only'.
 ReportView = Literal['all_views', 'full_only', 'executive_only']
-Tone = Literal['neutral', 'success', 'warning', 'error']
+# Semantic status colour applied across stats tiles and callout boxes
+# (mapped to `geox-tone-<tone>` CSS classes).
+Tone = Literal['neutral', 'info', 'success', 'warning', 'error']
+_TONES = frozenset(get_args(Tone))
+CheckStatus = Literal['pass', 'warn', 'fail', 'info']
+_CHECK_STATUSES = frozenset(('pass', 'warn', 'fail', 'info'))
+
+
+def _field_value(item: Any, name: str) -> Any:
+  """Reads key or attribute `name` from a mapping or object."""
+  return (
+      item.get(name) if isinstance(item, Mapping) else getattr(item, name, None)
+  )
+
+
+def _validate_tone(tone: Tone, owner: str) -> None:
+  """Ensures `tone` is one of the CSS-supported `Tone` values."""
+  if tone not in _TONES:
+    raise ValueError(
+        f'Unsupported {owner} tone {tone!r}; expected one of {sorted(_TONES)}.'
+    )
+
+
+def _validate_http_links(
+    links: Sequence[tuple[str, str]], owner: str
+) -> tuple[tuple[str, str], ...]:
+  """Normalizes links to a tuple and rejects non-HTTP(S) URLs."""
+  normalized = tuple(links)
+  for _, url in normalized:
+    if not url.startswith(('https://', 'http://')):
+      raise ValueError(f'{owner} links must be http(s) URLs, got {url!r}.')
+  return normalized
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -117,6 +148,9 @@ class StatsSpec:
   detail: str | None = None
   tone: Tone = 'neutral'
 
+  def __post_init__(self):
+    _validate_tone(self.tone, 'Stats')
+
 
 @dataclasses.dataclass(frozen=True)
 class StatsSectionSpec(_Scoped):
@@ -127,6 +161,145 @@ class StatsSectionSpec(_Scoped):
   """
 
   stats: Sequence[StatsSpec]
+
+
+@dataclasses.dataclass(frozen=True)
+class CalloutSpec(_Scoped):
+  """A highlighted message box.
+
+  Attributes:
+    text: Message text.
+    title: Optional title.
+    tone: Colour tone of the box.
+    links: (label, url) pairs shown after the text, for example documentation.
+  """
+
+  text: str
+  title: str | None = None
+  tone: Tone = 'info'
+  links: Sequence[tuple[str, str]] = ()
+
+  def __post_init__(self):
+    _validate_tone(self.tone, 'Callout')
+    object.__setattr__(
+        self, 'links', _validate_http_links(self.links, 'Callout')
+    )
+
+
+@dataclasses.dataclass(frozen=True)
+class TextSpec(_Scoped):
+  """A paragraph of plain text.
+
+  Attributes:
+    text: Paragraph text.
+    detail: Renders as a smaller, muted note instead of body text.
+    links: (label, url) documentation links shown after the text.
+  """
+
+  text: str
+  detail: bool = False
+  links: Sequence[tuple[str, str]] = ()
+
+  def __post_init__(self):
+    object.__setattr__(self, 'links', _validate_http_links(self.links, 'Text'))
+
+
+@dataclasses.dataclass(frozen=True)
+class CheckSpec:
+  """One checklist entry in a `SectionSpec`.
+
+  Attributes:
+    status: Check outcome (`'pass'`, `'warn'`, `'fail'`, or `'info'`).
+    text: Checklist item text.
+    detail: Optional supporting detail shown in parentheses.
+  """
+
+  status: CheckStatus
+  text: str
+  detail: str | None = None
+
+  def __post_init__(self):
+    if self.status not in _CHECK_STATUSES:
+      raise ValueError(
+          f'Unsupported check status {self.status!r}; expected one of'
+          f' {sorted(_CHECK_STATUSES)}.'
+      )
+    if not isinstance(self.text, str):
+      raise ValueError(
+          f'Check text must be a string, got {type(self.text).__name__}.'
+      )
+
+
+@dataclasses.dataclass(frozen=True)
+class ParagraphSpec:
+  """One paragraph entry in a `SectionSpec`.
+
+  Attributes:
+    text: Paragraph body text.
+    label: Optional bold label prefix rendered before the paragraph text.
+  """
+
+  text: str
+  label: str | None = None
+
+  def __post_init__(self):
+    if not isinstance(self.text, str):
+      raise ValueError(
+          f'Paragraph text must be a string, got {type(self.text).__name__}.'
+      )
+
+
+def _as_check_spec(item: Any) -> CheckSpec:
+  """Normalizes a `CheckSpec`, mapping, or check object to `CheckSpec`."""
+  return CheckSpec(
+      status=_field_value(item, 'status'),
+      text=_field_value(item, 'text'),
+      detail=_field_value(item, 'detail'),
+  )
+
+
+def _as_paragraph_spec(item: Any) -> ParagraphSpec:
+  """Normalizes a `ParagraphSpec`, mapping, or object to `ParagraphSpec`."""
+  return ParagraphSpec(
+      text=_field_value(item, 'text'),
+      label=_field_value(item, 'label'),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class SectionSpec(_Scoped):
+  """A titled section containing checklist items and/or paragraphs.
+
+  Attributes:
+    title: Optional heading.
+    checks: Checklist entries (`CheckSpec`, mapping with `status`/`text` and
+      optional `detail`, or object with matching attributes).
+    paragraphs: Paragraph entries (`ParagraphSpec`, mapping with `text` and
+      optional `label`, or object with matching attributes).
+    css_class: Optional CSS class applied to rendered paragraphs.
+  """
+
+  title: str = ''
+  checks: Sequence[Any] = ()
+  paragraphs: Sequence[Any] = ()
+  css_class: str = ''
+
+  def __post_init__(self):
+    for field_name in ('checks', 'paragraphs'):
+      raw = getattr(self, field_name)
+      if isinstance(raw, (str, bytes, Mapping)):
+        raise TypeError(
+            f'Section {field_name} must be a sequence of items, not '
+            f'{type(raw).__name__}.'
+        )
+    object.__setattr__(
+        self, 'checks', tuple(_as_check_spec(c) for c in self.checks)
+    )
+    object.__setattr__(
+        self,
+        'paragraphs',
+        tuple(_as_paragraph_spec(p) for p in self.paragraphs),
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -165,11 +338,21 @@ class ChipSpec:
   value: str
 
 
-Spec = ChartSpec | StatsSectionSpec | CustomBlockSpec
+Spec = (
+    ChartSpec
+    | StatsSectionSpec
+    | CalloutSpec
+    | TextSpec
+    | SectionSpec
+    | CustomBlockSpec
+)
 
 _TEMPLATES = {
     ChartSpec: 'chart.html.jinja',
     StatsSectionSpec: 'stats_section.html.jinja',
+    CalloutSpec: 'callout.html.jinja',
+    TextSpec: 'text.html.jinja',
+    SectionSpec: 'section.html.jinja',
 }
 
 _template_loader = jinja2.FileSystemLoader(
