@@ -212,7 +212,8 @@ limitations under the License.
       document.querySelectorAll('tr[data-design-id]').forEach(function(row) {
         var isSelected = row.getAttribute('data-design-id') === designId;
         row.classList.toggle('geox-selected', isSelected);
-        if (row.hasAttribute('aria-pressed')) { row.setAttribute('aria-pressed', String(isSelected)); }
+        var button = row.querySelector('.geox-row-select');
+        if (button) { button.setAttribute('aria-pressed', String(isSelected)); }
       });
       Object.keys(views).forEach(function(k) { setSignal(views[k], designId); });
     }
@@ -236,12 +237,6 @@ limitations under the License.
     document.querySelectorAll('tr[data-design-id]').forEach(function(row) {
       if (!row.closest('.geox-selectable')) { return; }
       row.addEventListener('click', function() { select(row.getAttribute('data-design-id')); });
-      row.addEventListener('keydown', function(event) {
-        if (event.key === 'Enter' || event.key === ' ') {
-          event.preventDefault();
-          select(row.getAttribute('data-design-id'));
-        }
-      });
     });
     // "How to read": a popover on hover or focus; a click pins it open (for
     // touch), and a click elsewhere or Escape closes it.

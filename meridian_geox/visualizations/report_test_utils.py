@@ -14,8 +14,8 @@
 
 """Synthetic GeoX objects for reporting tests.
 
-These helpers build small but realistic `DesignSet` objects without running
-the (slow) design pipeline.
+These helpers build small but realistic `DesignSet` and `AnalysisResult`
+objects without running the (slow) design and analysis pipelines.
 """
 
 from collections.abc import Mapping, Sequence
@@ -24,11 +24,14 @@ import datetime
 from typing import cast
 
 from meridian_geox import api
+import numpy as np
 import pandas as pd
 
 TEST_DAYS = 30
 PRETEST_START = pd.Timestamp('2020-01-01')
 PRETEST_DAYS = 90
+WEEKLY_PRETEST_START = pd.Timestamp('2020-01-06')
+WEEKLY_PRETEST_WEEKS = 12
 DMA_CODES = (
     '501', '803', '602', '807', '623', '504', '511', '506', '618', '539',
     '524', '753',
@@ -44,12 +47,35 @@ def locations(n_geos: int) -> list[str]:
 
 def make_data(
     geos: Sequence[str],
+    *,
+    n_days: int | None = None,
+    cells: int = 1,
+    include_metrics: bool = False,
+    time_granularity: api.TimeGranularity = api.TimeGranularity.DAILY,
 ) -> pd.DataFrame:
-  """Returns daily geo data: one row per geo and date."""
-  dates = pd.date_range(PRETEST_START, periods=PRETEST_DAYS)
+  """Returns geo data with one row per geo and period."""
+  is_weekly = time_granularity == api.TimeGranularity.WEEKLY
+  interval_days = api.GRANULARITY_SPECS[time_granularity].interval_days
+  start = WEEKLY_PRETEST_START if is_weekly else PRETEST_START
+  if n_days is None:
+    n_periods = WEEKLY_PRETEST_WEEKS if is_weekly else PRETEST_DAYS
+  else:
+    n_periods = max(1, (n_days - 1) // interval_days + 1)
+  dates = pd.date_range(start, periods=n_periods, freq=f'{interval_days}D')
   rows = []
-  for geo in geos:
-    rows += [{api.DATE: date, api.LOCATION: geo} for date in dates]
+  for geo_index, geo in enumerate(geos):
+    base_conv = 100.0 + 10.0 * geo_index
+    base_spend = 50.0 + 5.0 * geo_index
+    for date in dates:
+      row: dict[str, object] = {api.DATE: date, api.LOCATION: geo}
+      if include_metrics:
+        row[api.CONVERSIONS] = base_conv
+        if cells == 1:
+          row[api.SPEND] = base_spend
+        else:
+          for cell_idx in range(1, cells + 1):
+            row[f'spend_cell_{cell_idx}'] = base_spend
+      rows.append(row)
   return pd.DataFrame(rows)
 
 
@@ -61,18 +87,28 @@ def make_design(
     budget: float = 10_000.0,
     data: pd.DataFrame | None = None,
     target_budget: float | None = 12_000.0,
+    *,
+    time_granularity: api.TimeGranularity = api.TimeGranularity.DAILY,
+    experiment_duration: datetime.timedelta | None = None,
 ) -> api.Design:
   """Returns a design with the given treatment geos per cell."""
   if experiment_types is None:
     experiment_types = {cell: api.ExperimentType.HOLDBACK for cell in treatment}
+  if experiment_duration is None:
+    experiment_duration = (
+        datetime.timedelta(weeks=4)
+        if time_granularity == api.TimeGranularity.WEEKLY
+        else datetime.timedelta(days=TEST_DAYS)
+    )
   in_treatment = set()
   for gs in treatment.values():
     in_treatment.update(gs)
   control = {g for g in geos if g not in in_treatment}
   config = api.DesignConfig(
-      experiment_duration=datetime.timedelta(days=TEST_DAYS),
+      experiment_duration=experiment_duration,
       experiment_types=dict(experiment_types),
       cell_count=len(treatment),
+      time_granularity=time_granularity,
       cost_per_incremental_conversion={
           cell: 1.0
           for cell, et in experiment_types.items()
@@ -192,3 +228,256 @@ def with_metric(
   metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
   metrics.loc[metrics['cell'] == cell, column] = value
   return dataclasses.replace(design_set, design_metrics=metrics)
+
+
+def make_multicell_design(
+    geos: Sequence[str],
+    *,
+    budget_pcts: Mapping[str, float] | None = None,
+) -> api.Design:
+  """Returns a 2-cell go-dark (`geos[:2]`) + heavy-up (`geos[2:4]`) design."""
+  pcts = (
+      {'cell_1': -1.0, 'cell_2': 1.0}
+      if budget_pcts is None
+      else dict(budget_pcts)
+  )
+  return dataclasses.replace(
+      make_design(
+          geos,
+          {'cell_1': geos[:2], 'cell_2': geos[2:4]},
+          experiment_types={
+              'cell_1': api.ExperimentType.GO_DARK,
+              'cell_2': api.ExperimentType.HEAVY_UP,
+          },
+      ),
+      constraints=api.Constraints(
+          budget_constraint={
+              cell: api.Budget(budget_pct=pct) for cell, pct in pcts.items()
+          }
+      ),
+  )
+
+
+def _test_spend_factor(experiment_type: api.ExperimentType) -> float:
+  """Returns the synthetic test-period spend multiplier for `experiment_type`."""
+  if experiment_type == api.ExperimentType.GO_DARK:
+    return 0.0
+  if experiment_type == api.ExperimentType.HEAVY_UP:
+    return 2.0
+  return 1.5
+
+
+def _analysis_schedule(
+    design: api.Design,
+    *,
+    observed_days: int | None = None,
+    test_start: pd.Timestamp | None = None,
+    analysis_end_date: pd.Timestamp | None = None,
+) -> tuple[int, pd.Timestamp, int, pd.Timestamp, int]:
+  """Computes the synthetic pretest and test schedule for `design`."""
+  config = design.design_config
+  assert config is not None
+  interval_days = api.GRANULARITY_SPECS[config.time_granularity].interval_days
+  is_weekly = config.time_granularity == api.TimeGranularity.WEEKLY
+  pretest_start = WEEKLY_PRETEST_START if is_weekly else PRETEST_START
+  pretest_periods = WEEKLY_PRETEST_WEEKS if is_weekly else PRETEST_DAYS
+  if test_start is None:
+    test_start = pretest_start + pd.Timedelta(
+        days=pretest_periods * interval_days
+    )
+  if observed_days is None:
+    if analysis_end_date is not None:
+      observed_periods = max(
+          1, int((analysis_end_date - test_start).days) // interval_days + 1
+      )
+    else:
+      default_days = config.experiment_duration.days + 7
+      observed_periods = max(1, (default_days - 1) // interval_days + 1)
+  else:
+    observed_periods = max(1, (observed_days - 1) // interval_days + 1)
+  return (
+      interval_days,
+      pretest_start,
+      pretest_periods,
+      test_start,
+      observed_periods,
+  )
+
+
+def make_analysis_result(
+    design: api.Design,
+    *,
+    observed_days: int | None = None,
+    lift: float = 1_000.0,
+    half_width: float = 400.0,
+    test_start: pd.Timestamp | None = None,
+    analysis_end_date: pd.Timestamp | None = None,
+    alpha: float | None = None,
+) -> api.AnalysisResult:
+  """Returns an `AnalysisResult` with a constant per-period effect per cell."""
+  design_config = design.design_config
+  assert design_config is not None
+  (
+      interval_days,
+      pretest_start,
+      pretest_periods,
+      test_start,
+      observed_periods,
+  ) = _analysis_schedule(
+      design,
+      observed_days=observed_days,
+      test_start=test_start,
+      analysis_end_date=analysis_end_date,
+  )
+
+  freq = f'{interval_days}D'
+  pre_dates = pd.date_range(pretest_start, periods=pretest_periods, freq=freq)
+  test_dates = pd.date_range(test_start, periods=observed_periods, freq=freq)
+  end_date = (
+      test_dates[-1] if analysis_end_date is None else analysis_end_date
+  )
+  config = api.AnalysisConfig(
+      design=design,
+      analysis_start_date=test_start,
+      analysis_end_date=end_date,
+      alpha=design_config.alpha if alpha is None else alpha,
+  )
+  all_dates = pre_dates.append(test_dates)
+  in_test = np.arange(len(all_dates)) >= pretest_periods
+
+  def _band(center: np.ndarray) -> dict[str, np.ndarray]:
+    return {
+        'lower_bound': np.where(in_test, center - 15.0, np.nan),
+        'upper_bound': np.where(in_test, center + 15.0, np.nan),
+    }
+
+  raw_types = design_config.experiment_types
+  results: dict[str, api.AnalysisMetrics] = {}
+  for cell in design.designs:
+    experiment_type = (
+        raw_types.get(cell, api.ExperimentType.HOLDBACK)
+        if isinstance(raw_types, dict)
+        else raw_types
+    )
+    per_period = lift / observed_periods
+    cumulative = np.cumsum(np.full(observed_periods, per_period))
+    frac = np.arange(1, observed_periods + 1) / observed_periods
+    width = half_width * np.sqrt(frac)
+    cumulative_lift = pd.DataFrame(
+        {
+            'lift': cumulative,
+            'lower_bound': cumulative - width,
+            'upper_bound': cumulative + width,
+        },
+        index=test_dates,
+    )
+    observed = 1_000.0 + 20.0 * np.sin(np.arange(len(all_dates)) / 4.0)
+    effect = np.concatenate([
+        np.zeros(pretest_periods),
+        np.full(observed_periods, per_period),
+    ])
+    counterfactual = (
+        observed + effect
+        if experiment_type == api.ExperimentType.GO_DARK
+        else observed - effect
+    )
+    counterfactual_df = pd.DataFrame(
+        {
+            'observed': observed,
+            'counterfactual': counterfactual,
+            **_band(counterfactual),
+        },
+        index=all_dates,
+    )
+    pointwise = pd.DataFrame(
+        {'difference': effect, **_band(effect)},
+        index=all_dates,
+    )
+    lower, upper = lift - half_width, lift + half_width
+    p_value = 0.01 if lower > 0 or upper < 0 else 0.4
+    results[cell] = api.AnalysisMetrics(
+        lift=api.Estimate(lift, lower, upper, half_width / 1.645, p_value),
+        percent_lift=api.Estimate(
+            lift / 30_000.0, lower / 30_000.0, upper / 30_000.0, 0.01, p_value
+        ),
+        cumulative_lift=cumulative_lift,
+        counterfactual_conversions=counterfactual_df,
+        pointwise_difference=pointwise,
+    )
+  return api.AnalysisResult(results=results, analysis_config=config)
+
+
+def make_analysis_data(
+    design: api.Design,
+    *,
+    observed_days: int | None = None,
+    analysis_end_date: pd.Timestamp | None = None,
+    spend_issue_geo: str | None = None,
+) -> pd.DataFrame:
+  """Returns pretest + test + cooldown geo spend/conversion data."""
+  config = design.design_config
+  assert config is not None
+  interval_days, _, pretest_periods, test_start, observed_periods = (
+      _analysis_schedule(
+          design,
+          observed_days=observed_days,
+          analysis_end_date=analysis_end_date,
+      )
+  )
+
+  treatment = set().union(*(d.treatment_geos for d in design.designs.values()))
+  geos = sorted(set(design.control_geos) | treatment)
+  cells = len(design.designs)
+  data = make_data(
+      geos,
+      n_days=(pretest_periods + observed_periods) * interval_days,
+      cells=cells,
+      include_metrics=True,
+      time_granularity=config.time_granularity,
+  )
+  planned_periods = config.experiment_duration.days // interval_days
+  test_end = test_start + pd.Timedelta(
+      days=(planned_periods - 1) * interval_days
+  )
+  in_test = (data[api.DATE] >= test_start) & (data[api.DATE] <= test_end)
+  raw_types = config.experiment_types
+  for cell, per_cell in design.designs.items():
+    experiment_type = (
+        raw_types[cell] if isinstance(raw_types, dict) else raw_types
+    )
+    column = api.SPEND if cells == 1 else f'spend_{cell}'
+    treated = data[api.LOCATION].isin(per_cell.treatment_geos) & in_test
+    data.loc[treated, column] *= _test_spend_factor(experiment_type)
+    if spend_issue_geo is not None:
+      issue = (data[api.LOCATION] == spend_issue_geo) & in_test
+      data.loc[issue & treated, column] = 100.0
+  return data
+
+
+def make_analysis_inputs(
+    design: api.Design,
+    *,
+    observed_days: int | None = None,
+    lift: float = 1_000.0,
+    half_width: float = 400.0,
+    analysis_end_date: pd.Timestamp | None = None,
+    spend_issue_geo: str | None = None,
+) -> tuple[api.AnalysisResult, pd.DataFrame]:
+  """Returns a matching `(AnalysisResult, data)` pair for `design`."""
+  if observed_days is None and analysis_end_date is None:
+    assert design.design_config is not None
+    observed_days = design.design_config.experiment_duration.days
+  result = make_analysis_result(
+      design,
+      observed_days=observed_days,
+      lift=lift,
+      half_width=half_width,
+      analysis_end_date=analysis_end_date,
+  )
+  data = make_analysis_data(
+      design,
+      observed_days=observed_days,
+      analysis_end_date=analysis_end_date,
+      spend_issue_geo=spend_issue_geo,
+  )
+  return result, data
