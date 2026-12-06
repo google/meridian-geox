@@ -14,8 +14,8 @@
 
 """Synthetic GeoX objects for reporting tests.
 
-These helpers build small but realistic `DesignSet` objects without running
-the (slow) design pipeline.
+These helpers build small but realistic `DesignSet` and `AnalysisResult`
+objects without running the (slow) design and analysis pipelines.
 """
 
 from collections.abc import Mapping, Sequence
@@ -24,11 +24,14 @@ import datetime
 from typing import cast
 
 from meridian_geox import api
+import numpy as np
 import pandas as pd
 
 TEST_DAYS = 30
 PRETEST_START = pd.Timestamp('2020-01-01')
 PRETEST_DAYS = 90
+WEEKLY_PRETEST_START = pd.Timestamp('2020-01-06')
+WEEKLY_PRETEST_WEEKS = 12
 DMA_CODES = (
     '501', '803', '602', '807', '623', '504', '511', '506', '618', '539',
     '524', '753',
@@ -42,9 +45,7 @@ def locations(n_geos: int) -> list[str]:
   return [str(200000 + int(code)) for code in DMA_CODES[:n_geos]]
 
 
-def make_data(
-    geos: Sequence[str],
-) -> pd.DataFrame:
+def make_data(geos: Sequence[str]) -> pd.DataFrame:
   """Returns daily geo data: one row per geo and date."""
   dates = pd.date_range(PRETEST_START, periods=PRETEST_DAYS)
   rows = []
@@ -61,18 +62,28 @@ def make_design(
     budget: float = 10_000.0,
     data: pd.DataFrame | None = None,
     target_budget: float | None = 12_000.0,
+    *,
+    time_granularity: api.TimeGranularity = api.TimeGranularity.DAILY,
+    experiment_duration: datetime.timedelta | None = None,
 ) -> api.Design:
   """Returns a design with the given treatment geos per cell."""
   if experiment_types is None:
     experiment_types = {cell: api.ExperimentType.HOLDBACK for cell in treatment}
+  if experiment_duration is None:
+    experiment_duration = (
+        datetime.timedelta(weeks=4)
+        if time_granularity == api.TimeGranularity.WEEKLY
+        else datetime.timedelta(days=TEST_DAYS)
+    )
   in_treatment = set()
   for gs in treatment.values():
     in_treatment.update(gs)
   control = {g for g in geos if g not in in_treatment}
   config = api.DesignConfig(
-      experiment_duration=datetime.timedelta(days=TEST_DAYS),
+      experiment_duration=experiment_duration,
       experiment_types=dict(experiment_types),
       cell_count=len(treatment),
+      time_granularity=time_granularity,
       cost_per_incremental_conversion={
           cell: 1.0
           for cell, et in experiment_types.items()
@@ -192,3 +203,144 @@ def with_metric(
   metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
   metrics.loc[metrics['cell'] == cell, column] = value
   return dataclasses.replace(design_set, design_metrics=metrics)
+
+
+def _analysis_schedule(
+    design: api.Design,
+    *,
+    observed_days: int | None = None,
+    test_start: pd.Timestamp | None = None,
+    analysis_end_date: pd.Timestamp | None = None,
+) -> tuple[int, pd.Timestamp, int, pd.Timestamp, int]:
+  """Computes the synthetic pretest and test schedule for `design`."""
+  config = design.design_config
+  assert config is not None
+  interval_days = api.GRANULARITY_SPECS[config.time_granularity].interval_days
+  is_weekly = config.time_granularity == api.TimeGranularity.WEEKLY
+  pretest_start = WEEKLY_PRETEST_START if is_weekly else PRETEST_START
+  pretest_periods = WEEKLY_PRETEST_WEEKS if is_weekly else PRETEST_DAYS
+  if test_start is None:
+    test_start = pretest_start + pd.Timedelta(
+        days=pretest_periods * interval_days
+    )
+  if observed_days is None:
+    if analysis_end_date is not None:
+      observed_periods = max(
+          1, int((analysis_end_date - test_start).days) // interval_days + 1
+      )
+    else:
+      default_days = config.experiment_duration.days + 7
+      observed_periods = max(1, (default_days - 1) // interval_days + 1)
+  else:
+    observed_periods = max(1, (observed_days - 1) // interval_days + 1)
+  return (
+      interval_days,
+      pretest_start,
+      pretest_periods,
+      test_start,
+      observed_periods,
+  )
+
+
+def make_analysis_result(
+    design: api.Design,
+    *,
+    observed_days: int | None = None,
+    lift: float = 1_000.0,
+    half_width: float = 400.0,
+    test_start: pd.Timestamp | None = None,
+    analysis_end_date: pd.Timestamp | None = None,
+    alpha: float | None = None,
+) -> api.AnalysisResult:
+  """Returns an `AnalysisResult` with a constant per-period effect per cell."""
+  design_config = design.design_config
+  assert design_config is not None
+  (
+      interval_days,
+      pretest_start,
+      pretest_periods,
+      test_start,
+      observed_periods,
+  ) = _analysis_schedule(
+      design,
+      observed_days=observed_days,
+      test_start=test_start,
+      analysis_end_date=analysis_end_date,
+  )
+
+  freq = f'{interval_days}D'
+  pre_dates = pd.date_range(pretest_start, periods=pretest_periods, freq=freq)
+  test_dates = pd.date_range(test_start, periods=observed_periods, freq=freq)
+  end_date = (
+      test_dates[-1] if analysis_end_date is None else analysis_end_date
+  )
+  config = api.AnalysisConfig(
+      design=design,
+      analysis_start_date=test_start,
+      analysis_end_date=end_date,
+      alpha=design_config.alpha if alpha is None else alpha,
+  )
+  all_dates = pre_dates.append(test_dates)
+  in_test = np.arange(len(all_dates)) >= pretest_periods
+
+  def _band(center: np.ndarray) -> dict[str, np.ndarray]:
+    return {
+        'lower_bound': np.where(in_test, center - 15.0, np.nan),
+        'upper_bound': np.where(in_test, center + 15.0, np.nan),
+    }
+
+  raw_types = design_config.experiment_types
+  results: dict[str, api.AnalysisMetrics] = {}
+  for cell in design.designs:
+    experiment_type = (
+        raw_types.get(cell, api.ExperimentType.HOLDBACK)
+        if isinstance(raw_types, dict)
+        else raw_types
+    )
+    per_period = lift / observed_periods
+    cumulative = np.cumsum(np.full(observed_periods, per_period))
+    frac = np.arange(1, observed_periods + 1) / observed_periods
+    width = half_width * np.sqrt(frac)
+    cumulative_lift = pd.DataFrame(
+        {
+            'lift': cumulative,
+            'lower_bound': cumulative - width,
+            'upper_bound': cumulative + width,
+        },
+        index=test_dates,
+    )
+    observed = 1_000.0 + 20.0 * np.sin(np.arange(len(all_dates)) / 4.0)
+    effect = np.concatenate([
+        np.zeros(pretest_periods),
+        np.full(observed_periods, per_period),
+    ])
+    counterfactual = (
+        observed + effect
+        if experiment_type == api.ExperimentType.GO_DARK
+        else observed - effect
+    )
+    counterfactual_df = pd.DataFrame(
+        {
+            'observed': observed,
+            'counterfactual': counterfactual,
+            **_band(counterfactual),
+        },
+        index=all_dates,
+    )
+    pointwise = pd.DataFrame(
+        {'difference': effect, **_band(effect)},
+        index=all_dates,
+    )
+    lower, upper = lift - half_width, lift + half_width
+    p_value = 0.01 if lower > 0 or upper < 0 else 0.4
+    results[cell] = api.AnalysisMetrics(
+        lift=api.Estimate(lift, lower, upper, half_width / 1.645, p_value),
+        percent_lift=api.Estimate(
+            lift / 30_000.0, lower / 30_000.0, upper / 30_000.0, 0.01, p_value
+        ),
+        cumulative_lift=cumulative_lift,
+        counterfactual_conversions=counterfactual_df,
+        pointwise_difference=pointwise,
+    )
+  return api.AnalysisResult(results=results, analysis_config=config)
+
