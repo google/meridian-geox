@@ -20,7 +20,7 @@ import os
 import re
 import tempfile
 import types
-from typing import Any
+from typing import Any, cast
 
 from absl.testing import absltest
 import jinja2
@@ -66,6 +66,55 @@ def _render(specs) -> str:
   )
 
 
+class CsvTest(absltest.TestCase):
+
+  def test_without_formulas(self):
+    self.assertEqual(formatter.without_formulas('=SUM(A1)'), "'=SUM(A1)")
+    self.assertEqual(formatter.without_formulas(' =SUM(A1)'), "' =SUM(A1)")
+    self.assertEqual(formatter.without_formulas('+1'), "'+1")
+    # Numbers stay numeric, including negative ones.
+    self.assertEqual(formatter.without_formulas('-1'), '-1')
+    self.assertEqual(formatter.without_formulas(-0.05), '-0.05')
+    self.assertEqual(formatter.without_formulas('-1+A1'), "'-1+A1")
+    self.assertEqual(formatter.without_formulas('@cmd'), "'@cmd")
+    self.assertEqual(formatter.without_formulas('\tx'), "'\tx")
+    self.assertEqual(formatter.without_formulas(' \tBerlin'), "' \tBerlin")
+    self.assertEqual(formatter.without_formulas('\x0b=1'), "'\x0b=1")
+    self.assertEqual(formatter.without_formulas('\x0c+1'), "'\x0c+1")
+    self.assertEqual(
+        formatter.without_formulas('\xa0=SUM(A1)'), "'\xa0=SUM(A1)"
+    )
+    self.assertEqual(formatter.without_formulas('Berlin'), 'Berlin')
+    self.assertEqual(formatter.without_formulas(None), '')
+    # Numbers the reports format, with or without an interval.
+    for text in ('-1,000 [-1,658, -342]', '-5.00%', '-$1,200', '-€2.50'):
+      self.assertEqual(formatter.without_formulas(text), text)
+    for text in ('-1+1', '-cmd', '-1 [=A1, 2]', '-1,,2', '-1_000', '-inf'):
+      self.assertEqual(formatter.without_formulas(text), "'" + text)
+
+  def test_numbers_must_match_whole_cell(self):
+    self.assertEqual(formatter.without_formulas('-1.5e3'), '-1.5e3')
+    self.assertEqual(formatter.without_formulas('-0.0'), '-0.0')
+    self.assertEqual(formatter.without_formulas('-1\n'), "'-1\n")
+
+  def test_to_csv(self):
+    csv_text = formatter.to_csv(
+        [
+            {'location': '501', 'geo_name': '=HYPERLINK("x")'},
+            {'location': '502'},
+            {'location': 'Berlin, DE\nLine 2', 'geo_name': 'Normal'},
+        ],
+        ['location', 'geo_name', '=header'],
+    )
+    self.assertEqual(
+        csv_text,
+        "location,geo_name,'=header\n"
+        '501,"\'=HYPERLINK(""x"")",\n'
+        '502,,\n'
+        '"Berlin, DE\nLine 2",Normal,\n',
+    )
+
+
 class JsonForScriptTest(absltest.TestCase):
 
   def test_escapes_script_breakers(self):
@@ -105,6 +154,109 @@ class SafetyTest(absltest.TestCase):
     with self.assertRaises(ValueError):
       formatter.TextSpec('x', links=[('Bad', 'javascript:alert(1)')])
 
+  def test_button_rejects_unsafe_mime(self):
+    for bad in ('text/html', 'image/svg+xml', 'text/csv,injected'):
+      with self.assertRaises(ValueError):
+        formatter.Button('Download', 'x', mime=cast(Any, bad))
+
+  def test_button_rejects_invalid_filename(self):
+    for bad in (
+        '',
+        '.',
+        '..',
+        '   ',
+        'dir/out.csv',
+        r'dir\out.csv',
+        'a\nb.csv',
+        'a\rb.csv',
+        'a\x00b.csv',
+        'a\x7fb.csv',
+        'report.html',
+        'REPORT.HTML',
+        'report.html.',
+        'report.html. ',
+        'report.csv.',
+        'plot.svg',
+        'evil.js',
+        'x.out',
+        'no_extension',
+        '.csv',
+    ):
+      with self.assertRaises(ValueError):
+        formatter.Button('Download', 'x', filename=bad)
+    self.assertEqual(
+        formatter.Button('Download', 'x', filename=' report.csv ').filename,
+        'report.csv',
+    )
+
+  def test_legend_item_rejects_non_hex_color(self):
+    bad_colors = (
+        'red; background-image: url(x)',
+        'rgb(0,0,0)',
+        '#12',
+        '#1234',
+        '#12345',
+        '#1234567',
+        '#12345678',
+        '#zzzzzz',
+    )
+    for bad in bad_colors:
+      with self.assertRaises(ValueError):
+        formatter.LegendItem(bad, 'Treatment', 5, '50%', 'NYC')
+
+  def test_row_template_escapes_raw_strings(self):
+    env = formatter.create_template_env()
+    block = formatter.CustomBlockSpec(
+        'row.html.jinja', {'specs': ['<script>alert(1)</script>']}
+    )
+    card = formatter.create_card_html(
+        env, formatter.CardSpec('c', 'C'), [block]
+    )
+    self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', card)
+    self.assertNotIn('<script>alert(1)</script>', card)
+
+  def test_buttons_and_legend_templates_guard_unsafe_and_empty_inputs(self):
+    env = formatter.create_template_env()
+    unsafe_buttons = formatter.CustomBlockSpec(
+        'buttons.html.jinja',
+        {
+            'buttons': [{
+                'href': 'javascript:alert(1)',
+                'filename': 'evil.csv',
+                'label': 'Click',
+            }]
+        },
+    )
+    unsafe_legend = formatter.CustomBlockSpec(
+        'legend.html.jinja',
+        {
+            'items': [{
+                'color': 'red; background-image: url(x)',
+                'title': 'Treat',
+                'count': 1,
+                'share': '10%',
+                'names': '',
+            }]
+        },
+    )
+    card = formatter.create_card_html(
+        env,
+        formatter.CardSpec('c', 'C'),
+        [unsafe_buttons, unsafe_legend],
+    )
+    self.assertNotIn('javascript:', card)
+    self.assertNotIn('<a class="geox-button"', card)
+    self.assertNotIn('background-image', card)
+    self.assertIn('geox-dot', card)
+
+    empty_card = formatter.create_card_html(
+        env,
+        formatter.CardSpec('empty', 'Empty'),
+        [formatter.ButtonsSpec([]), formatter.LegendSpec([])],
+    )
+    self.assertNotIn('geox-buttons', empty_card)
+    self.assertNotIn('geox-legend', empty_card)
+
 
 class SpecTest(absltest.TestCase):
 
@@ -116,6 +268,26 @@ class SpecTest(absltest.TestCase):
     self.assertEqual(callout.report_view, 'all_views')
     self.assertIsNone(callout.candidate)
     self.assertEqual(list(callout.links), [('Docs', 'https://example.com')])
+    table = formatter.TableSpec(['a'], [['1']])
+    self.assertEqual(table.id, '')
+    self.assertEqual(table.title, '')
+    self.assertFalse(table.selectable)
+
+  def test_download_button_has_filename(self):
+    self.assertEqual(formatter.Button('CSV', 'a,b').filename, 'download.csv')
+
+  def test_button_href_round_trips_payload(self):
+    cases: tuple[tuple[formatter.DownloadMime, str, str], ...] = (
+        ('text/csv', 'a,b\n1,2', 'x.csv'),
+        ('text/plain', 'plain text', 'x.txt'),
+        ('application/json', '{"ok":true}', 'x.json'),
+    )
+    for mime, payload, filename in cases:
+      button = formatter.Button('Download', payload, filename, mime=mime)
+      prefix = f'data:{mime};charset=utf-8;base64,'
+      self.assertTrue(button.href.startswith(prefix))
+      decoded = base64.b64decode(button.href[len(prefix) :]).decode('utf-8')
+      self.assertEqual(decoded, payload)
 
 
 class PageTest(absltest.TestCase):
@@ -309,6 +481,96 @@ class PageTest(absltest.TestCase):
 
 class CreateSummaryHtmlTest(absltest.TestCase):
 
+  def _html(self) -> str:
+    env = formatter.create_template_env()
+    card = formatter.create_card_html(
+        env,
+        formatter.CardSpec('summary', 'Summary <title>', cue='Select one'),
+        [
+            formatter.TextSpec('<script>alert(1)</script>'),
+            formatter.StatsSectionSpec(
+                [formatter.StatsSpec('Lift', '+5%', note='90% CI: 1% to 9%')]
+            ),
+            formatter.CalloutSpec('Careful', title='Note', tone='warning'),
+            formatter.TableSpec(
+                ['Option', 'MDE'],
+                [['Option 1', '2%'], ['Option 2', '3%']],
+                row_ids=['a', 'b'],
+                selectable=True,
+            ),
+            formatter.LegendSpec(
+                [formatter.LegendItem('#1A73E8', 'Treatment', 10, '50%', 'NYC')]
+            ),
+            formatter.SectionSpec(
+                title='Checks',
+                checks=[{'status': 'pass', 'text': 'Fit OK', 'detail': '0.9'}],
+                paragraphs=[{'label': 'Note', 'text': 'Body'}],
+            ),
+            _chart_spec(
+                reading_guide='Guide',
+                candidate='a',
+                errors=['One err'],
+                warnings=['One warn'],
+                infos=['One note'],
+            ),
+            None,
+            formatter.ButtonsSpec([
+                formatter.Button('Download', 'a,b\n1,2\n', 'g.csv'),
+            ]),
+            formatter.TextSpec('Analyst only', report_view='full_only'),
+            formatter.RowSpec(
+                [formatter.TextSpec('left'), None, formatter.TextSpec('right')]
+            ),
+        ],
+    )
+    return formatter.create_summary_html(
+        env,
+        'Design <report>',
+        [card],
+        subtitle='Sub',
+        chips=[formatter.ChipSpec('Cells', '1')],
+        default_candidate='a',
+    )
+
+  def test_structure(self):
+    html = self._html()
+    self.assertIn('<card id="summary" data-report-view="all_views">', html)
+    self.assertIn('data-geox-view="all_views"', html)
+    self.assertIn('data-report-view="full_only"', html)
+    self.assertIn('data-design-id="a"', html)
+    self.assertIn(
+        '<chart data-report-view="all_views" data-candidate="a"'
+        ' class="geox-chart-frame">',
+        html,
+    )
+    self.assertIn('<div class="geox-row">', html)
+    self.assertIn('<p data-report-view="all_views">left</p>', html)
+    self.assertIn('<p data-report-view="all_views">right</p>', html)
+    self.assertIn('<stats-section', html)
+    self.assertIn('<chips>', html)
+    self.assertIn('download="g.csv"', html)
+    self.assertIn('Save Executive PDF', html)
+    self.assertIn('Select one', html)
+    self.assertIn('How to read', html)
+    self.assertIn('style="background:#1A73E8"', html)
+    self.assertIn('10 geos, 50% of conversions', html)
+    self.assertIn('Fit OK', html)
+    self.assertIn('One err', html)
+    self.assertIn('One warn', html)
+    self.assertIn('One note', html)
+    self.assertIn('.geox-row > *', html)
+    self.assertIn(
+        '.geox-header-actions, card-cue, chart-tools, .geox-buttons', html
+    )
+    self.assertIn(
+        '.geox-dot { -webkit-print-color-adjust: exact;'
+        ' print-color-adjust: exact; }',
+        html,
+    )
+    specs = _extract_specs(html)
+    self.assertEqual(list(specs), ['geox-chart-1'])
+    self.assertEqual(specs['geox-chart-1']['mark'], 'line')
+
   def test_hoists_resources(self):
     payload = json.dumps({'type': 'FeatureCollection', 'pad': 'x' * 2000})
     uri = (
@@ -382,6 +644,101 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     )
     self.assertEqual(list(_extract_specs(html2)), ['first-id'])
     self.assertEqual(html2.count('id="geox-resource-'), 0)
+
+  def test_collapsed_table(self):
+    html = _render([
+        formatter.TableSpec(
+            ['a'],
+            [['1']],
+            title='Geos',
+            row_tones=['info'],
+            collapsed_summary='Show all geos',
+        )
+    ])
+    self.assertIn('<summary>Show all geos</summary>', html)
+    self.assertIn('geox-row-info', html)
+    self.assertIn('<thead>', html)
+    self.assertIn('<tbody>', html)
+
+  def test_selectable_table_uses_row_select_button(self):
+    html = _render([
+        formatter.TableSpec(
+            ['Option', 'MDE'],
+            [['Option 1', '2%'], ['Other', '3%']],
+            title='Candidates',
+            row_ids=['cand1', ''],
+            selectable=True,
+        )
+    ])
+    self.assertIn(
+        '<tr class="chart-table-row-values" data-design-id="cand1">', html
+    )
+    self.assertIn(
+        '<td><button type="button" class="geox-row-select"'
+        ' aria-pressed="false">Option 1</button></td>',
+        html,
+    )
+    self.assertIn(
+        "button.setAttribute('aria-pressed', String(isSelected))", html
+    )
+    self.assertIn('<td>2%</td>', html)
+    self.assertIn('<td>Other</td>', html)
+    self.assertNotIn('role="button"', html)
+    self.assertEqual(html.count('class="geox-row-select"'), 1)
+    self.assertIn(
+        '.geox-selectable tr[data-design-id]:not(.geox-selected):hover', html
+    )
+    self.assertNotIn("row.addEventListener('keydown'", html)
+
+  def test_row_spec_registers_nested_charts(self):
+    html = _render([
+        formatter.RowSpec([
+            _chart_spec(),
+            formatter.LegendSpec([
+                formatter.LegendItem('#abc', 'Solo', 1, '10%', ''),
+            ]),
+        ])
+    ])
+    self.assertEqual(list(_extract_specs(html)), ['geox-chart-1'])
+    self.assertIn('1 geo, 10% of conversions', html)
+    self.assertNotIn('<span class="geox-detail">', html)
+
+  def test_table_findings_and_row_tones(self):
+    html = _render([
+        formatter.TableSpec(
+            ['Option', 'MDE'],
+            [['A', '1%'], ['B', '2%'], ['C', '3%']],
+            title='Findings',
+            row_tones=['success', 'warning', 'error'],
+            errors=['Bad <err>'],
+            warnings=['Check <warn>'],
+            infos=['Note <info>'],
+        )
+    ])
+    for expected in (
+        'geox-row-success',
+        'geox-row-warning',
+        'geox-row-error',
+        '<errors>',
+        'Bad &lt;err&gt;',
+        '<warnings>',
+        'Check &lt;warn&gt;',
+        '<infos>',
+        'Note &lt;info&gt;',
+    ):
+      self.assertIn(expected, html)
+
+  def test_row_spec_scoping(self):
+    html = _render([
+        formatter.RowSpec(
+            [formatter.TextSpec('Only analyst')],
+            report_view='full_only',
+            candidate='cand1',
+        )
+    ])
+    self.assertIn(
+        '<div data-report-view="full_only" data-candidate="cand1">', html
+    )
 
   def test_findings_description_and_reading_guide(self):
     html = _render([
@@ -506,6 +863,37 @@ class SpecValidationTest(absltest.TestCase):
     links.append(('More', 'https://example.org'))
     self.assertEqual(spec.links, (('Docs', 'https://example.com'),))
 
+  def test_container_specs_store_sequences_as_tuples(self):
+    buttons = [formatter.Button('CSV', 'a,b')]
+    buttons_spec = formatter.ButtonsSpec(buttons)
+    buttons.append(formatter.Button('Extra', 'c,d'))
+    self.assertIsInstance(buttons_spec.buttons, tuple)
+    self.assertLen(buttons_spec.buttons, 1)
+
+    items = [formatter.LegendItem('#1A73E8', 'Treat', 2, '50%', 'NYC')]
+    legend_spec = formatter.LegendSpec(items)
+    items.append(formatter.LegendItem('#34A853', 'Ctrl', 2, '50%', 'LA'))
+    self.assertIsInstance(legend_spec.items, tuple)
+    self.assertLen(legend_spec.items, 1)
+
+    children: list[formatter.Spec | None] = [formatter.TextSpec('Left')]
+    row_spec = formatter.RowSpec(children)
+    children.append(formatter.TextSpec('Right'))
+    self.assertIsInstance(row_spec.specs, tuple)
+    self.assertLen(row_spec.specs, 1)
+
+  def test_container_specs_reject_wrong_element_types(self):
+    with self.assertRaisesRegex(TypeError, 'Button'):
+      formatter.ButtonsSpec(cast(Any, [{'href': 'javascript:alert(1)'}]))
+    with self.assertRaisesRegex(TypeError, 'LegendItem'):
+      formatter.LegendSpec(cast(Any, [{'color': 'red'}]))
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      formatter.RowSpec(cast(Any, 'abc'))
+    with self.assertRaisesRegex(TypeError, 'Spec instances or None'):
+      formatter.RowSpec(cast(Any, [formatter.Button('x', 'y')]))
+    with self.assertRaisesRegex(TypeError, 'Spec instances or None'):
+      formatter.RowSpec(cast(Any, [formatter.StatsSpec('T', '1')]))
+
   def test_template_params_reject_reserved_keys(self):
     for key in ('report_view', 'candidate'):
       with self.assertRaisesRegex(ValueError, key):
@@ -517,6 +905,53 @@ class SpecValidationTest(absltest.TestCase):
       formatter.CalloutSpec('x', tone='warn')  # type: ignore[arg-type]
     with self.assertRaisesRegex(ValueError, 'Unsupported Stats tone'):
       formatter.StatsSpec('Title', '10', tone='fail')  # type: ignore[arg-type]
+
+
+class TableSpecTest(absltest.TestCase):
+
+  def _table(self, **kwargs):
+    return formatter.TableSpec(
+        ['a'], [['1'], ['2']], title='T', id='t', **kwargs
+    )
+
+  def test_valid(self):
+    headers = ['a']
+    rows = [['1'], ['2']]
+    row_ids = ['x', 'y']
+    table = formatter.TableSpec(
+        headers, rows, row_ids=row_ids, selectable=True, row_tones=['info'] * 2
+    )
+    headers.append('b')
+    rows[0].append('extra')
+    row_ids.append('z')
+    self.assertEqual(table.column_headers, ('a',))
+    self.assertEqual(table.row_values, (('1',), ('2',)))
+    self.assertEqual(table.row_ids, ('x', 'y'))
+
+  def test_row_lengths_must_match(self):
+    with self.assertRaisesRegex(ValueError, 'column_headers'):
+      formatter.TableSpec(['a', 'b'], [['1']])
+    with self.assertRaisesRegex(ValueError, 'row_ids'):
+      self._table(row_ids=['x'])
+    with self.assertRaisesRegex(ValueError, 'row_tones'):
+      self._table(row_tones=['info'])
+
+  def test_selectable_needs_row_ids(self):
+    with self.assertRaisesRegex(ValueError, 'row_ids'):
+      self._table(selectable=True)
+
+  def test_rejects_invalid_row_tones_and_scalar_sequences(self):
+    for bad_tones in (['warn', 'info'], ['info', 'warn']):
+      with self.assertRaisesRegex(ValueError, 'Unsupported Table row tone'):
+        self._table(row_tones=cast(Any, bad_tones))
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      formatter.TableSpec(cast(Any, 'ab'), [['1', '2']])
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      formatter.TableSpec(['a'], cast(Any, '1'))
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      formatter.TableSpec(['a', 'b'], cast(Any, ['12']))
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      self._table(warnings=cast(Any, 'Check failed'))
 
 
 class DefaultCandidateTest(absltest.TestCase):
