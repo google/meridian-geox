@@ -32,6 +32,7 @@ GREY_900 = '#202124'
 GREY_700 = '#5F6368'
 GREY_500 = '#9AA0A6'
 GREY_300 = '#DADCE0'
+GREY_200 = '#E8EAED'
 GREY_100 = '#F1F3F4'
 
 # Semantic palette.
