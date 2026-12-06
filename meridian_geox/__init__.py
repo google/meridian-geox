@@ -37,6 +37,7 @@ from .api import Methodology
 from .api import QualityCheckConfig
 from .api import QualityCheckResult
 from .api import TestType
+from .api import TimeGranularity
 from .data_quality.data_quality import check_analysis_data_quality
 from .data_quality.data_quality import check_design_data_quality
 from .design import compare_designs

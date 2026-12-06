@@ -23,6 +23,9 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
+* Add native weekly data ingestion support via `TimeGranularity.WEEKLY` on
+  `DesignConfig.time_granularity`, validating 7-day intervals and slicing
+  design, analysis, and data quality windows by period counts.
 * Add `calibration_metrics` (`CalibrationMetrics`) to `AnalysisResult` with
   `geo_spend` (`dict[str, GeoSpend]`): daily observed and counterfactual spend
   per treatment geo over the pre-test and test periods, with the test-period
