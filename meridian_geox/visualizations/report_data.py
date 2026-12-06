@@ -12,24 +12,36 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Report data derived from GeoX design objects.
+"""Report data derived from GeoX design and analysis objects.
 
-Everything here is computed from objects `run_design` already produces
-(`DesignSet`, `Design`); no model is re-run and no chart is drawn.
+Everything here is computed from objects `run_design` and `analyze` already
+produce (`DesignSet`, `Design`, `AnalysisResult`); no model is re-run and no
+chart is drawn.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 import math
+import re
 import types
+from typing import Any
 
 from meridian_geox import api
 from meridian_geox import util
 from meridian_geox.visualizations import report_text
-
+import pandas as pd
 
 # Relative tolerance of the goal checks, so float noise never misses a goal.
 _GOAL_REL_TOL = 1e-9
+_MULTICELL_SPEND = re.compile(api.MULTICELL_SPEND_REGEX)
+_CONTROL_LABEL = 'Control'
+
+# Go-dark treatment geos may keep at most this share of their pretest spend.
+_GO_DARK_MAX_SPEND_SHARE = 0.1
+# Relative tolerance when comparing observed vs. planned spend changes.
+_PLAN_TOLERANCE = 0.25
+# Absolute relative spend change at or below which a shift is treated as flat.
+_FLAT_SPEND_THRESHOLD = 0.005
 
 
 @dataclasses.dataclass(frozen=True)
@@ -414,4 +426,943 @@ def design_summaries(
   return [
       dataclasses.replace(s, rank=rank, name=report_text.option_name(rank))
       for rank, s in enumerate(ranked, start=1)
+  ]
+
+
+def normalize_geo_metadata(
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None,
+) -> Mapping[str, str]:
+  """Normalizes `{location: geo_name}` from a mapping, DataFrame, or None."""
+  if geo_metadata is None:
+    return {}
+  if isinstance(geo_metadata, Mapping):
+    pairs = geo_metadata.items()
+  elif isinstance(geo_metadata, pd.DataFrame):
+    name_col = next(
+        (col for col in ('geo_name', 'name') if col in geo_metadata.columns),
+        None,
+    )
+    if api.LOCATION not in geo_metadata.columns or name_col is None:
+      raise ValueError(
+          f"geo_metadata DataFrame needs {api.LOCATION!r} and 'geo_name' or"
+          " 'name'."
+      )
+    pairs = zip(geo_metadata[api.LOCATION], geo_metadata[name_col], strict=True)
+  else:
+    raise TypeError(
+        'geo_metadata must be a mapping, DataFrame, or None, got'
+        f' {type(geo_metadata).__name__}.'
+    )
+  result: dict[str, str] = {}
+  for raw_location, raw_name in pairs:
+    if not (pd.isna(raw_location) or pd.isna(raw_name)):
+      location, geo_name = str(raw_location).strip(), str(raw_name).strip()
+      if location and geo_name:
+        result[location] = geo_name
+  return result
+
+
+def _filter_excluded_dates(
+    data: pd.DataFrame, excluded_dates: Collection[Any]
+) -> pd.DataFrame:
+  if excluded_dates and api.DATE in data.columns:
+    dates = pd.to_datetime(data[api.DATE])
+    return data[~dates.isin(pd.to_datetime(list(excluded_dates)))]
+  return data
+
+
+@dataclasses.dataclass(frozen=True)
+class GeoSplit:
+  """Group geo counts and pretest conversion shares for a design."""
+
+  n_treatment: int
+  n_control: int
+  n_excluded: int
+  treatment_share: float | None
+  cell_counts: tuple[tuple[str, int], ...]
+  cell_shares: Mapping[str, float | None]
+
+
+def geo_split(design: api.Design, data: pd.DataFrame | None = None) -> GeoSplit:
+  """Computes group geo counts and conversion shares for a design."""
+  source = data if data is not None else design.data
+  totals: dict[str, float] = {}
+  if (
+      source is not None
+      and api.LOCATION in source.columns
+      and api.CONVERSIONS in source.columns
+  ):
+    frame = _filter_excluded_dates(source, design.excluded_dates)
+    grouped = frame.groupby(frame[api.LOCATION].astype(str))[
+        api.CONVERSIONS
+    ].sum()
+    totals = {
+        str(location): float(conversions)
+        for location, conversions in grouped.items()
+    }
+
+  treatment_geos: set[str] = set()
+  cell_counts: list[tuple[str, int]] = []
+  cell_conversions: dict[str, float] = {}
+  for cell, label in group_labels(design).items():
+    geos = {str(geo) for geo in design.designs[cell].treatment_geos}
+    treatment_geos.update(geos)
+    cell_counts.append((label, len(geos)))
+    cell_conversions[label] = sum(totals.get(geo, 0.0) for geo in geos)
+
+  control_geos = {str(geo) for geo in design.control_geos}
+  excluded_geos = {str(geo) for geo in design.excluded_geos}
+  all_design_geos = treatment_geos | control_geos | excluded_geos
+  total_conversions = sum(totals.get(geo, 0.0) for geo in all_design_geos)
+  denominator = total_conversions if total_conversions > 0 else None
+  return GeoSplit(
+      n_treatment=len(treatment_geos),
+      n_control=len(control_geos),
+      n_excluded=len(excluded_geos),
+      treatment_share=(
+          sum(totals.get(geo, 0.0) for geo in treatment_geos) / denominator
+          if denominator is not None
+          else None
+      ),
+      cell_counts=tuple(cell_counts),
+      cell_shares=types.MappingProxyType({
+          label: conversions / denominator if denominator is not None else None
+          for label, conversions in cell_conversions.items()
+      }),
+  )
+
+
+def spend_columns(
+    data: pd.DataFrame, cells: Sequence[str] | None = None
+) -> Mapping[str, str]:
+  """Maps cell names to spend column names in `data` in cell-ID order."""
+  column_names = {str(column) for column in data.columns}
+  target = set(cells) if cells is not None else None
+  multicell_columns = {
+      column[len('spend_') :]: column
+      for column in column_names
+      if _MULTICELL_SPEND.fullmatch(column)
+  }
+  if multicell_columns:
+    if target is not None:
+      multicell_columns = {
+          cell: column
+          for cell, column in multicell_columns.items()
+          if cell in target
+      }
+    return {
+        cell: multicell_columns[cell]
+        for cell in sorted(multicell_columns, key=util.cell_id_from_cell_name)
+    }
+  if api.SPEND in column_names and (target is None or target == {api.CELL_1}):
+    return {api.CELL_1: api.SPEND}
+  return {}
+
+
+def spend_changes(
+    design: api.Design,
+) -> Sequence[tuple[str, api.ExperimentType, float, float | None]]:
+  """Returns `(label, experiment_type, budget, planned_change)` per cell."""
+  labels, budgets = group_labels(design), _cell_budgets(design)
+  changes: list[tuple[str, api.ExperimentType, float, float | None]] = []
+  for cell, experiment_type in experiment_types(design).items():
+    amount = float(design.designs[cell].budget)
+    planned = None
+    if experiment_type != api.ExperimentType.HOLDBACK:
+      constraint = budgets.get(cell)
+      budget_pct = constraint.budget_pct if constraint is not None else None
+      if budget_pct is not None:
+        planned = float(budget_pct)
+      elif experiment_type == api.ExperimentType.GO_DARK:
+        planned = -1.0
+      else:
+        planned = 1.0
+    changes.append((labels[cell], experiment_type, amount, planned))
+  return changes
+
+
+def treatment_bau_spend(
+    design: api.Design,
+    cell: str | None = None,
+    data: pd.DataFrame | None = None,
+) -> float | None:
+  """Estimates pretest BAU spend over the test duration.
+
+  Args:
+    design: Experiment design providing cells, duration, and default data.
+    cell: Cell name to estimate; `None` sums across all cells.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    Estimated BAU spend over `design.design_config.experiment_duration`, or
+    `None` if config, required columns, spend columns, or spend rows are
+    missing for any target cell.
+
+  Raises:
+    ValueError: If `cell` is not in `design.designs`.
+  """
+  if cell is not None and cell not in design.designs:
+    raise ValueError(f'Unknown cell {cell!r}.')
+  source = data if data is not None else design.data
+  if (
+      not design.designs
+      or design.design_config is None
+      or source is None
+      or api.LOCATION not in source.columns
+      or api.DATE not in source.columns
+  ):
+    return None
+
+  target_cells = (
+      [cell]
+      if cell is not None
+      else sorted(design.designs, key=util.cell_id_from_cell_name)
+  )
+  spend_cols_by_cell = spend_columns(source, list(design.designs))
+  granularity_spec = api.GRANULARITY_SPECS[
+      design.design_config.time_granularity
+  ]
+  n_periods = granularity_spec.to_periods(
+      design.design_config.experiment_duration
+  )
+  frame = _filter_excluded_dates(source, design.excluded_dates)
+  locations = frame[api.LOCATION].astype(str)
+
+  total_bau = 0.0
+  for target_cell in target_cells:
+    spend_column = spend_cols_by_cell.get(target_cell)
+    if spend_column is None:
+      return None
+    geos = {str(geo) for geo in design.designs[target_cell].treatment_geos}
+    by_period = (
+        frame[locations.isin(geos)]
+        .groupby(api.DATE)[spend_column]
+        .sum()
+        .sort_index()
+    )
+    if by_period.empty:
+      return None
+    total_bau += float(
+        by_period.iloc[-n_periods:].sum()
+        if len(by_period) >= n_periods
+        else by_period.mean() * n_periods
+    )
+  return total_bau
+
+
+# --------------------------------------------------------------------------
+# Analysis.
+# --------------------------------------------------------------------------
+
+
+def _lower_columns(data: pd.DataFrame) -> pd.DataFrame:
+  """Returns a shallow copy of `data` with lowercased string column names."""
+  frame = data.copy(deep=False)
+  frame.columns = pd.Index(str(column).lower() for column in frame.columns)
+  return frame
+
+
+def _relative_change(before: float, after: float) -> float | None:
+  """Returns `(after / before) - 1`, or `None` when `before` is non-positive."""
+  return after / before - 1.0 if before > 0 else None
+
+
+def _spend_by_geo(
+    frame: pd.DataFrame,
+    geos: Collection[str],
+    column: str,
+    n_periods: int,
+) -> pd.Series:
+  """Returns average per-period spend per geo over `n_periods`."""
+  rows = frame[frame[api.LOCATION].astype(str).isin(geos)]
+  if rows.empty:
+    return pd.Series(dtype=float)
+  return (
+      rows.groupby(rows[api.LOCATION].astype(str))[column].sum()
+      / max(n_periods, 1)
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class AnalysisWindow:
+  """Planned and observed date bounds for an analysis run.
+
+  Attributes:
+    start: First period timestamp of the analysis window.
+    end: Last period timestamp of the analysis window (may extend past
+      `planned_end` to include a cooldown period).
+    planned_days: Planned test duration in calendar days (must be at least
+      `interval_days`).
+    interval_days: Calendar days per data period (`1` for daily, `7` for
+      weekly).
+  """
+
+  start: pd.Timestamp
+  end: pd.Timestamp
+  planned_days: int
+  interval_days: int = 1
+
+  def __post_init__(self):
+    if self.interval_days <= 0:
+      raise ValueError(
+          f'interval_days must be positive, got {self.interval_days}.'
+      )
+    if self.planned_days < self.interval_days:
+      raise ValueError(
+          f'planned_days ({self.planned_days}) must be at least'
+          f' interval_days ({self.interval_days}).'
+      )
+    if self.end < self.start:
+      raise ValueError(
+          f'end ({self.end}) must be on or after start ({self.start}).'
+      )
+
+  @property
+  def observed_periods(self) -> int:
+    """Number of analysed periods."""
+    return int((self.end - self.start).days) // self.interval_days + 1
+
+  @property
+  def observed_days(self) -> int:
+    """Inclusive calendar days spanned by the analysed periods."""
+    return self.observed_periods * self.interval_days
+
+  @property
+  def planned_periods(self) -> int:
+    """Number of planned test periods."""
+    return self.planned_days // self.interval_days
+
+  @property
+  def planned_end(self) -> pd.Timestamp:
+    """Last planned test period timestamp based on `planned_days`."""
+    return self.start + pd.Timedelta(
+        days=(self.planned_periods - 1) * self.interval_days
+    )
+
+  @property
+  def cooldown_periods(self) -> int:
+    """Number of cooldown periods after `planned_end`."""
+    return max(0, self.observed_periods - self.planned_periods)
+
+  @property
+  def cooldown_days(self) -> int:
+    """Number of analysed calendar days after `planned_end`."""
+    return self.cooldown_periods * self.interval_days
+
+  @property
+  def test_end(self) -> pd.Timestamp:
+    """Last analysed timestamp that falls within the planned test period."""
+    return min(self.end, self.planned_end)
+
+  @property
+  def cooldown_start(self) -> pd.Timestamp:
+    """First period timestamp after `planned_end`."""
+    return self.planned_end + pd.Timedelta(days=self.interval_days)
+
+  @property
+  def is_weekly(self) -> bool:
+    """Whether each period spans one week."""
+    return self.interval_days == 7
+
+  @property
+  def period_unit(self) -> str:
+    """Singular unit name for one period (`'week'` or `'day'`)."""
+    return 'week' if self.is_weekly else 'day'
+
+
+def analysis_window(result: api.AnalysisResult) -> AnalysisWindow:
+  """Returns the planned and observed date window of `result`.
+
+  `end` is clamped to the latest observed period inside
+  `[analysis_start_date, analysis_end_date]` when `counterfactual_conversions`
+  stops before `analysis_end_date`, so empty trailing dates never create a
+  phantom cooldown band.
+
+  Args:
+    result: Analysis output providing the config and per-cell time series.
+  """
+  config = result.analysis_config
+  design_config = config.design.design_config
+  assert design_config is not None
+  start = pd.Timestamp(config.analysis_start_date)
+  end = pd.Timestamp(config.analysis_end_date)
+  observed_ends: list[pd.Timestamp] = []
+  for metrics in result.results.values():
+    if metrics.counterfactual_conversions.empty:
+      continue
+    idx = pd.to_datetime(metrics.counterfactual_conversions.index)
+    in_range = idx[(idx >= start) & (idx <= end)]
+    if not in_range.empty:
+      observed_ends.append(pd.Timestamp(in_range.max()))
+  if observed_ends:
+    end = max(observed_ends)
+  interval_days = api.GRANULARITY_SPECS[
+      design_config.time_granularity
+  ].interval_days
+  planned_days = design_config.experiment_duration.days
+  return AnalysisWindow(
+      start=start,
+      end=end,
+      planned_days=planned_days,
+      interval_days=interval_days,
+  )
+
+
+def confidence_level(result: api.AnalysisResult) -> float:
+  """Returns the confidence level (`1 - alpha`) of `result`."""
+  alpha = result.analysis_config.alpha
+  assert alpha is not None
+  return 1.0 - float(alpha)
+
+
+@dataclasses.dataclass(frozen=True)
+class EffectSplit:
+  """Incremental effect split between the planned test and cooldown periods.
+
+  Attributes:
+    test_effect: Cumulative lift at the planned test end.
+    cooldown_effect: Additional lift accrued during the cooldown period.
+    test_lower: Lower confidence bound of `test_effect`, or `None` if absent.
+    test_upper: Upper confidence bound of `test_effect`, or `None` if absent.
+  """
+
+  test_effect: float
+  cooldown_effect: float
+  test_lower: float | None = None
+  test_upper: float | None = None
+
+
+def effect_split(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> EffectSplit | None:
+  """Splits cumulative lift at `window.planned_end` into test vs. cooldown.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `cumulative_lift`.
+    window: Analysis date window.
+
+  Returns:
+    An `EffectSplit`, or `None` when there is no cooldown period, when
+    `cumulative_lift` is missing/empty, when `cumulative_lift` does not span
+    both sides of `window.planned_end`, or when split `lift` values are
+    non-finite.
+  """
+  cumulative = metrics.cumulative_lift
+  if window.cooldown_days <= 0 or cumulative is None or cumulative.empty:
+    return None
+  frame = cumulative.copy()
+  frame.index = pd.to_datetime(frame.index)
+  frame = frame.sort_index()
+  frame = frame[(frame.index >= window.start) & (frame.index <= window.end)]
+  in_test = frame[frame.index <= window.planned_end]
+  if in_test.empty or len(in_test) == len(frame):
+    return None
+  test_end_row = in_test.iloc[-1]
+  test_effect = float(test_end_row['lift'])
+  total_effect = float(frame['lift'].iloc[-1])
+  if not (math.isfinite(test_effect) and math.isfinite(total_effect)):
+    return None
+
+  def _bound(column: str) -> float | None:
+    if pd.isna(test_end_row[column]):
+      return None
+    return float(test_end_row[column])
+
+  return EffectSplit(
+      test_effect=test_effect,
+      cooldown_effect=total_effect - test_effect,
+      test_lower=_bound('lower_bound'),
+      test_upper=_bound('upper_bound'),
+  )
+
+
+def window_totals(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> tuple[float, float]:
+  """Returns `(observed, counterfactual)` totals over `[window.start, end]`.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `counterfactual_conversions`.
+    window: Analysis date window.
+
+  Returns:
+    `(observed_total, counterfactual_total)`, or `nan` for any column when the
+    counterfactual DataFrame is missing, empty, has no rows within the analysis
+    window, or has only NaN values in the window.
+  """
+  frame = metrics.counterfactual_conversions
+  if frame is None or frame.empty:
+    return float('nan'), float('nan')
+  dates = pd.to_datetime(frame.index)
+  in_window = frame[(dates >= window.start) & (dates <= window.end)]
+  if in_window.empty:
+    return float('nan'), float('nan')
+  return (
+      float(in_window['observed'].sum(min_count=1)),
+      float(in_window['counterfactual'].sum(min_count=1)),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class DailyGap:
+  """Summary of per-period pointwise differences over the analysis window.
+
+  Attributes:
+    mean: Mean per-period pointwise difference across the analysed periods.
+    periods: Number of analysed periods included in the mean (days for daily
+      data, weeks for weekly data).
+    periods_above_zero: Count of periods whose lower confidence bound stays
+      strictly above zero, or `None` when lower bounds are unavailable.
+  """
+
+  mean: float
+  periods: int
+  periods_above_zero: int | None
+
+
+def daily_gap(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> DailyGap | None:
+  """Summarizes the per-period gap between observed and counterfactual KPI.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `pointwise_difference`.
+    window: Analysis date window.
+
+  Returns:
+    A `DailyGap` summary over `[window.start, window.end]`, or `None` when
+    `pointwise_difference` is missing, empty, or has no finite differences
+    inside the window.
+  """
+  frame = metrics.pointwise_difference
+  if frame is None or frame.empty:
+    return None
+  dates = pd.to_datetime(frame.index)
+  inside = frame[(dates >= window.start) & (dates <= window.end)]
+  valid = inside[inside['difference'].notna()]
+  if valid.empty:
+    return None
+  mean = float(valid['difference'].mean())
+  if not math.isfinite(mean):
+    return None
+  above_zero: int | None = None
+  if valid['lower_bound'].notna().any():
+    above_zero = int((valid['lower_bound'] > 0).sum())
+  return DailyGap(
+      mean=mean,
+      periods=len(valid),
+      periods_above_zero=above_zero,
+  )
+
+
+def _is_flat_spend_change(change: float) -> bool:
+  """Whether a relative spend shift is too small to distinguish from flat."""
+  return abs(change) <= _FLAT_SPEND_THRESHOLD
+
+
+def _pretest_mask(
+    dates: pd.Series,
+    window: AnalysisWindow,
+    pretest_end_date: pd.Timestamp | None,
+) -> pd.Series:
+  """Returns a boolean mask for pretest dates respecting `pretest_end_date`."""
+  if pretest_end_date is not None:
+    return dates <= pd.Timestamp(pretest_end_date)
+  return dates < window.start
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreparedSpendData:
+  """Pre-parsed spend input shared by `spend_by_group` and `execution_checks`."""
+
+  frame: pd.DataFrame
+  dates: pd.Series
+  locations: pd.Series
+  window: AnalysisWindow
+  pretest_mask: pd.Series
+  spend_cols: Mapping[str, str]
+  control_geos: set[str]
+
+
+def _prepare_spend_data(
+    result: api.AnalysisResult,
+    data: pd.DataFrame | None,
+) -> _PreparedSpendData | None:
+  """Normalizes spend input, resolves spend columns, and parses date bounds."""
+  if data is None:
+    return None
+  frame = _lower_columns(data)
+  if api.DATE not in frame.columns or api.LOCATION not in frame.columns:
+    return None
+  design = result.analysis_config.design
+  spend_cols = spend_columns(frame, list(design.designs))
+  if not spend_cols:
+    return None
+  control_geos = {str(geo) for geo in design.control_geos}
+  study_geos = control_geos.union(*(
+      {str(geo) for geo in per_cell.treatment_geos}
+      for per_cell in design.designs.values()
+  ))
+  frame = _filter_excluded_dates(frame, result.excluded_dates)
+  frame = frame[frame[api.LOCATION].astype(str).isin(study_geos)]
+  window = analysis_window(result)
+  dates = pd.to_datetime(frame[api.DATE])
+  pretest_mask = _pretest_mask(
+      dates, window, result.analysis_config.pretest_end_date
+  )
+  return _PreparedSpendData(
+      frame=frame,
+      dates=dates,
+      locations=frame[api.LOCATION].astype(str),
+      window=window,
+      pretest_mask=pretest_mask,
+      spend_cols=spend_cols,
+      control_geos=control_geos,
+  )
+
+
+def spend_by_group(
+    result: api.AnalysisResult, data: pd.DataFrame, cell: str
+) -> pd.DataFrame:
+  """Returns per-period total and pretest-indexed spend for `cell` and control.
+
+  Excludes `result.excluded_dates`, post-window dates after
+  `analysis_window(result).end`, and any washout gap between
+  `result.analysis_config.pretest_end_date` and `window.start`. Group names use
+  short labels (`'Treatment'` for single-cell, `'Treatment 1'` for multi-cell)
+  and `'Control'` so chart legends and execution checks share one label
+  vocabulary.
+
+  Args:
+    result: Analysis output providing the design and date bounds.
+    data: Input geo table containing `date`, `location`, and spend columns.
+    cell: Cell name in `result.analysis_config.design.designs`.
+
+  Returns:
+    A DataFrame with columns `['date', 'group', 'spend', 'index']` where
+    `index` scales each group's spend to its pretest mean = 100 (`NaN` when a
+    group has no positive pretest baseline), or an empty DataFrame with those
+    columns when spend or required columns are absent.
+
+  Raises:
+    ValueError: If `cell` is not in `result.analysis_config.design.designs`.
+  """
+  design = result.analysis_config.design
+  if cell not in design.designs:
+    raise ValueError(f'Unknown cell {cell!r}.')
+  empty = pd.DataFrame(columns=['date', 'group', 'spend', 'index'])
+  prepared = _prepare_spend_data(result, data)
+  if prepared is None:
+    return empty
+  column = prepared.spend_cols.get(cell)
+  if column is None:
+    return empty
+
+  window = prepared.window
+  pretest_end = result.analysis_config.pretest_end_date
+  short_treatment = report_text.short_label(group_labels(design)[cell])
+  treatment = {str(geo) for geo in design.designs[cell].treatment_geos}
+  group = pd.Series(None, index=prepared.frame.index, dtype=object)
+  group[prepared.locations.isin(prepared.control_geos)] = _CONTROL_LABEL
+  group[prepared.locations.isin(treatment)] = short_treatment
+
+  in_scope = prepared.pretest_mask | (
+      (prepared.dates >= window.start) & (prepared.dates <= window.end)
+  )
+  keep = group.notna() & in_scope
+  if not keep.any():
+    return empty
+  active_dates = pd.DatetimeIndex(sorted(prepared.dates[keep].unique()))
+  present_groups = sorted(group[keep].unique())
+  filtered = pd.DataFrame({
+      'date': prepared.dates[keep],
+      'group': group[keep],
+      'spend': prepared.frame.loc[keep, column].astype(float),
+  })
+  full_index = pd.MultiIndex.from_product(
+      [active_dates, present_groups], names=['date', 'group']
+  )
+  # Reindex across active study-geo dates so omitted zero-spend rows plot at 0.
+  totals = (
+      filtered.groupby(['date', 'group'])['spend']
+      .sum()
+      .reindex(full_index, fill_value=0.0)
+      .reset_index()
+  )
+  pretest_rows = totals[_pretest_mask(totals['date'], window, pretest_end)]
+  pretest_mean = pretest_rows.groupby('group')['spend'].mean()
+  baseline = totals['group'].map(pretest_mean)
+  totals['index'] = 100.0 * totals['spend'] / baseline.where(baseline > 0)
+  return totals.sort_values(['date', 'group']).reset_index(drop=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class ExecutionCheck:
+  """Observed vs. planned spend change for one treatment cell.
+
+  Attributes:
+    cell: Cell name, e.g. `'cell_1'`.
+    label: Short display label, e.g. `'Treatment'` or `'Treatment 1'`.
+    experiment_type: Experiment type of the cell.
+    has_spend: Whether usable spend data was available for the test period.
+    observed_change: Treatment spend change relative to the control trend
+      (difference-in-differences), or `None` without a pretest baseline.
+    planned_change: Planned relative spend change (for example `-1.0` for
+      go-dark, `+0.5` for a 50% heavy-up), or `None` when unplanned.
+    verified: Whether `observed_change` matches `planned_change` within the
+      plan tolerance and no geos are flagged; `None` when unverified.
+    issue_geos: Sorted display names of treatment geos whose spend violated the
+      experiment type during the test period.
+    control_change: Raw per-period control spend change vs. pretest, or `None`.
+  """
+
+  cell: str
+  label: str
+  experiment_type: api.ExperimentType
+  has_spend: bool
+  observed_change: float | None = None
+  planned_change: float | None = None
+  verified: bool | None = None
+  issue_geos: tuple[str, ...] = ()
+  control_change: float | None = None
+
+  @property
+  def status(self) -> bool | None:
+    """Check outcome (`True` pass, `False` warn, `None` cannot be judged)."""
+    if not self.has_spend:
+      return None
+    if self.issue_geos:
+      return False
+    if self.observed_change is None:
+      return None
+    if self.verified is not None:
+      return self.verified
+    if (
+        self.observed_change <= 0.0
+        or _is_flat_spend_change(self.observed_change)
+    ):
+      return False
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _SpendSlice:
+  """Pre-parsed period slice shared across per-cell execution checks."""
+
+  frame: pd.DataFrame
+  dates: pd.Series
+  locations: pd.Series
+
+
+def _flagged_treatment_geos(
+    treatment_geos: set[str],
+    pre_by_geo: pd.Series,
+    test_by_geo: pd.Series,
+    trend: float,
+    experiment_type: api.ExperimentType,
+    planned: float | None,
+    geo_names: Mapping[str, str],
+) -> tuple[str, ...]:
+  """Returns sorted display names of treatment geos violating the plan."""
+  tolerance = _PLAN_TOLERANCE * abs(planned) if planned is not None else 0.0
+  dark_share = _GO_DARK_MAX_SPEND_SHARE
+  if planned is not None and planned > -1.0:
+    dark_share = max(dark_share, 1.0 + planned + tolerance)
+
+  issues: list[str] = []
+  for geo in sorted(treatment_geos):
+    before = float(pre_by_geo.get(geo, 0.0)) * trend
+    during = float(test_by_geo.get(geo, 0.0))
+    if experiment_type == api.ExperimentType.GO_DARK:
+      flagged = during > 0 and (
+          during >= before or during > dark_share * before
+      )
+    elif experiment_type == api.ExperimentType.HEAVY_UP:
+      flagged = during <= before
+    else:
+      flagged = during <= 0
+    if flagged:
+      issues.append(geo_names.get(geo, geo))
+  return tuple(sorted(issues))
+
+
+def _verify_planned_change(
+    experiment_type: api.ExperimentType,
+    observed: float | None,
+    planned: float | None,
+    has_issues: bool,
+) -> bool | None:
+  """Returns whether `observed` matches `planned` within tolerance."""
+  if planned is None or observed is None:
+    return None
+  moved_right_way = (
+      observed < 0.0
+      if experiment_type == api.ExperimentType.GO_DARK
+      else observed > 0.0
+  )
+  tolerance = _PLAN_TOLERANCE * abs(planned)
+  return (
+      moved_right_way
+      and not _is_flat_spend_change(observed)
+      and abs(observed - planned) <= tolerance
+      and not has_issues
+  )
+
+
+def _check_cell_execution(
+    cell: str,
+    label: str,
+    experiment_type: api.ExperimentType,
+    planned: float | None,
+    treatment_geos: set[str],
+    control: set[str],
+    column: str | None,
+    pretest: _SpendSlice,
+    test: _SpendSlice,
+    geo_names: Mapping[str, str],
+) -> ExecutionCheck:
+  """Computes the spend execution check for a single treatment cell."""
+  cell_geos = treatment_geos | control
+  cell_test_mask = test.locations.isin(cell_geos)
+  if column is None or not cell_test_mask.any():
+    return ExecutionCheck(
+        cell=cell,
+        label=label,
+        experiment_type=experiment_type,
+        has_spend=False,
+        planned_change=planned,
+    )
+
+  cell_pretest_mask = pretest.locations.isin(cell_geos)
+  cell_pretest = pretest.frame[cell_pretest_mask]
+  cell_test = test.frame[cell_test_mask]
+  pretest_periods = max(int(pretest.dates[cell_pretest_mask].nunique()), 1)
+  test_periods = max(int(test.dates[cell_test_mask].nunique()), 1)
+
+  pre_by_geo = _spend_by_geo(
+      cell_pretest, treatment_geos, column, pretest_periods
+  )
+  test_by_geo = _spend_by_geo(
+      cell_test, treatment_geos, column, test_periods
+  )
+  pre_spend = float(pre_by_geo.sum())
+  test_spend = float(test_by_geo.sum())
+
+  # Control geos keep BAU spend, so their movement captures seasonality.
+  pre_control = float(
+      _spend_by_geo(cell_pretest, control, column, pretest_periods).sum()
+  )
+  test_control = float(
+      _spend_by_geo(cell_test, control, column, test_periods).sum()
+  )
+  trend = (
+      test_control / pre_control
+      if pre_control > 0 and test_control > 0
+      else 1.0
+  )
+  observed = test_spend / (pre_spend * trend) - 1.0 if pre_spend > 0 else None
+  issue_geos = _flagged_treatment_geos(
+      treatment_geos,
+      pre_by_geo,
+      test_by_geo,
+      trend,
+      experiment_type,
+      planned,
+      geo_names,
+  )
+  verified = _verify_planned_change(
+      experiment_type, observed, planned, bool(issue_geos)
+  )
+  return ExecutionCheck(
+      cell=cell,
+      label=label,
+      experiment_type=experiment_type,
+      has_spend=True,
+      observed_change=observed,
+      planned_change=planned,
+      verified=verified,
+      issue_geos=issue_geos,
+      control_change=_relative_change(pre_control, test_control),
+  )
+
+
+def execution_checks(
+    result: api.AnalysisResult,
+    data: pd.DataFrame | None,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+) -> Sequence[ExecutionCheck]:
+  """Checks whether treatment spend changed as planned during the test period.
+
+  Compares per-period spend during `[window.start, window.test_end]` (excluding
+  cooldown dates and `result.excluded_dates`) against the pretest baseline
+  using control-geo spend movement to adjust for seasonality.
+
+  Args:
+    result: Analysis output providing the design, dates, and excluded dates.
+    data: Optional analysis input table containing spend columns; when `None` or
+      missing required columns, returns checks with `has_spend=False`.
+    geo_metadata: Optional `{location: geo_name}` mapping or DataFrame for
+      formatting flagged geo names.
+
+  Returns:
+    One `ExecutionCheck` per cell in cell-ID order.
+  """
+  design = result.analysis_config.design
+  geo_names = normalize_geo_metadata(geo_metadata)
+  cell_specs = [
+      (cell, report_text.short_label(label), experiment_type, planned)
+      for cell, (label, experiment_type, _, planned) in zip(
+          experiment_types(design), spend_changes(design), strict=True
+      )
+  ]
+
+  def _missing_checks() -> list[ExecutionCheck]:
+    return [
+        ExecutionCheck(
+            cell=cell,
+            label=label,
+            experiment_type=experiment_type,
+            has_spend=False,
+            planned_change=planned,
+        )
+        for cell, label, experiment_type, planned in cell_specs
+    ]
+
+  prepared = _prepare_spend_data(result, data)
+  if prepared is None:
+    return _missing_checks()
+  window = prepared.window
+  test_mask = (
+      (prepared.dates >= window.start) & (prepared.dates <= window.test_end)
+  )
+  test_frame = prepared.frame[test_mask]
+  if test_frame.empty:
+    return _missing_checks()
+  pretest_frame = prepared.frame[prepared.pretest_mask]
+  pretest_slice = _SpendSlice(
+      frame=pretest_frame,
+      dates=prepared.dates[prepared.pretest_mask],
+      locations=prepared.locations[prepared.pretest_mask],
+  )
+  test_slice = _SpendSlice(
+      frame=test_frame,
+      dates=prepared.dates[test_mask],
+      locations=prepared.locations[test_mask],
+  )
+  return [
+      _check_cell_execution(
+          cell=cell,
+          label=label,
+          experiment_type=experiment_type,
+          planned=planned,
+          treatment_geos={
+              str(geo) for geo in design.designs[cell].treatment_geos
+          },
+          control=prepared.control_geos,
+          column=prepared.spend_cols.get(cell),
+          pretest=pretest_slice,
+          test=test_slice,
+          geo_names=geo_names,
+      )
+      for cell, label, experiment_type, planned in cell_specs
   ]
