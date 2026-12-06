@@ -13,6 +13,8 @@
 # limitations under the License.
 
 import dataclasses
+import datetime
+import itertools
 import math
 from typing import cast
 
@@ -21,6 +23,7 @@ from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+import pandas as pd
 
 _HOLDBACK, _GO_DARK, _HEAVY_UP = (
     api.ExperimentType.HOLDBACK,
@@ -396,6 +399,482 @@ class GoalChecksTest(parameterized.TestCase):
     )[0]
     self.assertIsNone(summary.meets_budget)
     self.assertEqual(summary.holdback_spend, 0.0)
+
+
+class SharedGeoAndSpendHelpersTest(parameterized.TestCase):
+
+  def test_normalize_geo_metadata(self):
+    self.assertEmpty(report_data.normalize_geo_metadata(None))
+    self.assertEqual(
+        report_data.normalize_geo_metadata({
+            ' 501 ': ' New York, NY ',
+            '803': '',
+            '': 'Blank',
+            '602': cast(str, float('nan')),
+            cast(str, float('nan')): 'IgnoredNanKey',
+            '807': cast(str, None),
+            cast(str, None): 'Ignored',
+        }),
+        {'501': 'New York, NY'},
+    )
+    metadata_df = pd.DataFrame({
+        'location': ['501', '803', None, '602'],
+        'name': ['New York, NY', '  ', 'Ignore', 'Chicago, IL'],
+    })
+    self.assertEqual(
+        report_data.normalize_geo_metadata(metadata_df),
+        {'501': 'New York, NY', '602': 'Chicago, IL'},
+    )
+    preferred_df = pd.DataFrame(
+        {'location': ['501'], 'geo_name': ['Preferred'], 'name': ['Fallback']}
+    )
+    self.assertEqual(
+        report_data.normalize_geo_metadata(preferred_df), {'501': 'Preferred'}
+    )
+    with self.assertRaisesRegex(TypeError, 'mapping, DataFrame, or None'):
+      report_data.normalize_geo_metadata(['501'])  # type: ignore[arg-type]
+    for bad_metadata_df in (
+        pd.DataFrame({'name': ['NYC']}),
+        pd.DataFrame({'location': ['501']}),
+    ):
+      with self.assertRaisesRegex(ValueError, 'geo_metadata DataFrame'):
+        report_data.normalize_geo_metadata(bad_metadata_df)
+
+  def test_geo_split_counts_shares_and_guards(self):
+    dates = pd.date_range('2020-01-01', periods=3)
+    outlier = dates[-1]
+    conversions_by_geo = {'501': 300.0, '803': 500.0, '602': 150.0, '807': 50.0}
+    data = pd.DataFrame([
+        {
+            'date': date,
+            'location': geo,
+            'conversions': (
+                99_999.0 if date == outlier else conversions_by_geo[geo]
+            ),
+        }
+        for date, geo in itertools.product(dates, conversions_by_geo)
+    ])
+    base_design = report_test_utils.make_design(
+        ['501', '803', '602'],
+        {'cell_1': ['501'], 'cell_2': ['602']},
+        experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+        data=data,
+    )
+    design = dataclasses.replace(
+        base_design, excluded_geos={'807'}, excluded_dates={outlier}
+    )
+    split = report_data.geo_split(design)
+    self.assertEqual(
+        (split.n_treatment, split.n_control, split.n_excluded), (2, 1, 1)
+    )
+    self.assertAlmostEqual(cast(float, split.treatment_share), 0.45)
+    self.assertEqual(
+        split.cell_counts,
+        (('Treatment 1 · ads paused', 1), ('Treatment 2 · spend increased', 1)),
+    )
+    self.assertAlmostEqual(
+        cast(float, split.cell_shares['Treatment 1 · ads paused']), 0.3
+    )
+    self.assertAlmostEqual(
+        cast(float, split.cell_shares['Treatment 2 · spend increased']), 0.15
+    )
+
+    day0 = data[data['date'] == dates[0]]
+    for candidate_design, subset_df, share in (
+        (base_design, day0, 450.0 / 950.0),
+        (design, day0.drop(columns=['date']), 0.45),
+    ):
+      self.assertAlmostEqual(
+          cast(
+              float,
+              report_data.geo_split(
+                  candidate_design, subset_df
+              ).treatment_share,
+          ),
+          share,
+      )
+    bad_designs = [
+        dataclasses.replace(design, data=bad_data)
+        for bad_data in (
+            None,
+            pd.DataFrame({'location': [], 'conversions': []}),
+            pd.DataFrame({'conversions': [10.0]}),
+            pd.DataFrame({'location': ['501']}),
+        )
+    ] + [dataclasses.replace(design, excluded_dates=set(dates))]
+    for invalid_design in bad_designs:
+      missing = report_data.geo_split(invalid_design)
+      self.assertIsNone(missing.treatment_share)
+      self.assertIsNone(missing.cell_shares['Treatment 1 · ads paused'])
+
+  def test_spend_columns_discovery(self):
+    single_cell_df = pd.DataFrame({'location': ['501'], 'spend': [10.0]})
+    self.assertEqual(
+        report_data.spend_columns(single_cell_df), {'cell_1': 'spend'}
+    )
+    self.assertEqual(
+        report_data.spend_columns(single_cell_df, ['cell_1']),
+        {'cell_1': 'spend'},
+    )
+    self.assertEmpty(report_data.spend_columns(single_cell_df, ['cell_2']))
+    self.assertEmpty(
+        report_data.spend_columns(single_cell_df, ['cell_1', 'cell_2'])
+    )
+    self.assertEmpty(report_data.spend_columns(single_cell_df, []))
+
+    multicell_df = pd.DataFrame(
+        {'location': ['501'], 'spend_cell_10': [1.0], 'spend_cell_2': [2.0]}
+    )
+    self.assertEqual(
+        list(report_data.spend_columns(multicell_df)), ['cell_2', 'cell_10']
+    )
+    self.assertEqual(
+        report_data.spend_columns(multicell_df, ['cell_2']),
+        {'cell_2': 'spend_cell_2'},
+    )
+    no_spend_df = pd.DataFrame({'location': ['501']})
+    self.assertEmpty(report_data.spend_columns(no_spend_df))
+    self.assertEmpty(report_data.spend_columns(no_spend_df, ['cell_1']))
+
+  def test_spend_changes_and_treatment_bau_spend(self):
+    geos = ['501', '803', '602']
+    dates = pd.date_range('2020-01-01', periods=40)
+    outlier = dates[-1]
+    data = pd.DataFrame([
+        {
+            'date': date,
+            'location': geo,
+            'conversions': 10.0,
+            'spend_cell_1': (
+                1_000.0 if date == outlier else (20.0 if geo == '501' else 5.0)
+            ),
+            'spend_cell_2': (
+                1_000.0 if date == outlier else (10.0 if geo == '602' else 5.0)
+            ),
+        }
+        for date, geo in itertools.product(dates, geos)
+    ])
+    base_design = report_test_utils.make_design(
+        geos,
+        {'cell_1': ['501'], 'cell_2': ['602']},
+        experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+        budget=600.0,
+        data=data,
+    )
+    design = dataclasses.replace(
+        base_design,
+        excluded_dates={outlier},
+        constraints=api.Constraints(
+            budget_constraint={'cell_2': api.Budget(budget_pct=0.5)}
+        ),
+    )
+    self.assertEqual(
+        report_data.spend_changes(design),
+        [
+            ('Treatment 1 · ads paused', _GO_DARK, -600.0, -1.0),
+            ('Treatment 2 · spend increased', _HEAVY_UP, 600.0, 0.5),
+        ],
+    )
+    for experiment_type, expected in ((_HEAVY_UP, 1.0), (_HOLDBACK, None)):
+      single_cell_design = report_test_utils.make_design(
+          geos,
+          {'cell_1': ['501']},
+          experiment_types={'cell_1': experiment_type},
+          budget=600.0,
+      )
+      self.assertEqual(
+          report_data.spend_changes(single_cell_design)[0][3], expected
+      )
+
+    for cell, data_override, expected in (
+        ('cell_1', None, 600.0),
+        ('cell_2', None, 300.0),
+        (None, None, 900.0),
+        ('cell_1', data[data['date'] < dates[10]], 600.0),
+        ('cell_1', data.drop(columns=['spend_cell_2']), 600.0),
+    ):
+      bau_spend = report_data.treatment_bau_spend(design, cell, data_override)
+      self.assertAlmostEqual(cast(float, bau_spend), expected)
+    for bad_design, cell, data_override in (
+        (dataclasses.replace(design, design_config=None), None, None),
+        (dataclasses.replace(design, data=None), None, None),
+        (design, None, data.drop(columns=['location'])),
+        (design, None, data.drop(columns=['date'])),
+        (design, None, data.drop(columns=['spend_cell_2'])),
+        (dataclasses.replace(design, excluded_dates=set(dates)), None, None),
+        (design, 'cell_1', data[data['location'] == '803']),
+    ):
+      self.assertIsNone(
+          report_data.treatment_bau_spend(bad_design, cell, data_override)
+      )
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      report_data.treatment_bau_spend(design, 'cell_99')
+
+
+class AnalysisWindowAndSplitTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.geos = report_test_utils.locations(6)
+    self.design = report_test_utils.make_design(
+        self.geos, {'cell_1': self.geos[:2]}
+    )
+
+  def _weekly_design(self) -> api.Design:
+    return report_test_utils.make_design(
+        self.geos,
+        {'cell_1': self.geos[:2]},
+        time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=3),
+    )
+
+  @parameterized.named_parameters(
+      ('with_cooldown', 37, 7, '2020-04-29'),
+      ('exact_test_no_cooldown', 30, 0, '2020-04-29'),
+      ('interim_incomplete', 14, 0, '2020-04-13'),
+  )
+  def test_analysis_window(
+      self,
+      observed_days: int,
+      expected_cooldown_days: int,
+      expected_test_end: str,
+  ):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=observed_days
+    )
+    window = report_data.analysis_window(result)
+    self.assertEqual(window.start, pd.Timestamp('2020-03-31'))
+    self.assertEqual(window.planned_days, 30)
+    self.assertEqual(window.observed_days, observed_days)
+    self.assertEqual(window.planned_end, pd.Timestamp('2020-04-29'))
+    self.assertEqual(window.cooldown_days, expected_cooldown_days)
+    self.assertEqual(window.test_end, pd.Timestamp(expected_test_end))
+    self.assertEqual(window.cooldown_start, pd.Timestamp('2020-04-30'))
+    self.assertFalse(window.is_weekly)
+
+  def test_analysis_window_clamps_end_to_observed_data(self):
+    # Config extends 7 days past planned_end, but data stops at planned_end:
+    # window must clamp end to observed data so no phantom cooldown appears.
+    result = report_test_utils.make_analysis_result(
+        self.design,
+        observed_days=30,
+        analysis_end_date=pd.Timestamp('2020-05-06'),
+    )
+    window = report_data.analysis_window(result)
+    self.assertEqual(window.end, pd.Timestamp('2020-04-29'))
+    self.assertEqual(window.observed_days, 30)
+    self.assertEqual(window.cooldown_days, 0)
+    self.assertIsNone(
+        report_data.effect_split(result.results['cell_1'], window)
+    )
+
+  @parameterized.named_parameters(
+      ('non_positive_planned_days', '2020-04-01', '2020-04-10', 0, 1,
+       'planned_days'),
+      ('non_positive_interval_days', '2020-04-01', '2020-04-10', 10, 0,
+       'interval_days'),
+      ('end_before_start', '2020-04-10', '2020-04-01', 10, 1, 'on or after'),
+  )
+  def test_analysis_window_validation(
+      self,
+      start: str,
+      end: str,
+      planned_days: int,
+      interval_days: int,
+      error_regex: str,
+  ):
+    with self.assertRaisesRegex(ValueError, error_regex):
+      report_data.AnalysisWindow(
+          pd.Timestamp(start),
+          pd.Timestamp(end),
+          planned_days,
+          interval_days=interval_days,
+      )
+
+  @parameterized.named_parameters(
+      ('aligned_3_weeks', 21, None, 3, 21, 0, 0),
+      ('one_week_cooldown', 28, None, 4, 28, 1, 7),
+      ('unaligned_no_cooldown', 21, '2020-04-19', 3, 21, 0, 0),
+      ('unaligned_one_week_cooldown', 28, '2020-04-26', 4, 28, 1, 7),
+  )
+  def test_analysis_window_weekly_periods(
+      self,
+      observed_days: int,
+      analysis_end_date: str | None,
+      expected_periods: int,
+      expected_days: int,
+      expected_cooldown_periods: int,
+      expected_cooldown_days: int,
+  ):
+    end_ts = (
+        None
+        if analysis_end_date is None
+        else pd.Timestamp(analysis_end_date)
+    )
+    result = report_test_utils.make_analysis_result(
+        self._weekly_design(),
+        observed_days=observed_days,
+        analysis_end_date=end_ts,
+    )
+    window = report_data.analysis_window(result)
+    self.assertEqual(window.interval_days, 7)
+    self.assertTrue(window.is_weekly)
+    self.assertEqual(window.period_unit, 'week')
+    self.assertEqual(window.observed_periods, expected_periods)
+    self.assertEqual(window.observed_days, expected_days)
+    self.assertEqual(window.planned_periods, 3)
+    self.assertEqual(window.cooldown_periods, expected_cooldown_periods)
+    self.assertEqual(window.cooldown_days, expected_cooldown_days)
+    self.assertEqual(window.planned_end, pd.Timestamp('2020-04-13'))
+    self.assertEqual(window.cooldown_start, pd.Timestamp('2020-04-20'))
+
+  @parameterized.named_parameters(
+      ('no_cooldown', '2020-04-19', 3, 0),
+      ('one_week_cooldown', '2020-04-26', 4, 1),
+  )
+  def test_analysis_window_snaps_unaligned_end_dates(
+      self, end: str, expected_periods: int, expected_cooldown_periods: int
+  ):
+    window = report_data.AnalysisWindow(
+        start=pd.Timestamp('2020-03-30'),
+        end=pd.Timestamp(end),
+        planned_days=21,
+        interval_days=7,
+    )
+    self.assertEqual(window.observed_periods, expected_periods)
+    self.assertEqual(window.cooldown_periods, expected_cooldown_periods)
+
+  def test_daily_gap_counts_weekly_periods(self):
+    result = report_test_utils.make_analysis_result(
+        self._weekly_design(), observed_days=21, lift=360.0
+    )
+    window = report_data.analysis_window(result)
+    metrics = result.results['cell_1']
+    pw = metrics.pointwise_difference.copy()
+    pw.loc[window.end, 'lower_bound'] = -5.0
+    gap = report_data.daily_gap(
+        dataclasses.replace(metrics, pointwise_difference=pw), window
+    )
+    assert gap is not None
+    self.assertAlmostEqual(gap.mean, 120.0)
+    self.assertEqual(gap.periods, 3)
+    self.assertEqual(gap.periods_above_zero, 2)
+
+  def test_effect_split_weekly_cooldown(self):
+    result = report_test_utils.make_analysis_result(
+        self._weekly_design(), observed_days=28
+    )
+    window = report_data.analysis_window(result)
+    cd_cum = pd.DataFrame(
+        {
+            'lift': [100.0, 220.0, 360.0, 410.0],
+            'lower_bound': [50.0, 120.0, 200.0, 230.0],
+            'upper_bound': [150.0, 320.0, 520.0, 590.0],
+        },
+        index=pd.date_range('2020-03-30', periods=4, freq='7D'),
+    )
+    metrics = dataclasses.replace(
+        result.results['cell_1'], cumulative_lift=cd_cum
+    )
+    split = report_data.effect_split(metrics, window)
+    self.assertIsNotNone(split)
+    assert split is not None
+    self.assertAlmostEqual(split.test_effect, 360.0)
+    self.assertAlmostEqual(split.cooldown_effect, 50.0)
+    self.assertAlmostEqual(cast(float, split.test_lower), 200.0)
+    self.assertAlmostEqual(cast(float, split.test_upper), 520.0)
+
+  def test_confidence_level(self):
+    assert self.design.design_config is not None
+    design = dataclasses.replace(
+        self.design,
+        design_config=dataclasses.replace(self.design.design_config, alpha=0.2),
+    )
+    result = report_test_utils.make_analysis_result(design, alpha=0.05)
+    self.assertAlmostEqual(report_data.confidence_level(result), 0.95)
+    default_result = report_test_utils.make_analysis_result(design)
+    self.assertAlmostEqual(report_data.confidence_level(default_result), 0.8)
+
+  def test_effect_split_with_cooldown(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=37, lift=370.0, half_width=100.0
+    )
+    window = report_data.analysis_window(result)
+    metrics = result.results['cell_1']
+    split = report_data.effect_split(metrics, window)
+    self.assertIsNotNone(split)
+    assert split is not None
+    # Constant daily lift = 10.0: 300.0 over 30 test days + 70.0 over 7 days.
+    self.assertAlmostEqual(split.test_effect, 300.0)
+    self.assertAlmostEqual(split.cooldown_effect, 70.0)
+    expected_half = 100.0 * math.sqrt(30.0 / 37.0)
+    self.assertAlmostEqual(
+        cast(float, split.test_lower), 300.0 - expected_half
+    )
+    self.assertAlmostEqual(
+        cast(float, split.test_upper), 300.0 + expected_half
+    )
+
+  def test_effect_split_returns_none_without_cooldown(self):
+    no_cooldown = report_test_utils.make_analysis_result(
+        self.design, observed_days=30
+    )
+    self.assertIsNone(
+        report_data.effect_split(
+            no_cooldown.results['cell_1'],
+            report_data.analysis_window(no_cooldown),
+        )
+    )
+
+  def test_window_totals_filters_to_analysis_window(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=2
+    )
+    window = report_data.AnalysisWindow(
+        start=pd.Timestamp('2020-03-31'),
+        end=pd.Timestamp('2020-04-01'),
+        planned_days=2,
+    )
+    # 1 pretest row, 2 in-window rows, 1 post-window row.
+    cf = pd.DataFrame(
+        {
+            'observed': [90_000.0, 120.0, 180.0, 50_000.0],
+            'counterfactual': [10_000.0, 100.0, 150.0, 10_000.0],
+            'lower_bound': [float('nan'), 85.0, 135.0, 9_000.0],
+            'upper_bound': [float('nan'), 115.0, 165.0, 11_000.0],
+        },
+        index=pd.to_datetime(
+            ['2020-03-30', '2020-03-31', '2020-04-01', '2020-04-02']
+        ),
+    )
+    metrics = dataclasses.replace(
+        result.results['cell_1'], counterfactual_conversions=cf
+    )
+    observed_total, counterfactual_total = report_data.window_totals(
+        metrics, window
+    )
+    self.assertAlmostEqual(observed_total, 300.0)
+    self.assertAlmostEqual(counterfactual_total, 250.0)
+
+  def test_daily_gap(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=37, lift=740.0
+    )
+    window = report_data.analysis_window(result)
+    metrics = result.results['cell_1']
+
+    # Daily lift = 20.0, band half-width = 15.0 -> lower_bound = 5.0 > 0;
+    # setting one in-window lower_bound to 0.0 pins strictly > 0.
+    pw = metrics.pointwise_difference.copy()
+    pw.loc[window.start, 'lower_bound'] = 0.0
+    gap = report_data.daily_gap(
+        dataclasses.replace(metrics, pointwise_difference=pw), window
+    )
+    self.assertIsNotNone(gap)
+    assert gap is not None
+    self.assertAlmostEqual(gap.mean, 20.0)
+    self.assertEqual(gap.periods, 37)
+    self.assertEqual(gap.periods_above_zero, 36)
 
 
 if __name__ == '__main__':

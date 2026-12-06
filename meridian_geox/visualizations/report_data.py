@@ -12,24 +12,28 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Report data derived from GeoX design objects.
+"""Report data derived from GeoX design and analysis objects.
 
-Everything here is computed from objects `run_design` already produces
-(`DesignSet`, `Design`); no model is re-run and no chart is drawn.
+Everything here is computed from objects `run_design` and `analyze` already
+produce (`DesignSet`, `Design`, `AnalysisResult`); no model is re-run and no
+chart is drawn.
 """
 
-from collections.abc import Mapping
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 import math
+import re
 import types
+from typing import Any
 
 from meridian_geox import api
 from meridian_geox import util
 from meridian_geox.visualizations import report_text
-
+import pandas as pd
 
 # Relative tolerance of the goal checks, so float noise never misses a goal.
 _GOAL_REL_TOL = 1e-9
+_MULTICELL_SPEND = re.compile(api.MULTICELL_SPEND_REGEX)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -415,3 +419,502 @@ def design_summaries(
       dataclasses.replace(s, rank=rank, name=report_text.option_name(rank))
       for rank, s in enumerate(ranked, start=1)
   ]
+
+
+def normalize_geo_metadata(
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None,
+) -> Mapping[str, str]:
+  """Normalizes `{location: geo_name}` from a mapping, DataFrame, or None."""
+  if geo_metadata is None:
+    return {}
+  if isinstance(geo_metadata, Mapping):
+    pairs = geo_metadata.items()
+  elif isinstance(geo_metadata, pd.DataFrame):
+    name_col = next(
+        (col for col in ('geo_name', 'name') if col in geo_metadata.columns),
+        None,
+    )
+    if api.LOCATION not in geo_metadata.columns or name_col is None:
+      raise ValueError(
+          f"geo_metadata DataFrame needs {api.LOCATION!r} and 'geo_name' or"
+          " 'name'."
+      )
+    pairs = zip(geo_metadata[api.LOCATION], geo_metadata[name_col], strict=True)
+  else:
+    raise TypeError(
+        'geo_metadata must be a mapping, DataFrame, or None, got'
+        f' {type(geo_metadata).__name__}.'
+    )
+  result: dict[str, str] = {}
+  for raw_location, raw_name in pairs:
+    if not (pd.isna(raw_location) or pd.isna(raw_name)):
+      location, geo_name = str(raw_location).strip(), str(raw_name).strip()
+      if location and geo_name:
+        result[location] = geo_name
+  return result
+
+
+def _filter_excluded_dates(
+    data: pd.DataFrame, excluded_dates: Collection[Any]
+) -> pd.DataFrame:
+  if excluded_dates and api.DATE in data.columns:
+    dates = pd.to_datetime(data[api.DATE])
+    return data[~dates.isin(pd.to_datetime(list(excluded_dates)))]
+  return data
+
+
+@dataclasses.dataclass(frozen=True)
+class GeoSplit:
+  """Group geo counts and pretest conversion shares for a design."""
+
+  n_treatment: int
+  n_control: int
+  n_excluded: int
+  treatment_share: float | None
+  cell_counts: tuple[tuple[str, int], ...]
+  cell_shares: Mapping[str, float | None]
+
+
+def geo_split(design: api.Design, data: pd.DataFrame | None = None) -> GeoSplit:
+  """Computes group geo counts and conversion shares for a design."""
+  source = data if data is not None else design.data
+  totals: dict[str, float] = {}
+  if (
+      source is not None
+      and api.LOCATION in source.columns
+      and api.CONVERSIONS in source.columns
+  ):
+    frame = _filter_excluded_dates(source, design.excluded_dates)
+    grouped = frame.groupby(frame[api.LOCATION].astype(str))[
+        api.CONVERSIONS
+    ].sum()
+    totals = {
+        str(location): float(conversions)
+        for location, conversions in grouped.items()
+    }
+
+  treatment_geos: set[str] = set()
+  cell_counts: list[tuple[str, int]] = []
+  cell_conversions: dict[str, float] = {}
+  for cell, label in group_labels(design).items():
+    geos = {str(geo) for geo in design.designs[cell].treatment_geos}
+    treatment_geos.update(geos)
+    cell_counts.append((label, len(geos)))
+    cell_conversions[label] = sum(totals.get(geo, 0.0) for geo in geos)
+
+  control_geos = {str(geo) for geo in design.control_geos}
+  excluded_geos = {str(geo) for geo in design.excluded_geos}
+  all_design_geos = treatment_geos | control_geos | excluded_geos
+  total_conversions = sum(totals.get(geo, 0.0) for geo in all_design_geos)
+  denominator = total_conversions if total_conversions > 0 else None
+  return GeoSplit(
+      n_treatment=len(treatment_geos),
+      n_control=len(control_geos),
+      n_excluded=len(excluded_geos),
+      treatment_share=(
+          sum(totals.get(geo, 0.0) for geo in treatment_geos) / denominator
+          if denominator is not None
+          else None
+      ),
+      cell_counts=tuple(cell_counts),
+      cell_shares=types.MappingProxyType({
+          label: conversions / denominator if denominator is not None else None
+          for label, conversions in cell_conversions.items()
+      }),
+  )
+
+
+def spend_columns(
+    data: pd.DataFrame, cells: Sequence[str] | None = None
+) -> Mapping[str, str]:
+  """Maps cell names to spend column names in `data` in cell-ID order."""
+  column_names = {str(column) for column in data.columns}
+  target = set(cells) if cells is not None else None
+  multicell_columns = {
+      column[len('spend_') :]: column
+      for column in column_names
+      if _MULTICELL_SPEND.fullmatch(column)
+  }
+  if multicell_columns:
+    if target is not None:
+      multicell_columns = {
+          cell: column
+          for cell, column in multicell_columns.items()
+          if cell in target
+      }
+    return {
+        cell: multicell_columns[cell]
+        for cell in sorted(multicell_columns, key=util.cell_id_from_cell_name)
+    }
+  if api.SPEND in column_names and (target is None or target == {api.CELL_1}):
+    return {api.CELL_1: api.SPEND}
+  return {}
+
+
+def spend_changes(
+    design: api.Design,
+) -> Sequence[tuple[str, api.ExperimentType, float, float | None]]:
+  """Returns `(label, experiment_type, budget, planned_change)` per cell."""
+  labels, budgets = group_labels(design), _cell_budgets(design)
+  changes: list[tuple[str, api.ExperimentType, float, float | None]] = []
+  for cell, experiment_type in experiment_types(design).items():
+    amount = float(design.designs[cell].budget)
+    planned = None
+    if experiment_type != api.ExperimentType.HOLDBACK:
+      constraint = budgets.get(cell)
+      budget_pct = constraint.budget_pct if constraint is not None else None
+      if budget_pct is not None:
+        planned = float(budget_pct)
+      elif experiment_type == api.ExperimentType.GO_DARK:
+        planned = -1.0
+      else:
+        planned = 1.0
+    changes.append((labels[cell], experiment_type, amount, planned))
+  return changes
+
+
+def treatment_bau_spend(
+    design: api.Design,
+    cell: str | None = None,
+    data: pd.DataFrame | None = None,
+) -> float | None:
+  """Estimates pretest BAU spend over the test duration.
+
+  Args:
+    design: Experiment design providing cells, duration, and default data.
+    cell: Cell name to estimate; `None` sums across all cells.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    Estimated BAU spend over `design.design_config.experiment_duration`, or
+    `None` if config, required columns, spend columns, or spend rows are
+    missing for any target cell.
+
+  Raises:
+    ValueError: If `cell` is not in `design.designs`.
+  """
+  if cell is not None and cell not in design.designs:
+    raise ValueError(f'Unknown cell {cell!r}.')
+  source = data if data is not None else design.data
+  if (
+      not design.designs
+      or design.design_config is None
+      or source is None
+      or api.LOCATION not in source.columns
+      or api.DATE not in source.columns
+  ):
+    return None
+
+  target_cells = (
+      [cell]
+      if cell is not None
+      else sorted(design.designs, key=util.cell_id_from_cell_name)
+  )
+  spend_cols_by_cell = spend_columns(source, list(design.designs))
+  granularity_spec = api.GRANULARITY_SPECS[
+      design.design_config.time_granularity
+  ]
+  n_periods = granularity_spec.to_periods(
+      design.design_config.experiment_duration
+  )
+  frame = _filter_excluded_dates(source, design.excluded_dates)
+  locations = frame[api.LOCATION].astype(str)
+
+  total_bau = 0.0
+  for target_cell in target_cells:
+    spend_column = spend_cols_by_cell.get(target_cell)
+    if spend_column is None:
+      return None
+    geos = {str(geo) for geo in design.designs[target_cell].treatment_geos}
+    by_period = (
+        frame[locations.isin(geos)]
+        .groupby(api.DATE)[spend_column]
+        .sum()
+        .sort_index()
+    )
+    if by_period.empty:
+      return None
+    total_bau += float(
+        by_period.iloc[-n_periods:].sum()
+        if len(by_period) >= n_periods
+        else by_period.mean() * n_periods
+    )
+  return total_bau
+
+
+# --------------------------------------------------------------------------
+# Analysis.
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class AnalysisWindow:
+  """Planned and observed date bounds for an analysis run.
+
+  Attributes:
+    start: First period timestamp of the analysis window.
+    end: Last period timestamp of the analysis window (may extend past
+      `planned_end` to include a cooldown period).
+    planned_days: Planned test duration in calendar days (must be at least
+      `interval_days`).
+    interval_days: Calendar days per data period (`1` for daily, `7` for
+      weekly).
+  """
+
+  start: pd.Timestamp
+  end: pd.Timestamp
+  planned_days: int
+  interval_days: int = 1
+
+  def __post_init__(self):
+    if self.interval_days <= 0:
+      raise ValueError(
+          f'interval_days must be positive, got {self.interval_days}.'
+      )
+    if self.planned_days < self.interval_days:
+      raise ValueError(
+          f'planned_days ({self.planned_days}) must be at least'
+          f' interval_days ({self.interval_days}).'
+      )
+    if self.end < self.start:
+      raise ValueError(
+          f'end ({self.end}) must be on or after start ({self.start}).'
+      )
+
+  @property
+  def observed_periods(self) -> int:
+    """Number of analysed periods."""
+    return int((self.end - self.start).days) // self.interval_days + 1
+
+  @property
+  def observed_days(self) -> int:
+    """Inclusive calendar days spanned by the analysed periods."""
+    return self.observed_periods * self.interval_days
+
+  @property
+  def planned_periods(self) -> int:
+    """Number of planned test periods."""
+    return self.planned_days // self.interval_days
+
+  @property
+  def planned_end(self) -> pd.Timestamp:
+    """Last planned test period timestamp based on `planned_days`."""
+    return self.start + pd.Timedelta(
+        days=(self.planned_periods - 1) * self.interval_days
+    )
+
+  @property
+  def cooldown_periods(self) -> int:
+    """Number of cooldown periods after `planned_end`."""
+    return max(0, self.observed_periods - self.planned_periods)
+
+  @property
+  def cooldown_days(self) -> int:
+    """Number of analysed calendar days after `planned_end`."""
+    return self.cooldown_periods * self.interval_days
+
+  @property
+  def test_end(self) -> pd.Timestamp:
+    """Last analysed timestamp that falls within the planned test period."""
+    return min(self.end, self.planned_end)
+
+  @property
+  def cooldown_start(self) -> pd.Timestamp:
+    """First period timestamp after `planned_end`."""
+    return self.planned_end + pd.Timedelta(days=self.interval_days)
+
+  @property
+  def is_weekly(self) -> bool:
+    """Whether each period spans one week."""
+    return self.interval_days == 7
+
+  @property
+  def period_unit(self) -> str:
+    """Singular unit name for one period (`'week'` or `'day'`)."""
+    return 'week' if self.is_weekly else 'day'
+
+
+def analysis_window(result: api.AnalysisResult) -> AnalysisWindow:
+  """Returns the planned and observed date window of `result`.
+
+  `end` is clamped to the latest observed period inside
+  `[analysis_start_date, analysis_end_date]` when `counterfactual_conversions`
+  stops before `analysis_end_date`, so empty trailing dates never create a
+  phantom cooldown band.
+
+  Args:
+    result: Analysis output providing the config and per-cell time series.
+  """
+  config = result.analysis_config
+  design_config = config.design.design_config
+  assert design_config is not None
+  start = pd.Timestamp(config.analysis_start_date)
+  end = pd.Timestamp(config.analysis_end_date)
+  observed_ends: list[pd.Timestamp] = []
+  for metrics in result.results.values():
+    if metrics.counterfactual_conversions.empty:
+      continue
+    idx = pd.to_datetime(metrics.counterfactual_conversions.index)
+    in_range = idx[(idx >= start) & (idx <= end)]
+    if not in_range.empty:
+      observed_ends.append(pd.Timestamp(in_range.max()))
+  if observed_ends:
+    end = max(observed_ends)
+  interval_days = api.GRANULARITY_SPECS[
+      design_config.time_granularity
+  ].interval_days
+  planned_days = design_config.experiment_duration.days
+  return AnalysisWindow(
+      start=start,
+      end=end,
+      planned_days=planned_days,
+      interval_days=interval_days,
+  )
+
+
+def confidence_level(result: api.AnalysisResult) -> float:
+  """Returns the confidence level (`1 - alpha`) of `result`."""
+  alpha = result.analysis_config.alpha
+  assert alpha is not None
+  return 1.0 - float(alpha)
+
+
+@dataclasses.dataclass(frozen=True)
+class EffectSplit:
+  """Incremental effect split between the planned test and cooldown periods.
+
+  Attributes:
+    test_effect: Cumulative lift at the planned test end.
+    cooldown_effect: Additional lift accrued during the cooldown period.
+    test_lower: Lower confidence bound of `test_effect`, or `None` if absent.
+    test_upper: Upper confidence bound of `test_effect`, or `None` if absent.
+  """
+
+  test_effect: float
+  cooldown_effect: float
+  test_lower: float | None = None
+  test_upper: float | None = None
+
+
+def effect_split(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> EffectSplit | None:
+  """Splits cumulative lift at `window.planned_end` into test vs. cooldown.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `cumulative_lift`.
+    window: Analysis date window.
+
+  Returns:
+    An `EffectSplit`, or `None` when there is no cooldown period, when
+    `cumulative_lift` is missing/empty, when `cumulative_lift` does not span
+    both sides of `window.planned_end`, or when split `lift` values are
+    non-finite.
+  """
+  cumulative = metrics.cumulative_lift
+  if window.cooldown_days <= 0 or cumulative is None or cumulative.empty:
+    return None
+  frame = cumulative.copy()
+  frame.index = pd.to_datetime(frame.index)
+  frame = frame.sort_index()
+  frame = frame[(frame.index >= window.start) & (frame.index <= window.end)]
+  in_test = frame[frame.index <= window.planned_end]
+  if in_test.empty or len(in_test) == len(frame):
+    return None
+  test_end_row = in_test.iloc[-1]
+  test_effect = float(test_end_row['lift'])
+  total_effect = float(frame['lift'].iloc[-1])
+  if not (math.isfinite(test_effect) and math.isfinite(total_effect)):
+    return None
+
+  def _bound(column: str) -> float | None:
+    if pd.isna(test_end_row[column]):
+      return None
+    return float(test_end_row[column])
+
+  return EffectSplit(
+      test_effect=test_effect,
+      cooldown_effect=total_effect - test_effect,
+      test_lower=_bound('lower_bound'),
+      test_upper=_bound('upper_bound'),
+  )
+
+
+def window_totals(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> tuple[float, float]:
+  """Returns `(observed, counterfactual)` totals over `[window.start, end]`.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `counterfactual_conversions`.
+    window: Analysis date window.
+
+  Returns:
+    `(observed_total, counterfactual_total)`, or `nan` for any column when the
+    counterfactual DataFrame is missing, empty, has no rows within the analysis
+    window, or has only NaN values in the window.
+  """
+  frame = metrics.counterfactual_conversions
+  if frame is None or frame.empty:
+    return float('nan'), float('nan')
+  dates = pd.to_datetime(frame.index)
+  in_window = frame[(dates >= window.start) & (dates <= window.end)]
+  if in_window.empty:
+    return float('nan'), float('nan')
+  return (
+      float(in_window['observed'].sum(min_count=1)),
+      float(in_window['counterfactual'].sum(min_count=1)),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class DailyGap:
+  """Summary of per-period pointwise differences over the analysis window.
+
+  Attributes:
+    mean: Mean per-period pointwise difference across the analysed periods.
+    periods: Number of analysed periods included in the mean (days for daily
+      data, weeks for weekly data).
+    periods_above_zero: Count of periods whose lower confidence bound stays
+      strictly above zero, or `None` when lower bounds are unavailable.
+  """
+
+  mean: float
+  periods: int
+  periods_above_zero: int | None
+
+
+def daily_gap(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> DailyGap | None:
+  """Summarizes the per-period gap between observed and counterfactual KPI.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `pointwise_difference`.
+    window: Analysis date window.
+
+  Returns:
+    A `DailyGap` summary over `[window.start, window.end]`, or `None` when
+    `pointwise_difference` is missing, empty, or has no finite differences
+    inside the window.
+  """
+  frame = metrics.pointwise_difference
+  if frame is None or frame.empty:
+    return None
+  dates = pd.to_datetime(frame.index)
+  inside = frame[(dates >= window.start) & (dates <= window.end)]
+  valid = inside[inside['difference'].notna()]
+  if valid.empty:
+    return None
+  mean = float(valid['difference'].mean())
+  if not math.isfinite(mean):
+    return None
+  above_zero: int | None = None
+  if valid['lower_bound'].notna().any():
+    above_zero = int((valid['lower_bound'] > 0).sum())
+  return DailyGap(
+      mean=mean,
+      periods=len(valid),
+      periods_above_zero=above_zero,
+  )
+
