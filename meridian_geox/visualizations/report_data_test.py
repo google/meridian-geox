@@ -13,6 +13,7 @@
 # limitations under the License.
 
 import dataclasses
+import itertools
 import math
 from typing import cast
 
@@ -21,6 +22,7 @@ from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+import pandas as pd
 
 _HOLDBACK, _GO_DARK, _HEAVY_UP = (
     api.ExperimentType.HOLDBACK,
@@ -396,6 +398,382 @@ class GoalChecksTest(parameterized.TestCase):
     )[0]
     self.assertIsNone(summary.meets_budget)
     self.assertEqual(summary.holdback_spend, 0.0)
+
+
+class SharedGeoAndSpendHelpersTest(parameterized.TestCase):
+
+  def test_normalize_geo_metadata(self):
+    self.assertEmpty(report_data.normalize_geo_metadata(None))
+    self.assertEqual(
+        report_data.normalize_geo_metadata({
+            ' 501 ': ' New York, NY ',
+            '803': '',
+            '': 'Blank',
+            '602': cast(str, float('nan')),
+            cast(str, float('nan')): 'IgnoredNanKey',
+            '807': cast(str, None),
+            cast(str, None): 'Ignored',
+        }),
+        {'501': 'New York, NY'},
+    )
+    metadata_df = pd.DataFrame({
+        'location': ['501', '803', None, '602'],
+        'name': ['New York, NY', '  ', 'Ignore', 'Chicago, IL'],
+    })
+    self.assertEqual(
+        report_data.normalize_geo_metadata(metadata_df),
+        {'501': 'New York, NY', '602': 'Chicago, IL'},
+    )
+    preferred_df = pd.DataFrame(
+        {'location': ['501'], 'geo_name': ['Preferred'], 'name': ['Fallback']}
+    )
+    self.assertEqual(
+        report_data.normalize_geo_metadata(preferred_df), {'501': 'Preferred'}
+    )
+    with self.assertRaisesRegex(TypeError, 'mapping, DataFrame, or None'):
+      report_data.normalize_geo_metadata(['501'])  # type: ignore[arg-type]
+    for bad_metadata_df in (
+        pd.DataFrame({'name': ['NYC']}),
+        pd.DataFrame({'location': ['501']}),
+    ):
+      with self.assertRaisesRegex(ValueError, 'geo_metadata DataFrame'):
+        report_data.normalize_geo_metadata(bad_metadata_df)
+
+  def test_geo_split_counts_shares_and_guards(self):
+    dates = pd.date_range('2020-01-01', periods=3)
+    outlier = dates[-1]
+    conversions_by_geo = {'501': 300.0, '803': 500.0, '602': 150.0, '807': 50.0}
+    data = pd.DataFrame([
+        {
+            'date': date,
+            'location': geo,
+            'conversions': (
+                99_999.0 if date == outlier else conversions_by_geo[geo]
+            ),
+        }
+        for date, geo in itertools.product(dates, conversions_by_geo)
+    ])
+    base_design = report_test_utils.make_design(
+        ['501', '803', '602'],
+        {'cell_1': ['501'], 'cell_2': ['602']},
+        experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+        data=data,
+    )
+    design = dataclasses.replace(
+        base_design, excluded_geos={'807'}, excluded_dates={outlier}
+    )
+    split = report_data.geo_split(design)
+    self.assertEqual(
+        (split.n_treatment, split.n_control, split.n_excluded), (2, 1, 1)
+    )
+    self.assertAlmostEqual(cast(float, split.treatment_share), 0.45)
+    self.assertEqual(
+        split.cell_counts,
+        (('Treatment 1 · ads paused', 1), ('Treatment 2 · spend increased', 1)),
+    )
+    self.assertAlmostEqual(
+        cast(float, split.cell_shares['Treatment 1 · ads paused']), 0.3
+    )
+    self.assertAlmostEqual(
+        cast(float, split.cell_shares['Treatment 2 · spend increased']), 0.15
+    )
+
+    day0 = data[data['date'] == dates[0]]
+    for candidate_design, subset_df, share in (
+        (base_design, day0, 450.0 / 950.0),
+        (design, day0.drop(columns=['date']), 0.45),
+    ):
+      self.assertAlmostEqual(
+          cast(
+              float,
+              report_data.geo_split(
+                  candidate_design, subset_df
+              ).treatment_share,
+          ),
+          share,
+      )
+    bad_designs = [
+        dataclasses.replace(design, data=bad_data)
+        for bad_data in (
+            None,
+            pd.DataFrame({'location': [], 'conversions': []}),
+            pd.DataFrame({'conversions': [10.0]}),
+            pd.DataFrame({'location': ['501']}),
+        )
+    ] + [dataclasses.replace(design, excluded_dates=set(dates))]
+    for invalid_design in bad_designs:
+      missing = report_data.geo_split(invalid_design)
+      self.assertIsNone(missing.treatment_share)
+      self.assertIsNone(missing.cell_shares['Treatment 1 · ads paused'])
+
+  def test_spend_columns_discovery(self):
+    single_cell_df = pd.DataFrame({'location': ['501'], 'spend': [10.0]})
+    self.assertEqual(
+        report_data.spend_columns(single_cell_df), {'cell_1': 'spend'}
+    )
+    self.assertEqual(
+        report_data.spend_columns(single_cell_df, ['cell_1']),
+        {'cell_1': 'spend'},
+    )
+    self.assertEmpty(report_data.spend_columns(single_cell_df, ['cell_2']))
+    self.assertEmpty(
+        report_data.spend_columns(single_cell_df, ['cell_1', 'cell_2'])
+    )
+    self.assertEmpty(report_data.spend_columns(single_cell_df, []))
+
+    multicell_df = pd.DataFrame(
+        {'location': ['501'], 'spend_cell_10': [1.0], 'spend_cell_2': [2.0]}
+    )
+    self.assertEqual(
+        list(report_data.spend_columns(multicell_df)), ['cell_2', 'cell_10']
+    )
+    self.assertEqual(
+        report_data.spend_columns(multicell_df, ['cell_2']),
+        {'cell_2': 'spend_cell_2'},
+    )
+    no_spend_df = pd.DataFrame({'location': ['501']})
+    self.assertEmpty(report_data.spend_columns(no_spend_df))
+    self.assertEmpty(report_data.spend_columns(no_spend_df, ['cell_1']))
+
+  def test_spend_changes_and_treatment_bau_spend(self):
+    geos = ['501', '803', '602']
+    dates = pd.date_range('2020-01-01', periods=40)
+    outlier = dates[-1]
+    data = pd.DataFrame([
+        {
+            'date': date,
+            'location': geo,
+            'conversions': 10.0,
+            'spend_cell_1': (
+                1_000.0 if date == outlier else (20.0 if geo == '501' else 5.0)
+            ),
+            'spend_cell_2': (
+                1_000.0 if date == outlier else (10.0 if geo == '602' else 5.0)
+            ),
+        }
+        for date, geo in itertools.product(dates, geos)
+    ])
+    base_design = report_test_utils.make_design(
+        geos,
+        {'cell_1': ['501'], 'cell_2': ['602']},
+        experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+        budget=600.0,
+        data=data,
+    )
+    design = dataclasses.replace(
+        base_design,
+        excluded_dates={outlier},
+        constraints=api.Constraints(
+            budget_constraint={'cell_2': api.Budget(budget_pct=0.5)}
+        ),
+    )
+    self.assertEqual(
+        report_data.spend_changes(design),
+        [
+            ('Treatment 1 · ads paused', _GO_DARK, -600.0, -1.0),
+            ('Treatment 2 · spend increased', _HEAVY_UP, 600.0, 0.5),
+        ],
+    )
+    for experiment_type, expected in ((_HEAVY_UP, 1.0), (_HOLDBACK, None)):
+      single_cell_design = report_test_utils.make_design(
+          geos,
+          {'cell_1': ['501']},
+          experiment_types={'cell_1': experiment_type},
+          budget=600.0,
+      )
+      self.assertEqual(
+          report_data.spend_changes(single_cell_design)[0][3], expected
+      )
+
+    for cell, data_override, expected in (
+        ('cell_1', None, 600.0),
+        ('cell_2', None, 300.0),
+        (None, None, 900.0),
+        ('cell_1', data[data['date'] < dates[10]], 600.0),
+        ('cell_1', data.drop(columns=['spend_cell_2']), 600.0),
+    ):
+      bau_spend = report_data.treatment_bau_spend(design, cell, data_override)
+      self.assertAlmostEqual(cast(float, bau_spend), expected)
+    for bad_design, cell, data_override in (
+        (dataclasses.replace(design, design_config=None), None, None),
+        (dataclasses.replace(design, data=None), None, None),
+        (design, None, data.drop(columns=['location'])),
+        (design, None, data.drop(columns=['date'])),
+        (design, None, data.drop(columns=['spend_cell_2'])),
+        (dataclasses.replace(design, excluded_dates=set(dates)), None, None),
+        (design, 'cell_1', data[data['location'] == '803']),
+    ):
+      self.assertIsNone(
+          report_data.treatment_bau_spend(bad_design, cell, data_override)
+      )
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      report_data.treatment_bau_spend(design, 'cell_99')
+
+
+class AnalysisDataTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.design = self._design()
+    self.result = report_test_utils.make_analysis_result(self.design)
+    self.metrics = self.result.results['cell_1']
+
+  def _design(self, types=None, cells=1):
+    geos = report_test_utils.locations(10)
+    treatment = {
+        f'cell_{c}': geos[2 * (c - 1): 2 * c] for c in range(1, cells + 1)
+    }
+    return report_test_utils.make_design(
+        geos, treatment, experiment_types=types, target_budget=None
+    )
+
+  def test_window(self):
+    window = report_data.analysis_window(self.result)
+    self.assertTrue(window.complete)
+    self.assertEqual(window.cooldown_days, 7)
+    self.assertEqual(window.test_days, window.planned_days)
+    self.assertEqual(window.test_end, window.planned_end)
+    self.assertEqual(
+        window.cooldown_start, window.planned_end + pd.Timedelta(days=1)
+    )
+    self.assertAlmostEqual(report_data.confidence_level(self.result), 0.9)
+
+  @parameterized.parameters(
+      (dict(), report_data.Verdict.YES),
+      (dict(lift=100, half_width=400), report_data.Verdict.NO),
+      (dict(lift=-1_000, half_width=100), report_data.Verdict.NO),
+      (dict(observed_days=14), report_data.Verdict.TOO_EARLY),
+  )
+  def test_verdict(self, kwargs, expected):
+    result = report_test_utils.make_analysis_result(self.design, **kwargs)
+    (readout,) = report_data.cell_readouts(result)
+    self.assertEqual(readout.verdict, expected)
+    early = expected == report_data.Verdict.TOO_EARLY
+    self.assertEqual(report_data.analysis_window(result).complete, not early)
+    if early:
+      self.assertIsNone(readout.split)
+
+  def test_inconsistent_estimate_is_no(self):
+    # Significant, but the point estimate lies outside its interval.
+    bad = api.Estimate(10.0, 20.0, 30.0, 1.0, 0.01)
+    result = dataclasses.replace(self.result, results={
+        cell: dataclasses.replace(metrics, lift=bad)
+        for cell, metrics in self.result.results.items()
+    })
+    (readout,) = report_data.cell_readouts(result)
+    self.assertTrue(readout.significant)
+    self.assertEqual(readout.verdict, report_data.Verdict.NO)
+
+  def test_efficiency(self):
+    (readout,) = report_data.cell_readouts(self.result)
+    assert readout.efficiency is not None
+    point, lower, upper = readout.efficiency
+    self.assertAlmostEqual(point, 2.0)
+    self.assertLess(lower, point)
+    self.assertGreater(upper, point)
+    self.assertEqual(readout.efficiency_value, point)
+    (roas,) = report_data.cell_readouts(self.result, response_is_value=True)
+    assert roas.efficiency is not None
+    self.assertAlmostEqual(roas.efficiency[0], 0.5)
+    assert readout.spend is not None
+    self.assertAlmostEqual(readout.spend, 2_000.0)
+    # A CI that reaches zero lift gives an unbounded iCPA.
+    weak = report_test_utils.make_analysis_result(
+        self.design, lift=100, half_width=400
+    )
+    (weak_readout,) = report_data.cell_readouts(weak)
+    assert weak_readout.efficiency is not None
+    self.assertTrue(math.isinf(weak_readout.efficiency[2]))
+    self.assertIsNone(weak_readout.efficiency_value)
+
+  @parameterized.parameters(
+      (0.5, 0.3, 0.7, True),
+      (0.5, 0.7, 0.3, True),  # Flipped by a spend cut, not across zero.
+      (5.0, 0.3, 0.7, False),
+      (-1120.55, 1932.77, -3667.16, False),
+      (0.0, -0.1, 0.1, False),
+      (math.nan, 0.3, 0.7, False),
+  )
+  def test_icpd_usable(self, point, low, high, usable):
+    icpd = api.Estimate(point, low, high, 1.0, 0.5)
+    self.assertEqual(report_data.icpd_usable(icpd), usable)
+
+  def test_unusable_icpd(self):
+    no_spend = report_test_utils.make_analysis_result(self.design, icpd=None)
+    degenerate = report_test_utils.with_degenerate_icpd(self.result)
+    for result in (no_spend, degenerate):
+      (readout,) = report_data.cell_readouts(result)
+      self.assertIsNone(readout.efficiency)
+      self.assertIsNone(readout.spend)
+
+  def test_effect_split(self):
+    (readout,) = report_data.cell_readouts(self.result)
+    assert readout.split is not None
+    (test_effect, lower, upper), cooldown_effect = readout.split
+    self.assertAlmostEqual(test_effect, 1_000 * 30 / 37)
+    self.assertAlmostEqual(cooldown_effect, 1_000 * 7 / 37)
+    half_width = 400 * math.sqrt(30 / 37)
+    assert lower is not None and upper is not None
+    self.assertAlmostEqual(lower, test_effect - half_width)
+    self.assertAlmostEqual(upper, test_effect + half_width)
+
+  def test_execution_checks_holdback(self):
+    data = report_test_utils.make_analysis_data(self.design)
+    (check,) = report_data.execution_checks(self.result, data)
+    self.assertTrue(check.has_spend)
+    self.assertIsNone(check.planned_change)
+    # A holdback without a planned change cannot be verified.
+    self.assertIsNone(check.status)
+    self.assertEqual(check.issue_geos, ())
+    assert check.treatment_change is not None
+    assert check.control_change is not None
+    self.assertAlmostEqual(check.treatment_change, 0.5)
+    self.assertAlmostEqual(check.control_change, 0.0)
+    (check,) = report_data.execution_checks(self.result, None)
+    self.assertFalse(check.has_spend)
+    self.assertIsNone(check.status)
+
+  def test_execution_checks_multicell(self):
+    types = {
+        'cell_1': api.ExperimentType.GO_DARK,
+        'cell_2': api.ExperimentType.HEAVY_UP,
+    }
+    design = self._design(types, cells=2)
+    result = report_test_utils.make_analysis_result(design)
+    data = report_test_utils.make_analysis_data(design)
+    checks = report_data.execution_checks(result, data)
+    self.assertEqual([c.status for c in checks], [True, True])
+    issue_geo = sorted(design.designs['cell_1'].treatment_geos)[0]
+    bad = report_test_utils.make_analysis_data(
+        design, spend_issue_geo=issue_geo
+    )
+    checks = report_data.execution_checks(result, bad)
+    self.assertEqual(checks[0].issue_geos, (issue_geo,))
+    self.assertEqual([c.status for c in checks], [False, True])
+    # Seasonality: every geo spends 40% less during the test window; changes
+    # are measured relative to the control geos, so both cells still match
+    # their plans.
+    in_test = data['date'] >= report_test_utils.PRETEST_START + pd.Timedelta(
+        days=report_test_utils.PRETEST_DAYS
+    )
+    for column in ('spend_cell_1', 'spend_cell_2'):
+      data.loc[in_test, column] *= 0.6
+    checks = report_data.execution_checks(result, data)
+    heavy_up = checks[1]
+    # The raw changes are what the report shows.
+    assert heavy_up.treatment_change is not None
+    assert heavy_up.control_change is not None
+    self.assertAlmostEqual(heavy_up.treatment_change, 0.2)
+    self.assertAlmostEqual(heavy_up.control_change, -0.4)
+    self.assertEqual([c.status for c in checks], [True, True])
+
+  def test_daily_spend_by_group(self):
+    design = self._design()
+    result = report_test_utils.make_analysis_result(design)
+    data = report_test_utils.make_analysis_data(design)
+    frame = report_data.daily_spend_by_group(result, data, 'cell_1')
+    self.assertEqual(set(frame['group']), {'Treatment', 'Control'})
+    self.assertEqual(list(frame.columns), ['date', 'group', 'spend'])
 
 
 if __name__ == '__main__':
