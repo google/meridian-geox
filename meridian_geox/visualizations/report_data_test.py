@@ -979,5 +979,490 @@ class AnalysisWindowAndSplitTest(parameterized.TestCase):
     self.assertEqual(gap.periods_above_zero, 36)
 
 
+class SpendPacingAndExecutionChecksTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.geos = report_test_utils.locations(6)
+    self.single_design = report_test_utils.make_design(
+        self.geos, {'cell_1': self.geos[:2]}
+    )
+    self.multicell_design = report_test_utils.make_multicell_design(self.geos)
+
+  def test_spend_by_group_single_cell_and_index(self):
+    single_result, single_data = report_test_utils.make_analysis_inputs(
+        self.single_design, observed_days=report_test_utils.TEST_DAYS + 7
+    )
+    # Uppercase columns should be accepted without mutating caller DataFrame.
+    upper_data = single_data.rename(columns=str.upper)
+    frame = report_data.spend_by_group(single_result, upper_data, 'cell_1')
+    self.assertEqual(list(frame.columns), ['date', 'group', 'spend', 'index'])
+    self.assertEqual(set(frame['group']), {'Treatment', 'Control'})
+    self.assertIn('DATE', upper_data.columns)
+    # Treatment geos '200501' (idx 0 -> 50) and '200803' (idx 4 -> 70) = 120.
+    pretest_treat = frame[
+        (frame['group'] == 'Treatment')
+        & (frame['date'] == pd.Timestamp('2020-01-01'))
+    ].iloc[0]
+    self.assertAlmostEqual(pretest_treat['spend'], 120.0)
+    self.assertAlmostEqual(pretest_treat['index'], 100.0)
+    # During test (factor 1.5), treatment spend is 180.0 (index 150).
+    test_treat = frame[
+        (frame['group'] == 'Treatment')
+        & (frame['date'] == pd.Timestamp('2020-04-01'))
+    ].iloc[0]
+    self.assertAlmostEqual(test_treat['spend'], 180.0)
+    self.assertAlmostEqual(test_treat['index'], 150.0)
+
+    # Missing spend column returns empty frame; unknown cell raises.
+    no_spend = report_data.spend_by_group(
+        single_result, single_data.drop(columns=[api.SPEND]), 'cell_1'
+    )
+    self.assertEmpty(no_spend)
+    self.assertEqual(
+        list(no_spend.columns), ['date', 'group', 'spend', 'index']
+    )
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      report_data.spend_by_group(single_result, single_data, 'cell_99')
+
+  def test_spend_by_group_multicell_labels_and_columns(self):
+    multi_result, multi_data = report_test_utils.make_analysis_inputs(
+        self.multicell_design, observed_days=report_test_utils.TEST_DAYS + 7
+    )
+    window = report_data.analysis_window(multi_result)
+    c1 = report_data.spend_by_group(multi_result, multi_data, 'cell_1')
+    c2 = report_data.spend_by_group(multi_result, multi_data, 'cell_2')
+    self.assertEqual(set(c1['group']), {'Treatment 1', 'Control'})
+    self.assertEqual(set(c2['group']), {'Treatment 2', 'Control'})
+    t1_test = c1[(c1['group'] == 'Treatment 1') & (c1['date'] == window.start)]
+    t2_test = c2[(c2['group'] == 'Treatment 2') & (c2['date'] == window.start)]
+    self.assertAlmostEqual(float(t1_test['index'].iloc[0]), 0.0)
+    self.assertAlmostEqual(float(t2_test['index'].iloc[0]), 200.0)
+
+  def test_spend_by_group_excludes_washout_and_post_window_dates(self):
+    base_result, data = report_test_utils.make_analysis_inputs(
+        self.single_design
+    )
+    cutoff = pd.Timestamp('2020-03-20')
+    result = dataclasses.replace(
+        base_result,
+        analysis_config=dataclasses.replace(
+            base_result.analysis_config, pretest_end_date=cutoff
+        ),
+    )
+    window = report_data.analysis_window(result)
+    washout = (data[api.DATE] > cutoff) & (data[api.DATE] < window.start)
+    data.loc[washout, api.SPEND] = 999_999.0
+    post_row = pd.DataFrame([{
+        api.DATE: window.end + pd.Timedelta(days=5),
+        api.LOCATION: self.geos[0],
+        api.CONVERSIONS: 100.0,
+        api.SPEND: 500.0,
+    }])
+    grouped = report_data.spend_by_group(
+        result, pd.concat([data, post_row], ignore_index=True), 'cell_1'
+    )
+    self.assertIn(cutoff, set(grouped['date']))
+    self.assertEmpty(
+        grouped[(grouped['date'] > cutoff) & (grouped['date'] < window.start)]
+    )
+    self.assertLessEqual(grouped['date'].max(), window.end)
+    test_treat = grouped[
+        (grouped['group'] == 'Treatment') & (grouped['date'] >= window.start)
+    ]
+    self.assertAlmostEqual(float(test_treat['index'].iloc[0]), 150.0, places=3)
+
+  def test_spend_by_group_zero_pretest_yields_nan_index(self):
+    result, data = report_test_utils.make_analysis_inputs(self.single_design)
+    window = report_data.analysis_window(result)
+    data.loc[
+        (data[api.DATE] < window.start)
+        & (data[api.LOCATION].isin(self.single_design.control_geos)),
+        api.SPEND,
+    ] = 0.0
+    grouped = report_data.spend_by_group(result, data, 'cell_1')
+    ctrl = grouped[grouped['group'] == 'Control']
+    treat = grouped[grouped['group'] == 'Treatment']
+    self.assertTrue(ctrl['index'].isna().all())
+    self.assertTrue(treat['index'].notna().all())
+
+  def test_execution_checks_single_cell_holdback(self):
+    result, data = report_test_utils.make_analysis_inputs(
+        self.single_design, observed_days=report_test_utils.TEST_DAYS + 7
+    )
+    (check,) = report_data.execution_checks(result, data)
+    self.assertEqual(check.cell, 'cell_1')
+    self.assertEqual(check.label, 'Treatment')
+    self.assertTrue(check.has_spend)
+    self.assertAlmostEqual(cast(float, check.observed_change), 0.5)
+    self.assertAlmostEqual(cast(float, check.control_change), 0.0)
+    self.assertIsNone(check.planned_change)
+    self.assertIsNone(check.verified)
+    self.assertEmpty(check.issue_geos)
+    self.assertIsNone(check.status)
+
+  def test_execution_checks_multicell_clean_and_issue_geo(self):
+    result, clean_data = report_test_utils.make_analysis_inputs(
+        self.multicell_design, observed_days=report_test_utils.TEST_DAYS + 7
+    )
+    go_dark, heavy_up = report_data.execution_checks(result, clean_data)
+    self.assertEqual(go_dark.label, 'Treatment 1')
+    self.assertAlmostEqual(cast(float, go_dark.observed_change), -1.0)
+    self.assertIs(go_dark.verified, True)
+    self.assertIs(go_dark.status, True)
+    self.assertEqual(heavy_up.label, 'Treatment 2')
+    self.assertAlmostEqual(cast(float, heavy_up.observed_change), 1.0)
+    self.assertIs(heavy_up.verified, True)
+    self.assertIs(heavy_up.status, True)
+
+    # One go-dark geo keeps spending -> trips issue_geos with display name.
+    issue_geo = self.geos[0]
+    issue_data = report_test_utils.make_analysis_data(
+        self.multicell_design, spend_issue_geo=issue_geo
+    )
+    bad_go_dark, ok_heavy_up = report_data.execution_checks(
+        result, issue_data, geo_metadata={issue_geo: 'New York, NY'}
+    )
+    self.assertEqual(bad_go_dark.issue_geos, ('New York, NY',))
+    self.assertIs(bad_go_dark.verified, False)
+    self.assertIs(bad_go_dark.status, False)
+    self.assertIs(ok_heavy_up.verified, True)
+
+  def test_execution_checks_seasonality(self):
+    result, data = report_test_utils.make_analysis_inputs(
+        self.multicell_design, observed_days=report_test_utils.TEST_DAYS + 7
+    )
+    # Double all spend during test (seasonality): DiD should still see +100%
+    # heavy-up relative to control trend (2x * 2x / 2x - 1 = +1.0).
+    window = report_data.analysis_window(result)
+    in_test = (data[api.DATE] >= window.start) & (
+        data[api.DATE] <= window.test_end
+    )
+    data.loc[in_test, 'spend_cell_2'] *= 2.0
+    _, heavy_up = report_data.execution_checks(result, data)
+    self.assertAlmostEqual(cast(float, heavy_up.control_change), 1.0)
+    self.assertAlmostEqual(cast(float, heavy_up.observed_change), 1.0)
+    self.assertIs(heavy_up.verified, True)
+
+  @parameterized.named_parameters(
+      ('no_data', lambda d, w: None),
+      ('pretest_only', lambda d, w: d[d[api.DATE] < w.start]),
+      ('missing_date_column', lambda d, w: d.drop(columns=[api.DATE])),
+  )
+  def test_execution_checks_without_test_spend(self, make_bad_data):
+    result, data = report_test_utils.make_analysis_inputs(self.multicell_design)
+    window = report_data.analysis_window(result)
+    checks = report_data.execution_checks(result, make_bad_data(data, window))
+    self.assertLen(checks, 2)
+    self.assertFalse(any(c.has_spend for c in checks))
+
+  def test_sparse_zero_spend_dates_are_zero_filled(self):
+    result, data = report_test_utils.make_analysis_inputs(self.multicell_design)
+    window = report_data.analysis_window(result)
+    # Drop all zero-spend treatment rows for cell_1 during the test except 1
+    # stray day with tiny spend (1.0): spend should average over all 30 active
+    # test periods (1/30), not 1 period, and spend_by_group must retain 0.0
+    # rows for all 30 test dates.
+    cell1_geos = self.multicell_design.designs['cell_1'].treatment_geos
+    in_test = (data[api.DATE] >= window.start) & (
+        data[api.DATE] <= window.test_end
+    )
+    sparse = data[
+        ~(
+            data[api.LOCATION].isin(cell1_geos)
+            & in_test
+            & (data[api.DATE] != window.start)
+        )
+    ].copy()
+    sparse.loc[
+        (sparse[api.LOCATION] == self.geos[0])
+        & (sparse[api.DATE] == window.start),
+        'spend_cell_1',
+    ] = 1.0
+
+    grouped = report_data.spend_by_group(result, sparse, 'cell_1')
+    treat_test = grouped[
+        (grouped['group'] == 'Treatment 1') & (grouped['date'] >= window.start)
+    ]
+    self.assertLen(treat_test, 30)
+    self.assertAlmostEqual(float(treat_test['spend'].sum()), 1.0)
+
+    go_dark, _ = report_data.execution_checks(result, sparse)
+    # 1.0 over 30 test periods vs 120.0 pretest per-period = 1 / 3600 - 1.
+    self.assertAlmostEqual(
+        cast(float, go_dark.observed_change), 1.0 / 3600.0 - 1.0
+    )
+    self.assertIs(go_dark.verified, True)
+    self.assertEmpty(go_dark.issue_geos)
+
+  def test_excluded_dates_filtered_from_spend_and_checks(self):
+    result, data = report_test_utils.make_analysis_inputs(self.single_design)
+    outlier_date = pd.Timestamp('2020-03-15')
+    data.loc[data[api.DATE] == outlier_date, api.SPEND] = 999_999.0
+    result_with_excl = dataclasses.replace(
+        result, excluded_dates={outlier_date}
+    )
+
+    grouped = report_data.spend_by_group(result_with_excl, data, 'cell_1')
+    self.assertNotIn(outlier_date, set(grouped['date']))
+    (check,) = report_data.execution_checks(result_with_excl, data)
+    self.assertAlmostEqual(cast(float, check.observed_change), 0.5)
+
+  @parameterized.named_parameters(
+      ('silent_geo', 0.0, ('New York, NY',), False),
+      ('all_geos_spend', 1.0, (), None),
+  )
+  def test_execution_checks_zero_pretest_holdback(
+      self,
+      geo0_factor: float,
+      expected_issues: tuple[str, ...],
+      expected_status: bool | None,
+  ):
+    result, data = report_test_utils.make_analysis_inputs(self.single_design)
+    window = report_data.analysis_window(result)
+    data.loc[data[api.DATE] < window.start, api.SPEND] = 0.0
+    data.loc[
+        (data[api.LOCATION] == self.geos[0]) & (data[api.DATE] >= window.start),
+        api.SPEND,
+    ] *= geo0_factor
+    (check,) = report_data.execution_checks(
+        result, data, geo_metadata={self.geos[0]: 'New York, NY'}
+    )
+    self.assertTrue(check.has_spend)
+    self.assertIsNone(check.observed_change)
+    self.assertEqual(check.issue_geos, expected_issues)
+    self.assertIs(check.status, expected_status)
+
+  def test_execution_checks_ignores_washout_gap(self):
+    base_result, data = report_test_utils.make_analysis_inputs(
+        self.multicell_design
+    )
+    cutoff = pd.Timestamp('2020-03-20')
+    result = dataclasses.replace(
+        base_result,
+        analysis_config=dataclasses.replace(
+            base_result.analysis_config, pretest_end_date=cutoff
+        ),
+    )
+    window = report_data.analysis_window(result)
+    washout = (data[api.DATE] > cutoff) & (data[api.DATE] < window.start)
+    data.loc[washout, ['spend_cell_1', 'spend_cell_2']] = 999_999.0
+    go_dark, heavy_up = report_data.execution_checks(result, data)
+    self.assertAlmostEqual(cast(float, go_dark.observed_change), -1.0)
+    self.assertIs(go_dark.verified, True)
+    self.assertAlmostEqual(cast(float, heavy_up.observed_change), 1.0)
+    self.assertIs(heavy_up.verified, True)
+
+  def test_execution_checks_control_spend_outage(self):
+    single_result, single_data = report_test_utils.make_analysis_inputs(
+        self.single_design
+    )
+    single_window = report_data.analysis_window(single_result)
+    in_control_test = (single_data[api.DATE] >= single_window.start) & (
+        single_data[api.LOCATION].isin(self.single_design.control_geos)
+    )
+    single_data.loc[in_control_test, api.SPEND] = 0.0
+    (outage_check,) = report_data.execution_checks(single_result, single_data)
+    self.assertAlmostEqual(cast(float, outage_check.control_change), -1.0)
+    self.assertAlmostEqual(cast(float, outage_check.observed_change), 0.5)
+
+  def test_excluded_geos_ignored_by_spend_and_checks(self):
+    design = dataclasses.replace(self.single_design, excluded_geos={'EXCL_1'})
+    result, data = report_test_utils.make_analysis_inputs(design)
+    window = report_data.analysis_window(result)
+    excl_rows = pd.DataFrame([
+        {
+            api.DATE: dt,
+            api.LOCATION: 'EXCL_1',
+            api.CONVERSIONS: 100.0,
+            api.SPEND: 999.0,
+        }
+        for dt in [pd.Timestamp('2019-10-01'), window.start]
+    ])
+    pretest_plus_excl = pd.concat(
+        [data[data[api.DATE] < window.start], excl_rows], ignore_index=True
+    )
+    grouped = report_data.spend_by_group(result, pretest_plus_excl, 'cell_1')
+    self.assertEqual(grouped['date'].min(), report_test_utils.PRETEST_START)
+    self.assertEmpty(grouped[grouped['date'] >= window.start])
+    (check,) = report_data.execution_checks(result, pretest_plus_excl)
+    self.assertFalse(check.has_spend)
+    self.assertIsNone(check.verified)
+
+  @parameterized.named_parameters(
+      ('large_drop', -0.64, False),
+      ('exact_zero', 0.0, False),
+      ('sub_half_percent', 0.004, False),
+      ('flat_boundary_0_5pct', 0.005, False),
+      ('above_flat_boundary', 0.006, None),
+  )
+  def test_execution_check_status_for_holdback(
+      self, change: float, expected: bool | None
+  ):
+    check = report_data.ExecutionCheck(
+        cell='cell_1',
+        label='Treatment',
+        experiment_type=_HOLDBACK,
+        has_spend=True,
+        observed_change=change,
+    )
+    self.assertIs(check.status, expected)
+
+  @parameterized.named_parameters(
+      ('full_drop', -1.0, None),
+      ('above_flat_drop', -0.006, None),
+      ('flat_boundary_drop', -0.005, False),
+      ('exact_zero', 0.0, False),
+      ('spend_increase', 0.5, False),
+  )
+  def test_execution_check_status_for_unverified_go_dark(
+      self, change: float, expected: bool | None
+  ):
+    check = report_data.ExecutionCheck(
+        cell='cell_1',
+        label='Treatment',
+        experiment_type=_GO_DARK,
+        has_spend=True,
+        observed_change=change,
+    )
+    self.assertIs(check.status, expected)
+
+  @parameterized.named_parameters(
+      ('go_dark_wrong_direction', _GO_DARK, -0.05, 1.049, False, True),
+      ('go_dark_flat', _GO_DARK, -0.10, 1.0, False, True),
+      ('go_dark_small_on_target', _GO_DARK, -0.10, 0.90, True, False),
+      ('go_dark_large_on_target', _GO_DARK, -0.5, 0.5, True, False),
+      ('heavy_up_flat_boundary', _HEAVY_UP, 0.10, 1.001, False, False),
+      ('heavy_up_wrong_direction', _HEAVY_UP, 0.05, 0.95, False, True),
+      ('heavy_up_small_on_target', _HEAVY_UP, 0.10, 1.10, True, False),
+      ('heavy_up_plan_miss', _HEAVY_UP, 1.0, 1.20, False, False),
+  )
+  def test_execution_checks_small_planned_changes(
+      self,
+      exp_type: api.ExperimentType,
+      budget_pct: float,
+      test_multiplier: float,
+      expect_verified: bool,
+      expect_issues: bool,
+  ):
+    design = dataclasses.replace(
+        report_test_utils.make_design(
+            self.geos,
+            {'cell_1': self.geos[:2]},
+            experiment_types={'cell_1': exp_type},
+        ),
+        constraints=api.Constraints(
+            budget_constraint={'cell_1': api.Budget(budget_pct=budget_pct)}
+        ),
+    )
+    result = report_test_utils.make_analysis_result(design, observed_days=30)
+    data = report_test_utils.make_data(
+        self.geos,
+        n_days=report_test_utils.PRETEST_DAYS + 30,
+        include_metrics=True,
+    )
+    window = report_data.analysis_window(result)
+    in_treat_test = (
+        (data[api.DATE] >= window.start)
+        & (data[api.DATE] <= window.test_end)
+        & (data[api.LOCATION].isin(self.geos[:2]))
+    )
+    data.loc[in_treat_test, api.SPEND] *= test_multiplier
+    (check,) = report_data.execution_checks(result, data)
+    self.assertIs(check.verified, expect_verified)
+    self.assertIs(check.status, expect_verified)
+    self.assertEqual(bool(check.issue_geos), expect_issues)
+
+  def test_execution_checks_weekly_and_cooldown_exclusion(self):
+    weekly_design = dataclasses.replace(
+        report_test_utils.make_design(
+            self.geos,
+            {'cell_1': self.geos[:2]},
+            experiment_types={'cell_1': _GO_DARK},
+            time_granularity=api.TimeGranularity.WEEKLY,
+            experiment_duration=datetime.timedelta(weeks=3),
+        ),
+        constraints=api.Constraints(
+            budget_constraint={'cell_1': api.Budget(budget_pct=-1.0)}
+        ),
+    )
+    weekly_result, weekly_data = report_test_utils.make_analysis_inputs(
+        weekly_design, observed_days=28
+    )
+    window = report_data.analysis_window(weekly_result)
+    # Cooldown resume spike in week 4 must be excluded from execution checks.
+    weekly_data.loc[
+        (weekly_data[api.DATE] >= window.cooldown_start)
+        & (weekly_data[api.LOCATION].isin(self.geos[:2])),
+        api.SPEND,
+    ] = 500.0
+    (check,) = report_data.execution_checks(weekly_result, weekly_data)
+    self.assertTrue(check.has_spend)
+    self.assertAlmostEqual(cast(float, check.observed_change), -1.0)
+    self.assertAlmostEqual(cast(float, check.control_change), 0.0)
+    self.assertIs(check.verified, True)
+    self.assertEmpty(check.issue_geos)
+
+  def test_execution_checks_partial_go_dark_flags_geo_over_share(self):
+    # Partial go-dark (-50%) geo exceeding 1 + planned + tolerance (62.5%)
+    # is flagged in issue_geos.
+    partial_design = report_test_utils.make_multicell_design(
+        self.geos, budget_pcts={'cell_1': -0.5, 'cell_2': 1.0}
+    )
+    partial_res, partial_data = report_test_utils.make_analysis_inputs(
+        partial_design
+    )
+    window = report_data.analysis_window(partial_res)
+    in_test = (partial_data[api.DATE] >= window.start) & (
+        partial_data[api.DATE] <= window.test_end
+    )
+    pre_ref = partial_data[
+        partial_data[api.DATE] == pd.Timestamp('2020-01-01')
+    ].set_index(api.LOCATION)['spend_cell_1']
+    # geo 0 cuts to 50% (ok), geo 1 stays at 75% (> 62.5% -> flagged).
+    partial_data.loc[
+        in_test & (partial_data[api.LOCATION] == self.geos[0]), 'spend_cell_1'
+    ] = 0.50 * pre_ref[self.geos[0]]
+    partial_data.loc[
+        in_test & (partial_data[api.LOCATION] == self.geos[1]), 'spend_cell_1'
+    ] = 0.75 * pre_ref[self.geos[1]]
+    bad_partial, _ = report_data.execution_checks(
+        partial_res, partial_data, geo_metadata={self.geos[1]: 'Los Angeles'}
+    )
+    self.assertEqual(bad_partial.issue_geos, ('Los Angeles',))
+    self.assertIs(bad_partial.verified, False)
+
+  def test_execution_checks_heavy_up_seasonality_adjusted_geo_flag(self):
+    # Control doubles (trend=2.0), so a heavy-up geo growing only +50%
+    # (1.5x < 2.0x) is flagged despite nominal growth.
+    mc_res, mc_data = report_test_utils.make_analysis_inputs(
+        self.multicell_design
+    )
+    window = report_data.analysis_window(mc_res)
+    seasonal = mc_data.copy()
+    in_mc_test = (seasonal[api.DATE] >= window.start) & (
+        seasonal[api.DATE] <= window.test_end
+    )
+    seasonal.loc[in_mc_test, 'spend_cell_2'] *= 2.0
+    # Scale geo 2 from 4x pretest down to 1.5x pretest (< 2x control trend).
+    seasonal.loc[
+        in_mc_test & (seasonal[api.LOCATION] == self.geos[2]), 'spend_cell_2'
+    ] *= (1.5 / 4.0)
+    _, seasonal_hu = report_data.execution_checks(
+        mc_res, seasonal, geo_metadata={self.geos[2]: 'Chicago'}
+    )
+    self.assertEqual(seasonal_hu.issue_geos, ('Chicago',))
+    self.assertIs(seasonal_hu.verified, False)
+
+  def test_execution_checks_uppercase_columns(self):
+    mc_res, mc_data = report_test_utils.make_analysis_inputs(
+        self.multicell_design
+    )
+    upper_checks = report_data.execution_checks(
+        mc_res, mc_data.rename(columns=str.upper)
+    )
+    self.assertTrue(all(c.has_spend for c in upper_checks))
+
+
 if __name__ == '__main__':
   absltest.main()

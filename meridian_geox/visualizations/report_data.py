@@ -34,6 +34,14 @@ import pandas as pd
 # Relative tolerance of the goal checks, so float noise never misses a goal.
 _GOAL_REL_TOL = 1e-9
 _MULTICELL_SPEND = re.compile(api.MULTICELL_SPEND_REGEX)
+_CONTROL_LABEL = 'Control'
+
+# Go-dark treatment geos may keep at most this share of their pretest spend.
+_GO_DARK_MAX_SPEND_SHARE = 0.1
+# Relative tolerance when comparing observed vs. planned spend changes.
+_PLAN_TOLERANCE = 0.25
+# Absolute relative spend change at or below which a shift is treated as flat.
+_FLAT_SPEND_THRESHOLD = 0.005
 
 
 @dataclasses.dataclass(frozen=True)
@@ -647,6 +655,34 @@ def treatment_bau_spend(
 # --------------------------------------------------------------------------
 
 
+def _lower_columns(data: pd.DataFrame) -> pd.DataFrame:
+  """Returns a shallow copy of `data` with lowercased string column names."""
+  frame = data.copy(deep=False)
+  frame.columns = pd.Index(str(column).lower() for column in frame.columns)
+  return frame
+
+
+def _relative_change(before: float, after: float) -> float | None:
+  """Returns `(after / before) - 1`, or `None` when `before` is non-positive."""
+  return after / before - 1.0 if before > 0 else None
+
+
+def _spend_by_geo(
+    frame: pd.DataFrame,
+    geos: Collection[str],
+    column: str,
+    n_periods: int,
+) -> pd.Series:
+  """Returns average per-period spend per geo over `n_periods`."""
+  rows = frame[frame[api.LOCATION].astype(str).isin(geos)]
+  if rows.empty:
+    return pd.Series(dtype=float)
+  return (
+      rows.groupby(rows[api.LOCATION].astype(str))[column].sum()
+      / max(n_periods, 1)
+  )
+
+
 @dataclasses.dataclass(frozen=True)
 class AnalysisWindow:
   """Planned and observed date bounds for an analysis run.
@@ -950,3 +986,417 @@ def period_gap(
       periods_above_zero=above_zero,
   )
 
+
+def _is_flat_spend_change(change: float) -> bool:
+  """Whether a relative spend shift is too small to distinguish from flat."""
+  return abs(change) <= _FLAT_SPEND_THRESHOLD
+
+
+def _pretest_mask(
+    dates: pd.Series,
+    window: AnalysisWindow,
+    pretest_end_date: pd.Timestamp | None,
+) -> pd.Series:
+  """Returns a boolean mask for pretest dates respecting `pretest_end_date`."""
+  if pretest_end_date is not None:
+    return dates <= pd.Timestamp(pretest_end_date)
+  return dates < window.start
+
+
+@dataclasses.dataclass(frozen=True)
+class _PreparedSpendData:
+  """Pre-parsed spend input shared by `spend_by_group` and `execution_checks`."""
+
+  frame: pd.DataFrame
+  dates: pd.Series
+  locations: pd.Series
+  window: AnalysisWindow
+  pretest_mask: pd.Series
+  spend_cols: Mapping[str, str]
+  control_geos: set[str]
+
+
+def _prepare_spend_data(
+    result: api.AnalysisResult,
+    data: pd.DataFrame | None,
+) -> _PreparedSpendData | None:
+  """Normalizes spend input, resolves spend columns, and parses date bounds."""
+  if data is None:
+    return None
+  frame = _lower_columns(data)
+  if api.DATE not in frame.columns or api.LOCATION not in frame.columns:
+    return None
+  design = result.analysis_config.design
+  spend_cols = spend_columns(frame, list(design.designs))
+  if not spend_cols:
+    return None
+  control_geos = {str(geo) for geo in design.control_geos}
+  study_geos = control_geos.union(*(
+      {str(geo) for geo in per_cell.treatment_geos}
+      for per_cell in design.designs.values()
+  ))
+  frame = _filter_excluded_dates(frame, result.excluded_dates)
+  frame = frame[frame[api.LOCATION].astype(str).isin(study_geos)]
+  window = analysis_window(result)
+  dates = pd.to_datetime(frame[api.DATE])
+  pretest_mask = _pretest_mask(
+      dates, window, result.analysis_config.pretest_end_date
+  )
+  return _PreparedSpendData(
+      frame=frame,
+      dates=dates,
+      locations=frame[api.LOCATION].astype(str),
+      window=window,
+      pretest_mask=pretest_mask,
+      spend_cols=spend_cols,
+      control_geos=control_geos,
+  )
+
+
+def spend_by_group(
+    result: api.AnalysisResult, data: pd.DataFrame, cell: str
+) -> pd.DataFrame:
+  """Returns per-period total and pretest-indexed spend for `cell` and control.
+
+  Excludes `result.excluded_dates`, post-window dates after
+  `analysis_window(result).end`, and any washout gap between
+  `result.analysis_config.pretest_end_date` and `window.start`. Group names use
+  short labels (`'Treatment'` for single-cell, `'Treatment 1'` for multi-cell)
+  and `'Control'` so chart legends and execution checks share one label
+  vocabulary.
+
+  Args:
+    result: Analysis output providing the design and date bounds.
+    data: Input geo table containing `date`, `location`, and spend columns.
+    cell: Cell name in `result.analysis_config.design.designs`.
+
+  Returns:
+    A DataFrame with columns `['date', 'group', 'spend', 'index']` where
+    `index` scales each group's spend to its pretest mean = 100 (`NaN` when a
+    group has no positive pretest baseline), or an empty DataFrame with those
+    columns when spend or required columns are absent.
+
+  Raises:
+    ValueError: If `cell` is not in `result.analysis_config.design.designs`.
+  """
+  design = result.analysis_config.design
+  if cell not in design.designs:
+    raise ValueError(f'Unknown cell {cell!r}.')
+  empty = pd.DataFrame(columns=['date', 'group', 'spend', 'index'])
+  prepared = _prepare_spend_data(result, data)
+  if prepared is None:
+    return empty
+  column = prepared.spend_cols.get(cell)
+  if column is None:
+    return empty
+
+  window = prepared.window
+  pretest_end = result.analysis_config.pretest_end_date
+  short_treatment = report_text.short_label(group_labels(design)[cell])
+  treatment = {str(geo) for geo in design.designs[cell].treatment_geos}
+  group = pd.Series(None, index=prepared.frame.index, dtype=object)
+  group[prepared.locations.isin(prepared.control_geos)] = _CONTROL_LABEL
+  group[prepared.locations.isin(treatment)] = short_treatment
+
+  in_scope = prepared.pretest_mask | (
+      (prepared.dates >= window.start) & (prepared.dates <= window.end)
+  )
+  keep = group.notna() & in_scope
+  if not keep.any():
+    return empty
+  active_dates = pd.DatetimeIndex(sorted(prepared.dates[keep].unique()))
+  present_groups = sorted(group[keep].unique())
+  filtered = pd.DataFrame({
+      'date': prepared.dates[keep],
+      'group': group[keep],
+      'spend': prepared.frame.loc[keep, column].astype(float),
+  })
+  full_index = pd.MultiIndex.from_product(
+      [active_dates, present_groups], names=['date', 'group']
+  )
+  # Reindex across active study-geo dates so omitted zero-spend rows plot at 0.
+  totals = (
+      filtered.groupby(['date', 'group'])['spend']
+      .sum()
+      .reindex(full_index, fill_value=0.0)
+      .reset_index()
+  )
+  pretest_rows = totals[_pretest_mask(totals['date'], window, pretest_end)]
+  pretest_mean = pretest_rows.groupby('group')['spend'].mean()
+  baseline = totals['group'].map(pretest_mean)
+  totals['index'] = 100.0 * totals['spend'] / baseline.where(baseline > 0)
+  return totals.sort_values(['date', 'group']).reset_index(drop=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class ExecutionCheck:
+  """Observed vs. planned spend change for one treatment cell.
+
+  Attributes:
+    cell: Cell name, e.g. `'cell_1'`.
+    label: Short display label, e.g. `'Treatment'` or `'Treatment 1'`.
+    experiment_type: Experiment type of the cell.
+    has_spend: Whether usable spend data was available for the test period.
+    observed_change: Treatment spend change relative to the control trend
+      (difference-in-differences), or `None` without a pretest baseline.
+    planned_change: Planned relative spend change (for example `-1.0` for
+      go-dark, `+0.5` for a 50% heavy-up), or `None` when unplanned.
+    verified: Whether `observed_change` matches `planned_change` within the
+      plan tolerance and no geos are flagged; `None` when unverified.
+    issue_geos: Sorted display names of treatment geos whose spend violated the
+      experiment type during the test period.
+    control_change: Raw per-period control spend change vs. pretest, or `None`.
+  """
+
+  cell: str
+  label: str
+  experiment_type: api.ExperimentType
+  has_spend: bool
+  observed_change: float | None = None
+  planned_change: float | None = None
+  verified: bool | None = None
+  issue_geos: tuple[str, ...] = ()
+  control_change: float | None = None
+
+  @property
+  def status(self) -> bool | None:
+    """Check outcome (`True` pass, `False` warn, `None` cannot be judged)."""
+    if not self.has_spend:
+      return None
+    if self.issue_geos:
+      return False
+    if self.observed_change is None:
+      return None
+    if self.verified is not None:
+      return self.verified
+    wrong_direction = (
+        self.observed_change >= 0.0
+        if self.experiment_type == api.ExperimentType.GO_DARK
+        else self.observed_change <= 0.0
+    )
+    if wrong_direction or _is_flat_spend_change(self.observed_change):
+      return False
+    return None
+
+
+@dataclasses.dataclass(frozen=True)
+class _SpendSlice:
+  """Pre-parsed period slice shared across per-cell execution checks."""
+
+  frame: pd.DataFrame
+  dates: pd.Series
+  locations: pd.Series
+
+
+def _flagged_treatment_geos(
+    treatment_geos: set[str],
+    pre_by_geo: pd.Series,
+    test_by_geo: pd.Series,
+    trend: float,
+    experiment_type: api.ExperimentType,
+    planned: float | None,
+    geo_names: Mapping[str, str],
+) -> tuple[str, ...]:
+  """Returns sorted display names of treatment geos violating the plan."""
+  tolerance = _PLAN_TOLERANCE * abs(planned) if planned is not None else 0.0
+  dark_share = _GO_DARK_MAX_SPEND_SHARE
+  if planned is not None and planned > -1.0:
+    dark_share = max(dark_share, 1.0 + planned + tolerance)
+
+  issues: list[str] = []
+  for geo in sorted(treatment_geos):
+    before = float(pre_by_geo.get(geo, 0.0)) * trend
+    during = float(test_by_geo.get(geo, 0.0))
+    if experiment_type == api.ExperimentType.GO_DARK:
+      flagged = during > 0 and (
+          during >= before or during > dark_share * before
+      )
+    elif experiment_type == api.ExperimentType.HEAVY_UP:
+      flagged = during <= before
+    else:
+      flagged = during <= 0
+    if flagged:
+      issues.append(geo_names.get(geo, geo))
+  return tuple(sorted(issues))
+
+
+def _verify_planned_change(
+    experiment_type: api.ExperimentType,
+    observed: float | None,
+    planned: float | None,
+    has_issues: bool,
+) -> bool | None:
+  """Returns whether `observed` matches `planned` within tolerance."""
+  if planned is None or observed is None:
+    return None
+  moved_right_way = (
+      observed < 0.0
+      if experiment_type == api.ExperimentType.GO_DARK
+      else observed > 0.0
+  )
+  tolerance = _PLAN_TOLERANCE * abs(planned)
+  return (
+      moved_right_way
+      and not _is_flat_spend_change(observed)
+      and abs(observed - planned) <= tolerance
+      and not has_issues
+  )
+
+
+def _check_cell_execution(
+    cell: str,
+    label: str,
+    experiment_type: api.ExperimentType,
+    planned: float | None,
+    treatment_geos: set[str],
+    control: set[str],
+    column: str | None,
+    pretest: _SpendSlice,
+    test: _SpendSlice,
+    geo_names: Mapping[str, str],
+) -> ExecutionCheck:
+  """Computes the spend execution check for a single treatment cell."""
+  cell_geos = treatment_geos | control
+  cell_test_mask = test.locations.isin(cell_geos)
+  if column is None or not cell_test_mask.any():
+    return ExecutionCheck(
+        cell=cell,
+        label=label,
+        experiment_type=experiment_type,
+        has_spend=False,
+        planned_change=planned,
+    )
+
+  cell_pretest_mask = pretest.locations.isin(cell_geos)
+  cell_pretest = pretest.frame[cell_pretest_mask]
+  cell_test = test.frame[cell_test_mask]
+  pretest_periods = max(int(pretest.dates[cell_pretest_mask].nunique()), 1)
+  test_periods = max(int(test.dates[cell_test_mask].nunique()), 1)
+
+  pre_by_geo = _spend_by_geo(
+      cell_pretest, treatment_geos, column, pretest_periods
+  )
+  test_by_geo = _spend_by_geo(
+      cell_test, treatment_geos, column, test_periods
+  )
+  pre_spend = float(pre_by_geo.sum())
+  test_spend = float(test_by_geo.sum())
+
+  # Control geos keep BAU spend, so their movement captures seasonality.
+  pre_control = float(
+      _spend_by_geo(cell_pretest, control, column, pretest_periods).sum()
+  )
+  test_control = float(
+      _spend_by_geo(cell_test, control, column, test_periods).sum()
+  )
+  trend = (
+      test_control / pre_control
+      if pre_control > 0 and test_control > 0
+      else 1.0
+  )
+  observed = test_spend / (pre_spend * trend) - 1.0 if pre_spend > 0 else None
+  issue_geos = _flagged_treatment_geos(
+      treatment_geos,
+      pre_by_geo,
+      test_by_geo,
+      trend,
+      experiment_type,
+      planned,
+      geo_names,
+  )
+  verified = _verify_planned_change(
+      experiment_type, observed, planned, bool(issue_geos)
+  )
+  return ExecutionCheck(
+      cell=cell,
+      label=label,
+      experiment_type=experiment_type,
+      has_spend=True,
+      observed_change=observed,
+      planned_change=planned,
+      verified=verified,
+      issue_geos=issue_geos,
+      control_change=_relative_change(pre_control, test_control),
+  )
+
+
+def execution_checks(
+    result: api.AnalysisResult,
+    data: pd.DataFrame | None,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+) -> Sequence[ExecutionCheck]:
+  """Checks whether treatment spend changed as planned during the test period.
+
+  Compares per-period spend during `[window.start, window.test_end]` (excluding
+  cooldown dates and `result.excluded_dates`) against the pretest baseline
+  using control-geo spend movement to adjust for seasonality.
+
+  Args:
+    result: Analysis output providing the design, dates, and excluded dates.
+    data: Optional analysis input table containing spend columns; when `None` or
+      missing required columns, returns checks with `has_spend=False`.
+    geo_metadata: Optional `{location: geo_name}` mapping or DataFrame for
+      formatting flagged geo names.
+
+  Returns:
+    One `ExecutionCheck` per cell in cell-ID order.
+  """
+  design = result.analysis_config.design
+  geo_names = normalize_geo_metadata(geo_metadata)
+  cell_specs = [
+      (cell, report_text.short_label(label), experiment_type, planned)
+      for cell, (label, experiment_type, _, planned) in zip(
+          experiment_types(design), spend_changes(design), strict=True
+      )
+  ]
+
+  def _missing_checks() -> list[ExecutionCheck]:
+    return [
+        ExecutionCheck(
+            cell=cell,
+            label=label,
+            experiment_type=experiment_type,
+            has_spend=False,
+            planned_change=planned,
+        )
+        for cell, label, experiment_type, planned in cell_specs
+    ]
+
+  prepared = _prepare_spend_data(result, data)
+  if prepared is None:
+    return _missing_checks()
+  window = prepared.window
+  test_mask = (
+      (prepared.dates >= window.start) & (prepared.dates <= window.test_end)
+  )
+  test_frame = prepared.frame[test_mask]
+  if test_frame.empty:
+    return _missing_checks()
+  pretest_frame = prepared.frame[prepared.pretest_mask]
+  pretest_slice = _SpendSlice(
+      frame=pretest_frame,
+      dates=prepared.dates[prepared.pretest_mask],
+      locations=prepared.locations[prepared.pretest_mask],
+  )
+  test_slice = _SpendSlice(
+      frame=test_frame,
+      dates=prepared.dates[test_mask],
+      locations=prepared.locations[test_mask],
+  )
+  return [
+      _check_cell_execution(
+          cell=cell,
+          label=label,
+          experiment_type=experiment_type,
+          planned=planned,
+          treatment_geos={
+              str(geo) for geo in design.designs[cell].treatment_geos
+          },
+          control=prepared.control_geos,
+          column=prepared.spend_cols.get(cell),
+          pretest=pretest_slice,
+          test=test_slice,
+          geo_names=geo_names,
+      )
+      for cell, label, experiment_type, planned in cell_specs
+  ]
