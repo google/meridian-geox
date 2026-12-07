@@ -171,6 +171,302 @@ _HOLDBACK, _GO_DARK, _HEAVY_UP = (
 )
 
 
+class AnalysisHelpersTest(absltest.TestCase):
+
+  def test_plural_and_names(self):
+    self.assertEqual(report_text.plural(1, 'geo'), '1 geo')
+    self.assertEqual(report_text.plural(3, 'geo'), '3 geos')
+    self.assertEqual(
+        report_text.name_list(['a', 'b', 'c', 'd', 'e']), 'a, b, c and 2 more'
+    )
+    self.assertEqual(report_text.name_list([]), '')
+
+  def test_date_list(self):
+    self.assertEqual(
+        report_text.date_list(
+            [datetime.date(2024, 1, 1), datetime.date(2024, 1, 8)]
+        ),
+        '2024-01-01, 2024-01-08',
+    )
+    self.assertEqual(report_text.date_list([], 'none'), 'none')
+
+  def test_lift_sign(self):
+    text = report_text.AnalysisText()
+    self.assertEqual(text.lift(5), '+5')
+    self.assertEqual(text.lift(-5), '-5')
+    self.assertEqual(text.lift(0.2), '0')
+    self.assertEqual(text.lift(5, signed=False), '5')
+    value = report_text.AnalysisText(True, '$')
+    self.assertEqual(value.lift(5), '+$5')
+    self.assertEqual(value.lift(-5), '-$5')
+
+  def test_ci_line(self):
+    self.assertEqual(
+        report_text.CI_LINE.format(level=0.9, lower='1', upper='2'),
+        '90% CI: 1 – 2',
+    )
+
+
+_APR_1, _APR_30 = datetime.date(2020, 4, 1), datetime.date(2020, 4, 30)
+
+
+def _cell(**kwargs) -> report_text.CellResult:
+  values = dict(
+      label='Treatment', experiment_type=_HOLDBACK, confirmed=True,
+      lift=33_270, percent_upper=0.041, efficiency=0.36, significant=True,
+  )
+  values.update(kwargs)
+  return report_text.CellResult(**values)
+
+
+class AnalysisTextTest(parameterized.TestCase):
+  """Executive summary wording, as in the v3 analysis reports."""
+
+  def setUp(self):
+    super().setUp()
+    self.text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.0)
+
+  def test_formats(self):
+    self.assertEqual(self.text.count(33_270), '33.3k')
+    self.assertEqual(self.text.efficiency(0.36), '$0.36')
+    self.assertEqual(self.text.lift(33_270), '+33,270')
+    value = report_text.AnalysisText(True, '$', target_cpic=1.0)
+    self.assertEqual(value.count(9_000), '$9.0k')
+    self.assertEqual(value.efficiency(2.1), '2.10')
+    self.assertIsNone(value.meets_target(2.1))
+
+  @parameterized.named_parameters(
+      ('complete', 30, 7, '(Apr 1 – Apr 30, 2020 + 7-day cooldown)'),
+      ('interim', 14, 0,
+       '(Apr 1 – Apr 30, 2020; interim readout, day 14 of 30)'),
+      ('no_cooldown', 30, 0, '(Apr 1 – Apr 30, 2020)'),
+  )
+  def test_test_objective(self, test_days, cooldown_days, period):
+    self.assertEqual(
+        report_text.test_objective(
+            [_HOLDBACK], (54, 149), (_APR_1, _APR_30), test_days,
+            cooldown_days,
+        ),
+        'Test objective: Measure incremental conversions from a 30-day'
+        f' holdback test {period} across 54 treatment and 149 control'
+        ' regions.',
+    )
+    self.assertIn(
+        'Measure incremental conversion value from a 30-day 2-cell geo test',
+        report_text.test_objective(
+            [_GO_DARK, _HEAVY_UP], (5, 9), (_APR_1, _APR_30), 30,
+            response_is_value=True,
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ('complete', {}, 30,
+       'Your Holdback campaign drove ~33.3k incremental conversions, at $0.36'
+       ' incremental CPA',
+       'Suggested next step: Incremental CPA ($0.36) is within your $1.00'
+       ' target. Use these findings and confidence intervals to inform future'
+       ' budget decisions and MMM calibration.'),
+      ('too_early', dict(confirmed=False, lift=16_002, efficiency=0.35), 14,
+       'Too early to call · ~16.0k estimated incremental conversions so far,'
+       ' at $0.35 incremental CPA',
+       'Suggested next step: Wait until the planned test end (2020-04-30) and'
+       ' re-run analyze() before making budget decisions or calibrating your'
+       ' MMM. Results cover 14 of 30 planned test days and may change.'),
+      ('no_lift',
+       dict(confirmed=False, lift=582, percent_upper=0.0046, efficiency=None,
+            significant=False), 30,
+       'No statistically significant incremental conversions detected for'
+       ' your Holdback campaign',
+       'The estimated effect is not statistically significant, so the data'
+       ' are consistent with no effect. Lifts larger than about 0.5% are'
+       ' unlikely (the top of the 90% CI); smaller effects cannot be ruled'
+       ' out. Suggested next step: Use this bound to inform future budget'
+       ' decisions, or plan a larger spend change, longer test, or more'
+       ' treatment regions to detect smaller effects.'),
+  )
+  def test_banner(self, cell, test_days, title, body):
+    self.assertEqual(
+        self.text.banner([_cell(**cell)], 0.9, (test_days, 30), _APR_30),
+        (title, body),
+    )
+
+  def test_multicell_banner(self):
+    text = report_text.AnalysisText(currency_symbol='€')
+    cells = [
+        _cell(label='Treatment 1', experiment_type=_GO_DARK, lift=170_814,
+              efficiency=0.47, anomaly=True),
+        _cell(label='Treatment 2', experiment_type=_HEAVY_UP, lift=181_676,
+              efficiency=0.40),
+    ]
+    self.assertEqual(
+        text.banner(cells, 0.9, (30, 30), _APR_30),
+        (
+            'Treatment 1 ads drove ~170.8k incremental conversions, €0.47'
+            ' iCPA; Treatment 2 drove ~181.7k incremental conversions, €0.40'
+            ' iCPA',
+            'Suggested next step: Compare each cell’s incremental efficiency'
+            ' against your targets and use the experiment findings to inform'
+            ' future budget allocation and MMM calibration. ⚠ Observed spend'
+            ' anomaly in Treatment 1; review "Observed spend during the test"'
+            ' below before acting on this.',
+        ),
+    )
+    cells[1] = _cell(label='Treatment 2', significant=False)
+    title, _ = text.banner(cells, 0.9, (14, 30), _APR_30)
+    self.assertEqual(
+        title,
+        'Too early to call · Treatment 1 ads drove ~170.8k incremental'
+        ' conversions, €0.47 iCPA; Treatment 2: no statistically significant'
+        ' incremental conversions',
+    )
+
+  def test_tiles(self):
+    self.assertEqual(
+        self.text.verdict_tile(_cell(anomaly=True), True, (30, 30)),
+        ('Treatment: extra conversions?', 'A statistically significant lift'
+         ' in conversions. ⚠ Observed spend anomaly (see below).'),
+    )
+    self.assertEqual(
+        self.text.verdict_tile(_cell(confirmed=False), False, (14, 30)),
+        ('Did it drive extra conversions?',
+         'Day 14 of 30: a significant lift so far.'),
+    )
+    self.assertEqual(
+        self.text.verdict_tile(_cell(confirmed=False), False, (30, 30))[1],
+        'No statistically significant effect.',
+    )
+    self.assertEqual(
+        self.text.effect_details(_cell(experiment_type=_GO_DARK), 30),
+        ('over 30 analysed days',
+         'share of treatment-geo conversions driven by ads'),
+    )
+    self.assertEqual(
+        self.text.effect_details(_cell(significant=False), 30),
+        ('not statistically significant', 'vs. expected without the change'),
+    )
+    self.assertEqual(
+        self.text.efficiency_detail(0.36), 'within your $1.00 target'
+    )
+    self.assertEqual(
+        self.text.efficiency_detail(1.2), 'above your $1.00 target'
+    )
+    self.assertEqual(
+        self.text.efficiency_detail(None), 'needs a significant lift'
+    )
+
+  def test_totals_and_cooldown(self):
+    title, _, takeaway = self.text.totals_framing(
+        _cell(label='Treatment 1'), True, (921_386, 888_116),
+        api.Estimate(33_270, 12_242, 36_595, 1.0, 0.01), 0.9,
+    )
+    self.assertEqual(
+        title, 'How many extra conversions did the campaign drive? —'
+        ' Treatment 1'
+    )
+    self.assertEqual(
+        takeaway,
+        'Treatment geos converted 921.4k against 888.1k expected without the'
+        ' change: +33,270 incremental conversions (90% CI +12,242 to'
+        ' +36,595).',
+    )
+    self.assertEqual(
+        self.text.cooldown_note(
+            (32_861, 15_712, 35_588), 409, (30, 7), 'May 1 – May 7, 2020', 0.9
+        ),
+        'Includes ~32.9k extra conversions during the 30-day test (90% CI:'
+        ' 15.7k – 35.6k) and ~409 delayed conversions captured in the 7-day'
+        ' cooldown (May 1 – May 7, 2020).',
+    )
+
+  @parameterized.named_parameters(
+      ('holdback', _HOLDBACK, (1.47, 0.01), None, (),
+       ['Treatment daily spend rose +147% vs. pretest while control changed'
+        ' +1%.']),
+      ('holdback_flat_control', _HOLDBACK, (1.45, 0.001), None, (),
+       ['Treatment daily spend rose +145% vs. pretest while control stayed'
+        ' flat.']),
+      ('go_dark', _GO_DARK, (-1.0, 0.0), -1.0, (),
+       ['Treatment daily spend fell 100% vs. pretest while control stayed'
+        ' flat (planned 100% reduction).']),
+      ('heavy_up', _HEAVY_UP, (1.0, 0.0), 1.0, (),
+       ['Treatment daily spend changed +100% vs. pretest while control stayed'
+        ' flat (planned +100%).']),
+      ('go_dark_issue', _GO_DARK, (-0.91, 0.0), -1.0, ('Koblenz',),
+       ['Treatment daily spend fell 91% overall, but some treatment geos kept'
+        ' spending.', '1 treatment geo kept spending: Koblenz.']),
+      ('no_pretest', _HOLDBACK, (None, 0.0), None, (),
+       ['Treatment geos had no pretest spend to compare against.']),
+  )
+  def test_execution_lines(self, experiment_type, changes, planned, issues,
+                           expected):
+    self.assertEqual(
+        self.text.execution_lines(
+            experiment_type, True, changes, planned, issues
+        ),
+        expected,
+    )
+
+  def test_execution_callout(self):
+    self.assertEqual(
+        self.text.execution_callout(
+            'ℹ', [('', ['Treatment daily spend rose +147% vs. pretest.'])],
+            True,
+        ),
+        ('ℹ Observed spend during the test', [
+            'Treatment daily spend rose +147% vs. pretest.',
+            'Observed from input spend data; verify against your original'
+            ' test plan.',
+        ]),
+    )
+    (line,) = self.text.execution_lines(
+        _HOLDBACK, False, (None, None), None, ()
+    )
+    self.assertStartsWith(line, 'No spend data was passed')
+
+  def test_equation(self):
+    estimate = api.Estimate(33_270, 12_242, 36_595, 1.0, 0.01)
+    self.assertEqual(
+        self.text.equation(_HOLDBACK, (921_386, 888_116), estimate, 0.9),
+        '921.4k Observed in treatment geos − 888.1k Counterfactual (expected)'
+        ' = 33.3k Incremental · 90% CI [12.2k, 36.6k]',
+    )
+    self.assertStartsWith(
+        self.text.equation(_GO_DARK, (85_780, 256_594), estimate, 0.9),
+        '256.6k Counterfactual (expected had ads kept running) − 85.8k'
+        ' Observed in treatment geos',
+    )
+
+  def test_density_framing(self):
+    title, x_title, _, takeaway = self.text.density_framing(
+        'icpa', (0.36, 0.33, 0.98), 0.9
+    )
+    self.assertEqual(title, 'What did each incremental conversion cost?')
+    self.assertEqual(x_title, 'Cost per incremental conversion ($)')
+    self.assertEqual(
+        takeaway,
+        'Most likely $0.36 per incremental conversion (90% CI $0.33–$0.98),'
+        ' within your $1.00 target even in the worst case.',
+    )
+    title, x_title, _, takeaway = self.text.density_framing(
+        'icpd', (2.7729, 1.0203, 3.0498), 0.9, 'Treatment 1'
+    )
+    self.assertEqual(
+        title,
+        'How many conversions did each unit of spend buy? — Treatment 1',
+    )
+    self.assertEqual(x_title, 'Incremental conversions per $1 (iCPD)')
+    self.assertEqual(takeaway, 'Most likely 2.773 (90% CI 1.020 to 3.050).')
+    title, _, _, takeaway = self.text.density_framing(
+        'lift', (0.0008, -0.0228, 0.0046), 0.9
+    )
+    self.assertEqual(title, 'How large is the lift, and how sure are we?')
+    self.assertEqual(
+        takeaway,
+        'Most likely +0.1% (90% CI -2.3% to +0.5%); the interval includes'
+        ' zero, so no effect can be confirmed.',
+    )
+
+
 class DesignTextTest(parameterized.TestCase):
 
   def test_spend_tile(self):

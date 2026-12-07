@@ -14,8 +14,8 @@
 
 """Synthetic GeoX objects for reporting tests.
 
-These helpers build small but realistic `DesignSet` objects without running
-the (slow) design pipeline.
+These helpers build small but realistic `DesignSet` and `AnalysisResult`
+objects without running the (slow) design and analysis pipelines.
 """
 
 from collections.abc import Mapping, Sequence
@@ -24,6 +24,7 @@ import datetime
 from typing import cast
 
 from meridian_geox import api
+import numpy as np
 import pandas as pd
 
 TEST_DAYS = 30
@@ -192,3 +193,137 @@ def with_metric(
   metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
   metrics.loc[metrics['cell'] == cell, column] = value
   return dataclasses.replace(design_set, design_metrics=metrics)
+
+
+def make_analysis_result(
+    design: api.Design,
+    observed_days: int = TEST_DAYS + 7,
+    lift: float = 1_000.0,
+    half_width: float = 400.0,
+    icpd: float | None = 0.5,
+    test_start: pd.Timestamp = PRETEST_START + pd.Timedelta(days=PRETEST_DAYS),
+) -> api.AnalysisResult:
+  """Returns an analysis result with a constant daily effect."""
+  config = api.AnalysisConfig(
+      design=design,
+      analysis_start_date=test_start,
+      analysis_end_date=test_start + pd.Timedelta(days=observed_days - 1),
+  )
+  pre_dates = pd.date_range(PRETEST_START, periods=PRETEST_DAYS)
+  test_dates = pd.date_range(test_start, periods=observed_days)
+  all_dates = pre_dates.append(test_dates)
+  in_test = np.arange(len(all_dates)) >= PRETEST_DAYS
+
+  def band(center: np.ndarray) -> dict[str, np.ndarray]:
+    return {
+        'lower_bound': np.where(in_test, center - 15, np.nan),
+        'upper_bound': np.where(in_test, center + 15, np.nan),
+    }
+
+  results = {}
+  for cell in design.designs:
+    daily = lift / observed_days
+    cumulative = np.cumsum(np.full(observed_days, daily))
+    frac = np.arange(1, observed_days + 1) / observed_days
+    width = half_width * np.sqrt(frac)
+    cumulative_lift = pd.DataFrame({
+        'lift': cumulative,
+        'lower_bound': cumulative - width,
+        'upper_bound': cumulative + width,
+    }, index=test_dates)
+    observed = 1_000 + 20 * np.sin(np.arange(len(all_dates)) / 4)
+    effect = np.concatenate([np.zeros(PRETEST_DAYS), np.full(
+        observed_days, daily)])
+    counterfactual = observed - effect
+    counterfactual_df = pd.DataFrame({
+        'observed': observed, 'counterfactual': counterfactual,
+        **band(counterfactual),
+    }, index=all_dates)
+    pointwise = pd.DataFrame(
+        {'difference': effect, **band(effect)}, index=all_dates
+    )
+    lower, upper = lift - half_width, lift + half_width
+    p_value = 0.01 if lower > 0 or upper < 0 else 0.4
+    icpd_estimate = None
+    cumulative_icpd = None
+    if icpd is not None:
+      spend = lift / icpd
+      icpd_estimate = api.Estimate(
+          point_estimate=icpd,
+          lower_bound=lower / spend,
+          upper_bound=upper / spend,
+          standard_deviation=half_width / spend / 1.645,
+          p_value=p_value,
+      )
+      cumulative_spend = np.cumsum(np.full(observed_days, spend /
+                                           observed_days))
+      cumulative_icpd = cumulative_lift.div(cumulative_spend, axis=0).rename(
+          columns={'lift': 'icpd'}
+      )
+    results[cell] = api.AnalysisMetrics(
+        lift=api.Estimate(lift, lower, upper, half_width / 1.645, p_value),
+        percent_lift=api.Estimate(
+            lift / 30_000, lower / 30_000, upper / 30_000, 0.01, p_value
+        ),
+        cumulative_lift=cumulative_lift,
+        counterfactual_conversions=counterfactual_df,
+        pointwise_difference=pointwise,
+        icpd=icpd_estimate,
+        cumulative_icpd=cumulative_icpd,
+    )
+  return api.AnalysisResult(results=results, analysis_config=config)
+
+
+# Treatment spend multiplier during the test (holdbacks: 1.5).
+_TEST_SPEND_FACTOR = {
+    api.ExperimentType.GO_DARK: 0.0, api.ExperimentType.HEAVY_UP: 2.0
+}
+
+
+def make_analysis_data(
+    design: api.Design,
+    observed_days: int = TEST_DAYS + 7,
+    spend_issue_geo: str | None = None,
+) -> pd.DataFrame:
+  """Returns pretest + test data where treatment spend follows the plan."""
+  treatment = set().union(*(d.treatment_geos for d in design.designs.values()))
+  geos = sorted(set(design.control_geos) | treatment)
+  cells = len(design.designs)
+  rng = np.random.default_rng(0)
+  rows = []
+  for i, geo in enumerate(geos):
+    base = 50 + 10 * (len(geos) - i)
+    dates = pd.date_range(PRETEST_START, periods=PRETEST_DAYS + observed_days)
+    for date in dates:
+      row = {
+          api.DATE: date,
+          api.LOCATION: geo,
+          api.CONVERSIONS: float(base + rng.normal(0, 3)),
+      }
+      for cell in design.designs:
+        row[api.SPEND if cells == 1 else f'spend_{cell}'] = float(base * 2)
+      rows.append(row)
+  data = pd.DataFrame(rows)
+  test_start = PRETEST_START + pd.Timedelta(days=PRETEST_DAYS)
+  in_test = data[api.DATE] >= test_start
+  config = design.design_config
+  assert config is not None
+  types = config.experiment_types
+  assert isinstance(types, dict)
+  for cell, per_cell in design.designs.items():
+    column = api.SPEND if cells == 1 else f'spend_{cell}'
+    treated = data[api.LOCATION].isin(per_cell.treatment_geos) & in_test
+    data.loc[treated, column] *= _TEST_SPEND_FACTOR.get(types[cell], 1.5)
+    if spend_issue_geo is not None:
+      issue = (data[api.LOCATION] == spend_issue_geo) & in_test
+      data.loc[issue & treated, column] = 100.0
+  return data
+
+
+def with_degenerate_icpd(result: api.AnalysisResult) -> api.AnalysisResult:
+  """Copy of a result whose iCPD is degenerate (spend barely changed)."""
+  icpd = api.Estimate(-1120.55, 1932.77, -3667.16, 1000.0, 0.5)
+  return dataclasses.replace(result, results={
+      cell: dataclasses.replace(metrics, icpd=icpd)
+      for cell, metrics in result.results.items()
+  })
