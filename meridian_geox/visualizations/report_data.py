@@ -12,10 +12,11 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Report data derived from GeoX design objects.
+"""Report data derived from GeoX design and analysis objects.
 
-Everything here is computed from objects `run_design` already produces
-(`DesignSet`, `Design`); no model is re-run and no chart is drawn.
+Everything here is computed from objects `run_design` and `analyze` already
+produce (`DesignSet`, `Design`, `AnalysisResult`); no model is re-run and no
+chart is drawn.
 """
 
 from collections.abc import Collection, Mapping, Sequence
@@ -639,3 +640,313 @@ def treatment_bau_spend(
         else by_period.mean() * n_periods
     )
   return total_bau
+
+
+# --------------------------------------------------------------------------
+# Analysis.
+# --------------------------------------------------------------------------
+
+
+@dataclasses.dataclass(frozen=True)
+class AnalysisWindow:
+  """Planned and observed date bounds for an analysis run.
+
+  Attributes:
+    start: First period timestamp of the analysis window.
+    end: Last period timestamp of the analysis window (may extend past
+      `planned_end` to include a cooldown period).
+    planned_days: Planned test duration in calendar days (must be at least
+      `interval_days`).
+    interval_days: Calendar days per data period (`1` for daily, `7` for
+      weekly).
+  """
+
+  start: pd.Timestamp
+  end: pd.Timestamp
+  planned_days: int
+  interval_days: int = 1
+
+  def __post_init__(self):
+    if self.interval_days <= 0:
+      raise ValueError(
+          f'interval_days must be positive, got {self.interval_days}.'
+      )
+    if self.planned_days < self.interval_days:
+      raise ValueError(
+          f'planned_days ({self.planned_days}) must be at least'
+          f' interval_days ({self.interval_days}).'
+      )
+    if self.planned_days % self.interval_days != 0:
+      raise ValueError('planned_days must be a multiple of interval_days.')
+    if pd.isna(self.start) or pd.isna(self.end):
+      raise ValueError('start and end must be valid timestamps.')
+    if self.end < self.start:
+      raise ValueError(
+          f'end ({self.end}) must be on or after start ({self.start}).'
+      )
+
+  @property
+  def observed_periods(self) -> int:
+    """Number of analysed periods."""
+    return int((self.end - self.start).days) // self.interval_days + 1
+
+  @property
+  def observed_days(self) -> int:
+    """Inclusive calendar days spanned by the analysed periods."""
+    return self.observed_periods * self.interval_days
+
+  @property
+  def planned_periods(self) -> int:
+    """Number of planned test periods."""
+    return self.planned_days // self.interval_days
+
+  @property
+  def planned_end(self) -> pd.Timestamp:
+    """Last planned test period timestamp based on `planned_days`."""
+    return self.start + pd.Timedelta(
+        days=(self.planned_periods - 1) * self.interval_days
+    )
+
+  @property
+  def cooldown_periods(self) -> int:
+    """Number of cooldown periods after `planned_end`."""
+    return max(0, self.observed_periods - self.planned_periods)
+
+  @property
+  def has_cooldown(self) -> bool:
+    """Whether any cooldown periods follow `planned_end`."""
+    return self.cooldown_periods > 0
+
+  @property
+  def test_end(self) -> pd.Timestamp:
+    """Last analysed timestamp that falls within the planned test period."""
+    return min(self.end, self.planned_end)
+
+  @property
+  def cooldown_start(self) -> pd.Timestamp:
+    """First period timestamp after `planned_end`."""
+    return self.planned_end + pd.Timedelta(days=self.interval_days)
+
+  @property
+  def cooldown_end(self) -> pd.Timestamp:
+    """Last calendar day of the observed analysis window."""
+    return self.start + pd.Timedelta(days=self.observed_days - 1)
+
+  @property
+  def is_weekly(self) -> bool:
+    """Whether each period spans one week."""
+    return self.interval_days == 7
+
+
+def analysis_window(result: api.AnalysisResult) -> AnalysisWindow:
+  """Returns the planned and observed date window of `result`.
+
+  `end` is clamped to the latest observed period inside
+  `[analysis_start_date, analysis_end_date]` when `counterfactual_conversions`
+  stops before `analysis_end_date`, so empty trailing dates never create a
+  phantom cooldown band.
+
+  Args:
+    result: Analysis output providing the config and per-cell time series.
+  """
+  config = result.analysis_config
+  design_config = config.design.design_config
+  if design_config is None:
+    raise ValueError('Design config is required for analysis.')
+  start = pd.Timestamp(config.analysis_start_date)
+  end = pd.Timestamp(config.analysis_end_date)
+  observed_ends: list[pd.Timestamp] = []
+  for metrics in result.results.values():
+    if metrics.counterfactual_conversions.empty:
+      continue
+    idx = pd.to_datetime(metrics.counterfactual_conversions.index)
+    in_range = idx[(idx >= start) & (idx <= end)]
+    if not in_range.empty:
+      observed_ends.append(pd.Timestamp(in_range.max()))
+  if observed_ends:
+    end = max(observed_ends)
+  interval_days = api.GRANULARITY_SPECS[
+      design_config.time_granularity
+  ].interval_days
+  planned_days = design_config.experiment_duration.days
+  return AnalysisWindow(
+      start=start,
+      end=end,
+      planned_days=planned_days,
+      interval_days=interval_days,
+  )
+
+
+def confidence_level(result: api.AnalysisResult) -> float:
+  """Returns the confidence level (`1 - alpha`) of `result`."""
+  config = result.analysis_config
+  alpha = config.alpha
+  if alpha is None and config.design.design_config is not None:
+    alpha = config.design.design_config.alpha
+  if alpha is None:
+    raise ValueError('Analysis confidence level requires alpha.')
+  return 1.0 - float(alpha)
+
+
+@dataclasses.dataclass(frozen=True)
+class EffectSplit:
+  """Incremental effect split between the planned test and cooldown periods.
+
+  Attributes:
+    test_effect: Cumulative lift at the planned test end.
+    cooldown_effect: Additional lift accrued during the cooldown period.
+    test_lower: Lower confidence bound of `test_effect`, or `None` if absent.
+    test_upper: Upper confidence bound of `test_effect`, or `None` if absent.
+  """
+
+  test_effect: float
+  cooldown_effect: float
+  test_lower: float | None = None
+  test_upper: float | None = None
+
+
+def effect_split(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> EffectSplit | None:
+  """Splits cumulative lift at `window.planned_end` into test vs. cooldown.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `cumulative_lift`.
+    window: Analysis date window.
+
+  Returns:
+    An `EffectSplit`, or `None` when there is no cooldown period, when
+    `cumulative_lift` is missing/empty, when `cumulative_lift` does not span
+    both sides of `window.planned_end`, or when split `lift` values are
+    non-finite.
+  """
+  cumulative = metrics.cumulative_lift
+  if not window.has_cooldown or cumulative is None or cumulative.empty:
+    return None
+  frame = cumulative.copy()
+  frame.index = pd.to_datetime(frame.index)
+  frame = frame.sort_index()
+  frame = frame[(frame.index >= window.start) & (frame.index <= window.end)]
+  in_test = frame[frame.index <= window.planned_end]
+  if in_test.empty or len(in_test) == len(frame):
+    return None
+  test_end_row = in_test.iloc[-1]
+  test_effect = float(test_end_row['lift'])
+  total_effect = float(frame['lift'].iloc[-1])
+  if not (math.isfinite(test_effect) and math.isfinite(total_effect)):
+    return None
+
+  def _bound(column: str) -> float | None:
+    if pd.isna(test_end_row[column]):
+      return None
+    return float(test_end_row[column])
+
+  return EffectSplit(
+      test_effect=test_effect,
+      cooldown_effect=total_effect - test_effect,
+      test_lower=_bound('lower_bound'),
+      test_upper=_bound('upper_bound'),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class WindowTotals:
+  """Total observed and counterfactual conversions over an analysis window.
+
+  Attributes:
+    observed: Total observed conversions across valid periods in the window.
+    counterfactual: Total counterfactual conversions across the same periods.
+    periods: Number of valid periods included in both totals.
+  """
+
+  observed: float
+  counterfactual: float
+  periods: int
+
+
+def window_totals(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> WindowTotals | None:
+  """Returns observed/counterfactual totals in `[window.start, window.end]`.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `counterfactual_conversions`.
+    window: Analysis date window.
+
+  Returns:
+    A `WindowTotals` over `[window.start, window.end]`, or `None` when
+    `counterfactual_conversions` is missing, empty, or has no rows with
+    finite `observed` and `counterfactual` values in the window.
+  """
+  frame = metrics.counterfactual_conversions
+  if frame is None or frame.empty:
+    return None
+  dates = pd.to_datetime(frame.index)
+  in_window = frame[(dates >= window.start) & (dates <= window.end)]
+  if in_window.empty:
+    return None
+  valid = (
+      in_window[['observed', 'counterfactual']]
+      .replace([float('inf'), float('-inf')], float('nan'))
+      .dropna()
+  )
+  if valid.empty:
+    return None
+  return WindowTotals(
+      observed=float(valid['observed'].sum()),
+      counterfactual=float(valid['counterfactual'].sum()),
+      periods=len(valid),
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class PeriodGap:
+  """Summary of per-period pointwise differences over the analysis window.
+
+  Attributes:
+    mean: Mean per-period pointwise difference across the analysed periods.
+    periods: Number of analysed periods included in the mean (days for daily
+      data, weeks for weekly data).
+    periods_above_zero: Count of periods whose lower confidence bound stays
+      strictly above zero, or `None` when lower bounds are unavailable.
+  """
+
+  mean: float
+  periods: int
+  periods_above_zero: int | None
+
+
+def period_gap(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> PeriodGap | None:
+  """Summarizes the per-period gap between observed and counterfactual KPI.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `pointwise_difference`.
+    window: Analysis date window.
+
+  Returns:
+    A `PeriodGap` summary over `[window.start, window.end]`, or `None` when
+    `pointwise_difference` is missing, empty, or has no finite differences
+    inside the window.
+  """
+  frame = metrics.pointwise_difference
+  if frame is None or frame.empty:
+    return None
+  dates = pd.to_datetime(frame.index)
+  inside = frame[(dates >= window.start) & (dates <= window.end)]
+  valid = inside[inside['difference'].notna()]
+  if valid.empty:
+    return None
+  mean = float(valid['difference'].mean())
+  if not math.isfinite(mean):
+    return None
+  above_zero: int | None = None
+  if valid['lower_bound'].notna().any():
+    above_zero = int((valid['lower_bound'] > 0).sum())
+  return PeriodGap(
+      mean=mean,
+      periods=len(valid),
+      periods_above_zero=above_zero,
+  )
+
