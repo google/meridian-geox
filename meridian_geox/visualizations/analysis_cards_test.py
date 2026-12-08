@@ -426,6 +426,477 @@ class AnalysisCardsTest(absltest.TestCase):
     empty_html = self._render_card(empty_result)
     self.assertNotIn('Observed vs. counterfactual', empty_html)
 
+  def _cumulative_card(
+      self, result: api.AnalysisResult, **kwargs: Any
+  ) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+    card = analysis_cards.cumulative_effect_card(result, **kwargs)
+    self.assertIsNotNone(card)
+    assert card is not None
+    return card
+
+  def _render_cumulative_card(
+      self, result: api.AnalysisResult, **kwargs: Any
+  ) -> str:
+    summarizer = summarizer_base.BaseSummarizer()
+    return summarizer._render_html(
+        title='GeoX experiment analysis',
+        subtitle='',
+        chips=[summarizer._experiment_type_chip(result.analysis_config.design)],
+        cards=[analysis_cards.cumulative_effect_card(result, **kwargs)],
+    )
+
+  def _half_chart_id(self, block: formatter.Spec | None) -> str:
+    self.assertIsInstance(block, formatter.ChartSpec)
+    assert isinstance(block, formatter.ChartSpec)
+    self.assertEqual(block.css_class, 'geox-half-chart')
+    return block.id
+
+  def _icpd_titles(
+      self, result: api.AnalysisResult, **kwargs: Any
+  ) -> list[str]:
+    specs = _extract_chart_specs(self._render_cumulative_card(result, **kwargs))
+    return [
+        specs[f'cumulative-icpd-{cell}']['title']['text']
+        for cell in sorted(result.results)
+    ]
+
+  def test_cumulative_single_cell_with_cooldown_and_target(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design,
+        observed_days=37,
+        lift=3_700.0,
+        icpd=2.773,
+        test_start=pd.Timestamp('2020-04-01'),
+    )
+    card_spec, blocks = self._cumulative_card(result, currency_symbol='$')
+    self.assertEqual(card_spec.id, 'cumulative')
+    self.assertEqual(card_spec.title, 'Cumulative effect')
+    self.assertEqual(
+        _row_chart_ids(blocks),
+        [['cumulative-lift-cell_1', 'cumulative-icpd-cell_1']],
+    )
+
+    html = self._render_cumulative_card(result, currency_symbol='$')
+    specs = _extract_chart_specs(html)
+    self.assertEqual(
+        specs['cumulative-lift-cell_1']['title']['text'],
+        'Is the result conclusive?',
+    )
+    self.assertEqual(
+        specs['cumulative-icpd-cell_1']['title']['text'],
+        'Is efficiency on target?',
+    )
+    self.assertIn(
+        'Target iCPA $1.00 = 1.000 per $1',
+        json.dumps(specs['cumulative-icpd-cell_1']),
+    )
+    for snippet in (
+        'Cumulative effect',
+        (
+            '→ The band has stayed above zero since Apr 1: the cumulative'
+            ' effect is conclusive.'
+        ),
+        (
+            '→ Cumulative iCPD is 2.773 per $1, at or above the 1.000 that your'
+            ' target iCPA implies.'
+        ),
+        'Shaded days after the test are the cooldown',
+    ):
+      self.assertIn(snippet, html)
+
+  def test_cumulative_report_view_propagation(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    no_spend = report_test_utils.make_analysis_result(
+        self.multicell_design, observed_days=30, lift=3_000.0
+    )
+    for card_result, view in (
+        (result, 'full_only'),
+        (result, 'all_views'),
+        (no_spend, 'all_views'),
+    ):
+      kwargs = {} if view == 'full_only' else {'report_view': view}
+      card_spec, blocks = self._cumulative_card(card_result, **kwargs)
+      self.assertEqual(card_spec.report_view, view)
+      self.assertLen(blocks, 1)
+      self.assertIsInstance(blocks[0], formatter.RowSpec)
+      assert isinstance(blocks[0], formatter.RowSpec)
+      self.assertEqual(blocks[0].report_view, view)
+      for child in blocks[0].specs:
+        assert child is not None
+        self.assertEqual(child.report_view, view)
+    self.assertIn(
+        'data-report-view="full_only"', self._render_cumulative_card(result)
+    )
+
+  def test_cumulative_interim_inconclusive_says_not_yet(self):
+    interim = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=14, lift=200.0, half_width=400.0
+    )
+    html = self._render_cumulative_card(interim)
+    self.assertEqual(
+        _extract_chart_specs(html)['cumulative-lift-cell_1']['title']['text'],
+        'Is the result conclusive yet?',
+    )
+    self.assertIn(
+        'The band still includes zero on Apr 13: the cumulative effect is not'
+        ' yet conclusive.',
+        html,
+    )
+
+  def test_cumulative_completed_inconclusive(self):
+    completed = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=200.0, half_width=400.0
+    )
+    html = self._render_cumulative_card(completed)
+    self.assertEqual(
+        _extract_chart_specs(html)['cumulative-lift-cell_1']['title']['text'],
+        'Is the result conclusive?',
+    )
+    self.assertIn(
+        'The band includes zero on Apr 29: the cumulative effect is'
+        ' inconclusive.',
+        html,
+    )
+
+  def test_cumulative_negative(self):
+    negative = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=-3_000.0, half_width=400.0
+    )
+    self.assertIn(
+        'The band has stayed below zero since Mar 31: the cumulative effect is'
+        ' conclusively negative.',
+        self._render_cumulative_card(negative),
+    )
+
+  def test_cumulative_missing_ci_reports_running_total(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0
+    )
+    cell = result.results['cell_1']
+    no_ci = cell.cumulative_lift.copy()
+    no_ci[['lower_bound', 'upper_bound']] = float('nan')
+    no_ci_result = dataclasses.replace(
+        result,
+        results={'cell_1': dataclasses.replace(cell, cumulative_lift=no_ci)},
+    )
+    self.assertIn(
+        '→ By Apr 29, cumulative incremental conversions reached +3,000.',
+        self._render_cumulative_card(no_ci_result),
+    )
+
+  def test_cumulative_weekly_cooldown(self):
+    weekly_design = report_test_utils.make_design(
+        self.geos,
+        {'cell_1': self.geos[:2]},
+        time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=3),
+    )
+    weekly_result = report_test_utils.make_analysis_result(
+        weekly_design, observed_days=28, lift=400.0, icpd=2.0
+    )
+    self.assertIn(
+        'Shaded weeks after the test are the cooldown',
+        self._render_cumulative_card(weekly_result),
+    )
+
+  def test_cumulative_single_cell_without_spend_uses_half_chart(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0
+    )
+    _, blocks = self._cumulative_card(result)
+    self.assertLen(blocks, 1)
+    self.assertEqual(self._half_chart_id(blocks[0]), 'cumulative-lift-cell_1')
+    html = self._render_cumulative_card(result)
+    self.assertIn('class="geox-chart-frame geox-half-chart"', html)
+    self.assertNotIn('cooldown', html.lower())
+
+  def test_cumulative_trailing_nan_icpd_drops_efficiency_chart(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    cell = result.results['cell_1']
+    assert cell.cumulative_icpd is not None
+    reversed_spend = cell.cumulative_icpd.copy()
+    reversed_spend.iloc[-1] = float('nan')
+    _, blocks = self._cumulative_card(
+        dataclasses.replace(
+            result,
+            results={
+                'cell_1': dataclasses.replace(
+                    cell, cumulative_icpd=reversed_spend
+                )
+            },
+        )
+    )
+    self.assertLen(blocks, 1)
+    self.assertEqual(self._half_chart_id(blocks[0]), 'cumulative-lift-cell_1')
+
+  def test_cumulative_target_without_icpd_omits_efficiency_chart(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0
+    )
+    _, blocks = self._cumulative_card(result, target_cpic=0.5)
+    self.assertLen(blocks, 1)
+    self.assertEqual(self._half_chart_id(blocks[0]), 'cumulative-lift-cell_1')
+
+  def test_cumulative_without_lift_falls_back_to_efficiency_or_none(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    cell = result.results['cell_1']
+    no_lift = dataclasses.replace(
+        result,
+        results={
+            'cell_1': dataclasses.replace(cell, cumulative_lift=pd.DataFrame())
+        },
+    )
+    _, blocks = self._cumulative_card(no_lift)
+    self.assertLen(blocks, 1)
+    self.assertEqual(self._half_chart_id(blocks[0]), 'cumulative-icpd-cell_1')
+
+    nothing = dataclasses.replace(
+        no_lift,
+        results={
+            'cell_1': dataclasses.replace(
+                no_lift.results['cell_1'], cumulative_icpd=None
+            )
+        },
+    )
+    self.assertIsNone(analysis_cards.cumulative_effect_card(nothing))
+    self.assertNotIn('Cumulative effect', self._render_cumulative_card(nothing))
+
+  def test_cumulative_multicell_without_target(self):
+    result = report_test_utils.make_analysis_result(
+        self.multicell_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    _, blocks = self._cumulative_card(result, currency_symbol='$')
+    self.assertEqual(
+        _row_chart_ids(blocks),
+        [
+            ['cumulative-lift-cell_1', 'cumulative-icpd-cell_1'],
+            ['cumulative-lift-cell_2', 'cumulative-icpd-cell_2'],
+        ],
+    )
+    html = self._render_cumulative_card(result, currency_symbol='$')
+    self.assertEqual(
+        _extract_chart_specs(html)['cumulative-lift-cell_1']['title']['text'],
+        'Is the result conclusive? — Treatment 1',
+    )
+    self.assertEqual(
+        self._icpd_titles(result, currency_symbol='$'),
+        [
+            'How has efficiency evolved? — Treatment 1',
+            'How has efficiency evolved? — Treatment 2',
+        ],
+    )
+    self.assertIn(
+        '→ Cumulative iCPD is 2.000 per $1 (implied iCPA: $0.50).', html
+    )
+
+  def test_cumulative_multicell_partial_target_override(self):
+    result = report_test_utils.make_analysis_result(
+        self.multicell_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    html = self._render_cumulative_card(
+        result, target_cpic={'cell_1': 0.4}, currency_symbol='$'
+    )
+    self.assertEqual(
+        self._icpd_titles(
+            result, target_cpic={'cell_1': 0.4}, currency_symbol='$'
+        ),
+        [
+            'Is efficiency on target? — Treatment 1',
+            'How has efficiency evolved? — Treatment 2',
+        ],
+    )
+    self.assertIn(
+        '→ Cumulative iCPD is 2.000 per $1, below the 2.500 that your target'
+        ' iCPA implies.',
+        html,
+    )
+    self.assertIn(
+        '→ Cumulative iCPD is 2.000 per $1 (implied iCPA: $0.50).', html
+    )
+
+  def test_cumulative_holdback_target_overrides(self):
+    two_holdback = report_test_utils.make_design(
+        self.geos, {'cell_1': self.geos[:2], 'cell_2': self.geos[2:4]}
+    )
+    result = report_test_utils.make_analysis_result(
+        two_holdback, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    # A mapping clears the design default of cells it does not list.
+    self.assertEqual(
+        self._icpd_titles(result, target_cpic={'cell_1': 0.4}),
+        [
+            'Is efficiency on target? — Treatment 1',
+            'How has efficiency evolved? — Treatment 2',
+        ],
+    )
+    # A scalar applies to every cell.
+    self.assertEqual(
+        self._icpd_titles(result, target_cpic=0.4),
+        [
+            'Is efficiency on target? — Treatment 1',
+            'Is efficiency on target? — Treatment 2',
+        ],
+    )
+
+  def test_cumulative_multicell_without_spend_groups_side_by_side(self):
+    result = report_test_utils.make_analysis_result(
+        self.multicell_design, observed_days=30, lift=3_000.0
+    )
+    _, blocks = self._cumulative_card(result)
+    self.assertEqual(
+        _row_chart_ids(blocks),
+        [['cumulative-lift-cell_1', 'cumulative-lift-cell_2']],
+    )
+
+    three_geos = report_test_utils.locations(8)
+    three_design = report_test_utils.make_design(
+        three_geos,
+        {
+            'cell_1': three_geos[:2],
+            'cell_2': three_geos[2:4],
+            'cell_3': three_geos[4:6],
+        },
+    )
+    three_result = report_test_utils.make_analysis_result(
+        three_design, observed_days=30, lift=3_000.0
+    )
+    _, three_blocks = self._cumulative_card(three_result)
+    self.assertLen(three_blocks, 2)
+    self.assertEqual(
+        _row_chart_ids(three_blocks[:1]),
+        [['cumulative-lift-cell_1', 'cumulative-lift-cell_2']],
+    )
+    self.assertEqual(
+        self._half_chart_id(three_blocks[1]), 'cumulative-lift-cell_3'
+    )
+
+  def test_cumulative_multicell_mixed_spend_uses_half_chart_for_lift_only_cell(
+      self,
+  ):
+    result = report_test_utils.make_analysis_result(
+        self.multicell_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    mixed = dataclasses.replace(
+        result,
+        results={
+            'cell_1': result.results['cell_1'],
+            'cell_2': dataclasses.replace(
+                result.results['cell_2'], cumulative_icpd=None
+            ),
+        },
+    )
+    _, blocks = self._cumulative_card(mixed)
+    self.assertLen(blocks, 2)
+    self.assertEqual(
+        _row_chart_ids(blocks[:1]),
+        [['cumulative-lift-cell_1', 'cumulative-icpd-cell_1']],
+    )
+    self.assertEqual(self._half_chart_id(blocks[1]), 'cumulative-lift-cell_2')
+
+  def test_cumulative_one_sided_inf_and_tiny_no_target_icpd(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=0.0004
+    )
+    cell = result.results['cell_1']
+    one_sided_lift = cell.cumulative_lift.copy()
+    one_sided_lift['upper_bound'] = float('inf')
+    updated = dataclasses.replace(
+        result,
+        results={
+            'cell_1': dataclasses.replace(cell, cumulative_lift=one_sided_lift)
+        },
+    )
+    html = self._render_cumulative_card(
+        updated, target_cpic={}, currency_symbol='$'
+    )
+    self.assertIn(
+        '→ The band has stayed above zero since Mar 31: the cumulative effect'
+        ' is conclusive.',
+        html,
+    )
+    self.assertIn(
+        '→ Cumulative iCPD is 0.0004 per $1 (implied iCPA: $2,500.00).',
+        html,
+    )
+    self.assertIn(
+        '"upper_label": "\\u221e"',
+        json.dumps(_extract_chart_specs(html)['cumulative-lift-cell_1']),
+    )
+
+  def test_cumulative_value_mode_and_multiyear_dates(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design,
+        observed_days=30,
+        lift=3_000.0,
+        icpd=4.5,
+        test_start=pd.Timestamp('2020-12-15'),
+    )
+    html = self._render_cumulative_card(
+        result,
+        target_cpic=0.25,
+        response_is_value=True,
+        currency_symbol='$',
+    )
+    specs = _extract_chart_specs(html)
+    self.assertIn(
+        'Cumulative incremental conversion value',
+        json.dumps(specs['cumulative-lift-cell_1']),
+    )
+    icpd_json = json.dumps(specs['cumulative-icpd-cell_1'])
+    self.assertIn('Target iROAS = 4.000', icpd_json)
+    self.assertIn('Incremental conversion value per $1', icpd_json)
+    self.assertIn(
+        '→ The band has stayed above zero since Dec 15, 2020: the cumulative'
+        ' effect is conclusive.',
+        html,
+    )
+    self.assertIn(
+        '→ Cumulative iROAS is 4.500, at or above your 4.000 target iROAS.',
+        html,
+    )
+
+  def test_cumulative_value_mode_below_and_without_target(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=3.2
+    )
+    self.assertIn(
+        '→ Cumulative iROAS is 3.200, below your 4.000 target iROAS.',
+        self._render_cumulative_card(
+            result, target_cpic=0.25, response_is_value=True
+        ),
+    )
+    self.assertIn(
+        '→ Cumulative iROAS is 3.200.',
+        self._render_cumulative_card(
+            result, target_cpic={}, response_is_value=True
+        ),
+    )
+
+  def test_cumulative_invalid_inputs_raise(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    with self.assertRaisesRegex(ValueError, 'non-empty results'):
+      analysis_cards.cumulative_effect_card(
+          dataclasses.replace(result, results={})
+      )
+    with self.assertRaisesRegex(ValueError, 'target_cpic'):
+      analysis_cards.cumulative_effect_card(result, target_cpic=-1.0)
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      analysis_cards.cumulative_effect_card(result, target_cpic={'cell1': 1.0})
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      analysis_cards.cumulative_effect_card(
+          dataclasses.replace(
+              result, results={'cell_9': result.results['cell_1']}
+          )
+      )
+
 
 if __name__ == '__main__':
   absltest.main()

@@ -230,3 +230,163 @@ def observed_counterfactual_card(
       report_view=report_view,
   )
   return card_spec, tuple(blocks)
+
+
+def _cumulative_cell_specs(
+    cell: str,
+    metrics: api.AnalysisMetrics,
+    window: report_data.AnalysisWindow,
+    text: report_text.AnalysisText,
+    *,
+    title_suffix: str,
+    target_cpic: float | None,
+    report_view: formatter.ReportView,
+) -> list[formatter.ChartSpec]:
+  """Returns the cumulative lift and efficiency chart specs for one cell."""
+  include_year = window.start.year != window.end.year
+  is_interim = window.end < window.planned_end
+  lift_summary = report_data.cumulative_lift_summary(metrics, window)
+  lift_takeaway = None
+  if lift_summary is not None:
+    lift_takeaway = text.cumulative_lift_takeaway(
+        final_date=lift_summary.final_date,
+        final_lift=lift_summary.final_lift,
+        direction=lift_summary.direction,
+        conclusive_since=lift_summary.conclusive_since,
+        include_year=include_year,
+        is_interim=is_interim,
+    )
+  lift_spec = summarizer_base.chart_spec(
+      f'cumulative-lift-{cell}',
+      analysis_charts.cumulative_lift_chart(
+          metrics, window, response_is_value=text.response_is_value
+      ),
+      charts.Framing(
+          report_text.cumulative_lift_title(is_interim) + title_suffix,
+          reading_guide=text.cumulative_lift_guide(window.has_cooldown),
+          takeaway=lift_takeaway,
+      ),
+      report_view=report_view,
+  )
+
+  eff_summary = report_data.cumulative_efficiency_summary(
+      metrics, window, target_cpic=target_cpic
+  )
+  eff_takeaway = None
+  if eff_summary is not None:
+    eff_takeaway = text.cumulative_efficiency_takeaway(
+        eff_summary.final_icpd,
+        target_icpd=eff_summary.target_icpd,
+        meets_target=eff_summary.meets_target,
+    )
+  has_target = target_cpic is not None
+  icpd_spec = summarizer_base.chart_spec(
+      f'cumulative-icpd-{cell}',
+      analysis_charts.cumulative_icpd_chart(
+          metrics,
+          window,
+          target_cpic=target_cpic,
+          response_is_value=text.response_is_value,
+          currency_symbol=text.currency_symbol,
+      ),
+      charts.Framing(
+          report_text.cumulative_efficiency_title(has_target) + title_suffix,
+          reading_guide=text.cumulative_efficiency_guide(
+              has_target=has_target, cooldown=window.has_cooldown
+          ),
+          takeaway=eff_takeaway,
+      ),
+      report_view=report_view,
+  )
+  return [spec for spec in (lift_spec, icpd_spec) if spec is not None]
+
+
+def cumulative_effect_card(
+    result: api.AnalysisResult,
+    *,
+    target_cpic: float | Mapping[str, float] | None = None,
+    response_is_value: bool = False,
+    currency_symbol: str = '',
+    report_view: formatter.ReportView = 'full_only',
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]] | None:
+  """Builds the Cumulative effect card for an `AnalysisResult`.
+
+  Each treatment cell gets a side-by-side row of cumulative incremental
+  conversions (or value) and cumulative iCPD (or iROAS when
+  `response_is_value` is `True`); the efficiency chart is omitted when the
+  cell has no usable spend. A cell left with one chart gets
+  `.geox-half-chart`, except that when no cell has an efficiency chart,
+  multi-cell lift charts pack two per row instead.
+
+  Args:
+    result: Output of `geox.analyze(...)` with non-empty `results`.
+    target_cpic: Optional scalar or per-cell `{cell: target_cpic}` override for
+      the efficiency reference line and takeaway (`1 / target iROAS` when
+      `response_is_value` is `True`). Defaults to each holdback cell's
+      `DesignConfig.cost_per_incremental_conversion`; passing a mapping applies
+      only to listed cells (pass `{}` to hide design defaults).
+    response_is_value: Treat conversions as monetary value (iROAS mode).
+    currency_symbol: Optional currency prefix for value and target formatting.
+    report_view: View visibility (`'all_views'`, `'full_only'`, or
+      `'executive_only'`). Defaults to `'full_only'`.
+
+  Returns:
+    `(card_spec, blocks)` ready for `formatter.create_card_html`, or `None`
+    when no cell has a plottable cumulative series, so
+    `BaseSummarizer._render_html` skips the card instead of rendering it empty.
+
+  Raises:
+    ValueError: If `result.results` is empty or has a cell missing from the
+      design, the design has no `design_config`, or `target_cpic` is not finite
+      and positive or names unknown cells.
+  """
+  if not result.results:
+    raise ValueError('result must contain non-empty results.')
+
+  design = result.analysis_config.design
+  window = report_data.analysis_window(result)
+  text = report_text.AnalysisText(
+      response_is_value=response_is_value,
+      currency_symbol=currency_symbol,
+      period_unit='week' if window.is_weekly else 'day',
+  )
+  labels = report_data.group_labels(design)
+  cells = sorted(result.results, key=util.cell_id_from_cell_name)
+
+  rows: list[list[formatter.ChartSpec]] = []
+  for cell in cells:
+    # Validates `cell` against the design before `labels[cell]` below.
+    cell_cpic = report_data.cell_target_cpic(design, cell, target_cpic)
+    specs = _cumulative_cell_specs(
+        cell,
+        result.results[cell],
+        window,
+        text,
+        title_suffix=(
+            f' — {report_text.short_label(labels[cell])}'
+            if len(cells) > 1
+            else ''
+        ),
+        target_cpic=cell_cpic,
+        report_view=report_view,
+    )
+    if specs:
+      rows.append(specs)
+  if not rows:
+    return None
+
+  if len(rows) > 1 and all(len(row) == 1 for row in rows):
+    singles = [row[0] for row in rows]
+    rows = [singles[i : i + 2] for i in range(0, len(singles), 2)]
+  blocks = [
+      dataclasses.replace(row[0], css_class='geox-half-chart')
+      if len(row) == 1
+      else formatter.RowSpec(row, report_view=report_view)
+      for row in rows
+  ]
+  card_spec = formatter.CardSpec(
+      id='cumulative',
+      title=report_text.CUMULATIVE_TITLE,
+      report_view=report_view,
+  )
+  return card_spec, tuple(blocks)
