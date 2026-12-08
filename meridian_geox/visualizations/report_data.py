@@ -19,11 +19,13 @@ produce (`DesignSet`, `Design`, `AnalysisResult`); no model is re-run and no
 chart is drawn.
 """
 
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 import dataclasses
+import datetime
 import enum
 import math
 import re
+import statistics
 import types
 from typing import Any
 
@@ -35,6 +37,8 @@ import pandas as pd
 
 # Relative tolerance of the goal checks, so float noise never misses a goal.
 _GOAL_REL_TOL = 1e-9
+_DEFAULT_ALPHA = 0.1
+_DEFAULT_POWER = 0.8
 _MULTICELL_SPEND = re.compile(api.MULTICELL_SPEND_REGEX)
 _CONTROL_LABEL = 'Control'
 
@@ -44,6 +48,7 @@ _GO_DARK_MAX_SPEND_SHARE = 0.1
 _PLAN_TOLERANCE = 0.25
 # Absolute relative spend change at or below which a shift is treated as flat.
 _FLAT_SPEND_THRESHOLD = 0.005
+_NORMAL = statistics.NormalDist()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -145,6 +150,31 @@ def _cell_budgets(design: api.Design) -> dict[str, api.Budget]:
   return raw if isinstance(raw, dict) else {}
 
 
+def _holdback_cpics(design: api.Design) -> dict[str, float]:
+  """Returns finite positive design-configured iCPA per holdback cell."""
+  config = design.design_config
+  if config is None:
+    return {}
+  holdback = [
+      c
+      for c, et in experiment_types(design).items()
+      if et == api.ExperimentType.HOLDBACK
+  ]
+  raw = config.cost_per_incremental_conversion
+  if isinstance(raw, (int, float)):
+    cpic_by_cell: Mapping[str, Any] = {c: raw for c in holdback}
+  elif isinstance(raw, Mapping):
+    cpic_by_cell = raw
+  else:
+    return {}
+  return {
+      c: float(v)
+      for c in holdback
+      if isinstance((v := cpic_by_cell.get(c)), (int, float))
+      and 0 < float(v) < math.inf
+  }
+
+
 def default_goals(design: api.Design, goals: DesignGoals) -> DesignGoals:
   """Fills unset budget and iCPA goals from the design's settings.
 
@@ -168,18 +198,13 @@ def default_goals(design: api.Design, goals: DesignGoals) -> DesignGoals:
       for c, et in experiment_types(design).items()
       if et == api.ExperimentType.HOLDBACK
   ]
-  cpic_by_cell = config.cost_per_incremental_conversion
-  if isinstance(cpic_by_cell, (int, float)):
-    cpic_by_cell = {c: cpic_by_cell for c in holdback}
   constraints = _cell_budgets(design)
   budgets = {
       c: float(b)
       for c in holdback
       if c in constraints and 0 < (b := constraints[c].budget or 0) < math.inf
   }
-  cpics = [
-      float(x) for c in holdback if 0 < (x := cpic_by_cell.get(c, 0)) < math.inf
-  ]
+  cpics = list(_holdback_cpics(design).values())
   # Goals that are already set are kept, so this is idempotent.
   if goals.target_budget is None and budgets:
     goals = dataclasses.replace(
@@ -279,8 +304,8 @@ def _cell_spend(
 ) -> float:
   """Spend behind one cell, from the budget goal or its spend change."""
   if cell.experiment_type == api.ExperimentType.HOLDBACK:
-    if uses_cell_budgets and cell.budget_goal is not None:
-      return cell.budget_goal
+    if uses_cell_budgets and goals.cell_budgets is not None:
+      return goals.cell_budgets[cell.cell]
     if goals.target_budget is not None and n_holdback > 0:
       return goals.target_budget / n_holdback
   return abs(cell.budget)
@@ -650,6 +675,262 @@ def treatment_bau_spend(
         else by_period.mean() * n_periods
     )
   return total_bau
+
+
+@dataclasses.dataclass(frozen=True)
+class NationalBudgetScope:
+  """Power implication if a holdback budget goal were spent nationally."""
+
+  budget: float
+  treatment_spend: float
+  treatment_share: float
+  chance: float
+
+
+@dataclasses.dataclass(frozen=True)
+class DesignSchedule:
+  """Planned calendar schedule for a geo experiment.
+
+  Ramp-up occupies the leading `ramp_days` of `duration_days`; cooldown follows
+  immediately after `test_end`.
+  """
+
+  start: datetime.date
+  duration_days: int
+  ramp_days: int = 0
+  cooldown_days: int = 0
+
+  def __post_init__(self):
+    if self.duration_days <= 0:
+      raise ValueError(
+          f'experiment_duration must be positive, got {self.duration_days}'
+          ' days.'
+      )
+    if self.ramp_days < 0:
+      raise ValueError(f'ramp_days must be non-negative, got {self.ramp_days}.')
+    if self.cooldown_days < 0:
+      raise ValueError(
+          f'cooldown_days must be non-negative, got {self.cooldown_days}.'
+      )
+    if self.ramp_days > self.duration_days:
+      raise ValueError(
+          f'ramp_days ({self.ramp_days}) cannot exceed experiment duration'
+          f' ({self.duration_days} days).'
+      )
+
+  @property
+  def test_end(self) -> datetime.date:
+    return self.start + datetime.timedelta(days=self.duration_days - 1)
+
+  @property
+  def ramp_end(self) -> datetime.date | None:
+    return (
+        self.start + datetime.timedelta(days=self.ramp_days - 1)
+        if self.ramp_days > 0
+        else None
+    )
+
+  @property
+  def main_test_start(self) -> datetime.date | None:
+    return (
+        self.start + datetime.timedelta(days=self.ramp_days)
+        if self.ramp_days < self.duration_days
+        else None
+    )
+
+  @property
+  def cooldown_start(self) -> datetime.date | None:
+    return (
+        self.test_end + datetime.timedelta(days=1)
+        if self.cooldown_days > 0
+        else None
+    )
+
+  @property
+  def cooldown_end(self) -> datetime.date | None:
+    return (
+        self.test_end + datetime.timedelta(days=self.cooldown_days)
+        if self.cooldown_days > 0
+        else None
+    )
+
+  @property
+  def schedule_end(self) -> datetime.date:
+    return self.cooldown_end if self.cooldown_end is not None else self.test_end
+
+
+def design_schedule(
+    test_start: datetime.date | pd.Timestamp | str,
+    experiment_duration: datetime.timedelta,
+    *,
+    ramp_days: int = 0,
+    cooldown_days: int = 0,
+) -> DesignSchedule:
+  """Builds a dated ramp-up, test, and cooldown schedule."""
+  parsed_start = pd.Timestamp(test_start)
+  if pd.isna(parsed_start):
+    raise ValueError(f'Invalid test_start date: {test_start!r}.')
+  return DesignSchedule(
+      start=parsed_start.date(),
+      duration_days=experiment_duration.days,
+      ramp_days=ramp_days,
+      cooldown_days=cooldown_days,
+  )
+
+
+def conclusive_chance(
+    summary: CandidateSummary, design: api.Design, goals: DesignGoals
+) -> float | None:
+  """Returns min cell probability of a significant result under `goals`."""
+  if goals.target_cpic is None or not 0 < goals.target_cpic < math.inf:
+    return None
+  spends = _cell_spends(summary.cells, goals)
+  config = design.design_config
+  alpha = float(config.alpha) if config is not None else _DEFAULT_ALPHA
+  power = float(config.power) if config is not None else _DEFAULT_POWER
+  test_type = config.test_type if config is not None else api.TestType.TWO_SIDED
+  if not spends or not (0 < alpha < 1 and 0 < power < 1):
+    return None
+  tail = alpha / 2 if test_type == api.TestType.TWO_SIDED else alpha
+  z_crit = _NORMAL.inv_cdf(1.0 - tail)
+  z_sum = z_crit + _NORMAL.inv_cdf(power)
+  if not 0 < z_sum < math.inf:
+    return None
+
+  holdback_cpics = _holdback_cpics(design) if goals.cpic_from_design else {}
+  chances: list[float] = []
+  for cell, spend in spends:
+    se_abs = cell.mde_abs / z_sum
+    if not 0 < se_abs < math.inf:
+      return None
+    cpic = holdback_cpics.get(cell.cell, goals.target_cpic)
+    chances.append(float(_NORMAL.cdf((spend / cpic) / se_abs - z_crit)))
+  return min(chances)
+
+
+def national_budget_scope(
+    summary: CandidateSummary,
+    design: api.Design,
+    goals: DesignGoals,
+    data: pd.DataFrame | None = None,
+) -> NationalBudgetScope | None:
+  """Re-evaluates a holdback budget goal as if it were spent nationally."""
+  if goals.target_budget is None or goals.target_cpic is None:
+    return None
+  holdback = [
+      c
+      for c in summary.cells.values()
+      if c.experiment_type == api.ExperimentType.HOLDBACK
+  ]
+  if not holdback:
+    return None
+  cell_shares = geo_split(design, data=data).cell_shares
+  shares: dict[str, float] = {}
+  for cell in holdback:
+    cell_share = cell_shares.get(cell.label)
+    if cell_share is None or not 0 < cell_share < 1:
+      return None
+    shares[cell.cell] = cell_share
+  share = sum(shares.values())
+  if not 0 < share < 1:
+    return None
+  budgets = goals.cell_budgets if _uses_cell_budgets(holdback, goals) else None
+  scaled_cell_budgets = {
+      cell: (budgets[cell] if budgets else goals.target_budget) * cell_share
+      for cell, cell_share in shares.items()
+  }
+  treatment_spend = sum(scaled_cell_budgets.values())
+  if not (
+      0 < treatment_spend < math.inf
+      and all(0 < b < math.inf for b in scaled_cell_budgets.values())
+  ):
+    return None
+  scaled_goals = dataclasses.replace(
+      goals, target_budget=treatment_spend, cell_budgets=scaled_cell_budgets
+  )
+  holdback_summary = dataclasses.replace(
+      summary, cells={c.cell: c for c in holdback}
+  )
+  chance = conclusive_chance(holdback_summary, design, scaled_goals)
+  if chance is None:
+    return None
+  return NationalBudgetScope(
+      budget=goals.target_budget,
+      treatment_spend=treatment_spend,
+      treatment_share=share,
+      chance=chance,
+  )
+
+
+def pretest_window(
+    design: api.Design, data: pd.DataFrame | None = None
+) -> tuple[datetime.date, datetime.date] | None:
+  """Returns `(start, end)` pretest dates from `data` or `design.data`."""
+  source = data if data is not None else design.data
+  if source is None or api.DATE not in source.columns:
+    return None
+  dates = pd.to_datetime(source[api.DATE], errors='coerce').dropna()
+  return (dates.min().date(), dates.max().date()) if not dates.empty else None
+
+
+def aa_window(
+    design: api.Design, data: pd.DataFrame | None = None
+) -> tuple[datetime.date, datetime.date] | None:
+  """Returns the held-out pretest AA evaluation window `(start, end)`."""
+  source = data if data is not None else design.data
+  config = design.design_config
+  if source is None or config is None or api.DATE not in source.columns:
+    return None
+  try:
+    n_periods = api.GRANULARITY_SPECS[config.time_granularity].to_periods(
+        config.experiment_duration
+    )
+  except ValueError:
+    return None
+  dates = pd.to_datetime(source[api.DATE], errors='coerce').dropna()
+  if design.excluded_dates:
+    excluded = pd.to_datetime(list(design.excluded_dates), errors='coerce')
+    dates = dates[~dates.isin(excluded.dropna())]
+  unique_dates = dates.sort_values().unique()
+  if len(unique_dates) < n_periods:
+    return None
+  tail = unique_dates[-n_periods:]
+  return pd.Timestamp(tail[0]).date(), pd.Timestamp(tail[-1]).date()
+
+
+def _min_or_nan(values: Iterable[float]) -> float:
+  items = [float(value) for value in values]
+  return float('nan') if any(math.isnan(v) for v in items) else min(items)
+
+
+def _min_candidate_metric(
+    design_set: api.DesignSet, design_id: str, column: str
+) -> float | None:
+  """Returns the minimum value (or NaN if any is NaN) of `column`."""
+  metrics = design_set.design_metrics
+  if (
+      metrics is None
+      or 'design_id' not in metrics.columns
+      or column not in metrics.columns
+  ):
+    return None
+  rows = metrics[metrics['design_id'].astype(str) == design_id]
+  return _min_or_nan(rows[column]) if not rows.empty else None
+
+
+def candidate_r2(design_set: api.DesignSet, design_id: str) -> float | None:
+  """Returns the lowest out-of-sample pretest R² across cells, if present."""
+  return _min_candidate_metric(design_set, design_id, 'r2')
+
+
+def candidate_aa_p_value(
+    design_set: api.DesignSet, design_id: str
+) -> float | None:
+  """Returns the lowest pretest AA p-value across cells for `design_id`."""
+  design = design_set.designs.get(design_id)
+  if design is not None and design.designs:
+    return _min_or_nan(cell.p_value for cell in design.designs.values())
+  return _min_candidate_metric(design_set, design_id, 'p_value (AA)')
 
 
 # --------------------------------------------------------------------------

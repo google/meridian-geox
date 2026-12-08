@@ -2090,5 +2090,509 @@ class PretestQualityTest(parameterized.TestCase):
     )
 
 
+class DesignScheduleAndChanceTest(parameterized.TestCase):
+
+  def test_design_schedule_with_ramp_and_cooldown(self):
+    schedule = report_data.design_schedule(
+        '2020-04-01',
+        datetime.timedelta(days=30),
+        ramp_days=5,
+        cooldown_days=7,
+    )
+    self.assertEqual(schedule.start, datetime.date(2020, 4, 1))
+    self.assertEqual(schedule.ramp_end, datetime.date(2020, 4, 5))
+    self.assertEqual(schedule.main_test_start, datetime.date(2020, 4, 6))
+    self.assertEqual(schedule.test_end, datetime.date(2020, 4, 30))
+    self.assertEqual(schedule.cooldown_start, datetime.date(2020, 5, 1))
+    self.assertEqual(schedule.cooldown_end, datetime.date(2020, 5, 7))
+    self.assertEqual(schedule.schedule_end, datetime.date(2020, 5, 7))
+
+  def test_design_schedule_without_ramp_or_cooldown(self):
+    schedule = report_data.design_schedule(
+        datetime.date(2020, 4, 1), datetime.timedelta(days=14)
+    )
+    self.assertIsNone(schedule.ramp_end)
+    self.assertEqual(schedule.main_test_start, datetime.date(2020, 4, 1))
+    self.assertIsNone(schedule.cooldown_start)
+    self.assertIsNone(schedule.cooldown_end)
+    self.assertEqual(schedule.schedule_end, datetime.date(2020, 4, 14))
+
+  @parameterized.named_parameters(
+      ('zero_duration', '2020-04-01', 0, 0, 0),
+      ('negative_ramp', '2020-04-01', 30, -1, 0),
+      ('negative_cooldown', '2020-04-01', 30, 0, -1),
+      ('ramp_exceeds_duration', '2020-04-01', 10, 11, 0),
+      ('bad_date', 'not-a-date', 30, 0, 0),
+      ('nat_date', pd.NaT, 30, 0, 0),
+  )
+  def test_design_schedule_invalid(
+      self, test_start, days, ramp_days, cooldown_days
+  ):
+    with self.assertRaises(ValueError):
+      report_data.design_schedule(
+          test_start,
+          datetime.timedelta(days=days),
+          ramp_days=ramp_days,
+          cooldown_days=cooldown_days,
+      )
+
+  def test_conclusive_chance(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1, target_budget=12_000.0
+    )
+    _, design = report_test_utils.first_design(design_set)
+    planned_goals = report_data.DesignGoals(target_cpic=1.0)
+    planned_summary = report_data.design_summaries(design_set, planned_goals)[0]
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.conclusive_chance(
+                planned_summary, design, planned_goals
+            ),
+        ),
+        0.8,
+        places=4,
+    )
+    budget_goals = report_data.DesignGoals(
+        target_budget=12_000.0, target_cpic=1.0
+    )
+    budget_summary = report_data.design_summaries(design_set, budget_goals)[0]
+    two_sided = cast(
+        float,
+        report_data.conclusive_chance(budget_summary, design, budget_goals),
+    )
+    self.assertAlmostEqual(two_sided, 0.981459, places=5)
+    one_sided_design = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config),
+            test_type=api.TestType.ONE_SIDED,
+        ),
+    )
+    one_sided = cast(
+        float,
+        report_data.conclusive_chance(
+            budget_summary, one_sided_design, budget_goals
+        ),
+    )
+    self.assertAlmostEqual(one_sided, 0.971493, places=5)
+    self.assertIsNone(
+        report_data.conclusive_chance(
+            budget_summary, design, report_data.DesignGoals()
+        )
+    )
+
+  @parameterized.named_parameters(
+      ('invalid_alpha', 1.0, 0.8, 8_000.0),
+      ('invalid_power', 0.1, 0.0, 8_000.0),
+      ('non_finite_mde', 0.1, 0.8, float('nan')),
+  )
+  def test_conclusive_chance_returns_none_for_invalid_inputs(
+      self, alpha, power, mde_abs
+  ):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    design_set = report_test_utils.with_metric(
+        design_set, 'cell_1', 'mde_abs', mde_abs
+    )
+    _, design = report_test_utils.first_design(design_set)
+    config = dataclasses.replace(
+        cast(api.DesignConfig, design.design_config), alpha=alpha, power=power
+    )
+    design = dataclasses.replace(design, design_config=config)
+    goals = report_data.DesignGoals(target_cpic=1.0)
+    summary = report_data.design_summaries(design_set, goals)[0]
+    self.assertIsNone(report_data.conclusive_chance(summary, design, goals))
+
+  def test_multicell_chance_takes_minimum_across_cells(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[_GO_DARK, _HEAVY_UP],
+        target_budget=None,
+    )
+    # Give cell_1 larger mde_abs than cell_2 so cell_1 has lower power.
+    design_set = report_test_utils.with_metric(
+        design_set, 'cell_1', 'mde_abs', 10_000.0
+    )
+    design_set = report_test_utils.with_metric(
+        design_set, 'cell_2', 'mde_abs', 5_000.0
+    )
+    _, design = report_test_utils.first_design(design_set)
+    goals = report_data.DesignGoals(target_cpic=1.0)
+    summary = report_data.design_summaries(design_set, goals)[0]
+    cell_1_only = dataclasses.replace(
+        summary, cells={'cell_1': summary.cells['cell_1']}
+    )
+    cell_2_only = dataclasses.replace(
+        summary, cells={'cell_2': summary.cells['cell_2']}
+    )
+    min_chance = min(
+        cast(float, report_data.conclusive_chance(cell_1_only, design, goals)),
+        cast(float, report_data.conclusive_chance(cell_2_only, design, goals)),
+    )
+    self.assertAlmostEqual(
+        cast(float, report_data.conclusive_chance(summary, design, goals)),
+        min_chance,
+    )
+
+    # Unequal holdback cell budgets apply per cell rather than equal pooling.
+    holdback_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        cells=2,
+        budgets={'cell_1': 12_000.0, 'cell_2': 4_000.0},
+    )
+    _, holdback_design = report_test_utils.first_design(holdback_set)
+    holdback_goals = report_data.default_goals(
+        holdback_design, report_data.DesignGoals()
+    )
+    holdback_summary = report_data.design_summaries(
+        holdback_set, holdback_goals
+    )[0]
+    self.assertLess(
+        cast(
+            float,
+            report_data.conclusive_chance(
+                holdback_summary, holdback_design, holdback_goals
+            ),
+        ),
+        0.5,
+    )
+    # Mismatched holdback cells fall back to pooled target_budget.
+    single_holdback = dataclasses.replace(
+        holdback_summary, cells={'cell_1': holdback_summary.cells['cell_1']}
+    )
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.conclusive_chance(
+                single_holdback, holdback_design, holdback_goals
+            ),
+        ),
+        cast(
+            float,
+            report_data.conclusive_chance(
+                single_holdback,
+                holdback_design,
+                report_data.DesignGoals(
+                    target_budget=16_000.0, target_cpic=1.0
+                ),
+            ),
+        ),
+    )
+
+    # Defaulted goals use each holdback cell's iCPA; explicit target_cpic
+    # overrides all cells uniformly.
+    cpic_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        cells=2,
+        budgets={'cell_1': 12_000.0, 'cell_2': 12_000.0},
+        cpics={'cell_1': 1.0, 'cell_2': 3.0},
+    )
+    for cell in ('cell_1', 'cell_2'):
+      cpic_set = report_test_utils.with_metric(cpic_set, cell, 'mde_abs', 8_000)
+    _, cpic_design = report_test_utils.first_design(cpic_set)
+    cpic_goals = report_data.default_goals(
+        cpic_design, report_data.DesignGoals()
+    )
+    cpic_summary = report_data.design_summaries(cpic_set, cpic_goals)[0]
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.conclusive_chance(
+                cpic_summary, cpic_design, cpic_goals
+            ),
+        ),
+        0.343983,
+        places=5,
+    )
+    explicit_goals = dataclasses.replace(
+        cpic_goals, target_cpic=1.0, cpic_from_design=False
+    )
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.conclusive_chance(
+                cpic_summary, cpic_design, explicit_goals
+            ),
+        ),
+        0.981459,
+        places=5,
+    )
+
+  def test_national_budget_scope(self):
+    geos = ['501', '803', '602']
+    day = pd.Timestamp('2020-01-01')
+
+    def conv_data(weights: tuple[float, ...]) -> pd.DataFrame:
+      return pd.DataFrame(
+          {'date': day, 'location': geos, 'conversions': list(weights)}
+      )
+
+    data = conv_data((30.0, 35.0, 35.0))
+    design = report_test_utils.make_design(
+        geos, {'cell_1': ['501']}, budget=8_000.0, data=data
+    )
+    design_set = api.DesignSet(
+        designs={'cand0': design},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'cand0',
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 8_000.0,
+        }]),
+    )
+    goals = report_data.default_goals(design, report_data.DesignGoals())
+    summary = report_data.design_summaries(design_set, goals)[0]
+    scope = cast(
+        report_data.NationalBudgetScope,
+        report_data.national_budget_scope(summary, design, goals),
+    )
+    self.assertAlmostEqual(scope.treatment_share, 0.3)
+    self.assertAlmostEqual(scope.treatment_spend, 3_600.0)
+    self.assertAlmostEqual(scope.chance, 0.299465, places=5)
+    # Explicit pooled goal (cell_budgets=None) also scales by treatment_share.
+    pooled_scope = cast(
+        report_data.NationalBudgetScope,
+        report_data.national_budget_scope(
+            summary,
+            design,
+            report_data.DesignGoals(target_budget=12_000.0, target_cpic=1.0),
+        ),
+    )
+    self.assertAlmostEqual(pooled_scope.chance, 0.299465, places=5)
+
+    # Mixed holdback + underpowered go-dark scores only the holdback cell.
+    mixed_design = report_test_utils.make_design(
+        geos,
+        {'cell_1': ['501'], 'cell_2': ['803']},
+        experiment_types={'cell_1': _HOLDBACK, 'cell_2': _GO_DARK},
+        budget=8_000.0,
+        data=data,
+    )
+    mixed_set = api.DesignSet(
+        designs={'cand0': mixed_design},
+        design_metrics=pd.DataFrame([
+            {
+                'design_id': 'cand0',
+                'cell': 'cell_1',
+                'mde': 0.02,
+                'mde_abs': 8_000.0,
+            },
+            {
+                'design_id': 'cand0',
+                'cell': 'cell_2',
+                'mde': 0.02,
+                'mde_abs': 30_000.0,
+            },
+        ]),
+    )
+    mixed_goals = report_data.default_goals(
+        mixed_design, report_data.DesignGoals()
+    )
+    mixed_summary = report_data.design_summaries(mixed_set, mixed_goals)[0]
+    mixed_scope = cast(
+        report_data.NationalBudgetScope,
+        report_data.national_budget_scope(
+            mixed_summary, mixed_design, mixed_goals
+        ),
+    )
+    self.assertAlmostEqual(mixed_scope.treatment_share, 0.3)
+    self.assertAlmostEqual(mixed_scope.treatment_spend, 3_600.0)
+    self.assertAlmostEqual(mixed_scope.chance, 0.299465, places=5)
+
+    # Two-cell holdback scales each cell by its own share (per-cell and pooled).
+    two_cell_design = report_test_utils.make_design(
+        geos,
+        {'cell_1': ['501'], 'cell_2': ['803']},
+        experiment_types={'cell_1': _HOLDBACK, 'cell_2': _HOLDBACK},
+        budget=8_000.0,
+        target_budget=8_000.0 / 0.30,
+        data=conv_data((15.0, 15.0, 70.0)),
+    )
+    two_cell_set = api.DesignSet(
+        designs={'cand0': two_cell_design},
+        design_metrics=pd.DataFrame([
+            {'design_id': 'cand0', 'cell': c, 'mde': 0.02, 'mde_abs': 8_000.0}
+            for c in ('cell_1', 'cell_2')
+        ]),
+    )
+    two_cell_goals = report_data.default_goals(
+        two_cell_design, report_data.DesignGoals()
+    )
+    two_cell_summary = report_data.design_summaries(
+        two_cell_set, two_cell_goals
+    )[0]
+    two_cell_scope = cast(
+        report_data.NationalBudgetScope,
+        report_data.national_budget_scope(
+            two_cell_summary, two_cell_design, two_cell_goals
+        ),
+    )
+    self.assertAlmostEqual(two_cell_scope.treatment_share, 0.3)
+    self.assertAlmostEqual(two_cell_scope.treatment_spend, 8_000.0)
+    self.assertAlmostEqual(two_cell_scope.chance, 0.343983, places=5)
+
+    unequal_scope = cast(
+        report_data.NationalBudgetScope,
+        report_data.national_budget_scope(
+            two_cell_summary,
+            two_cell_design,
+            report_data.DesignGoals(target_budget=40_000.0, target_cpic=1.0),
+            data=conv_data((10.0, 20.0, 70.0)),
+        ),
+    )
+    self.assertAlmostEqual(unequal_scope.treatment_share, 0.3)
+    self.assertAlmostEqual(unequal_scope.treatment_spend, 12_000.0)
+    self.assertAlmostEqual(unequal_scope.chance, 0.343983, places=5)
+
+    # Zero-share cell or underflowing scaled budget returns None.
+    self.assertIsNone(
+        report_data.national_budget_scope(
+            two_cell_summary,
+            two_cell_design,
+            two_cell_goals,
+            data=conv_data((30.0, 0.0, 70.0)),
+        )
+    )
+    self.assertIsNone(
+        report_data.national_budget_scope(
+            two_cell_summary,
+            two_cell_design,
+            report_data.DesignGoals(target_budget=1e-323, target_cpic=1.0),
+        )
+    )
+
+    # Go-dark has no holdback cell, so national scope check does not apply.
+    go_dark_set = report_test_utils.make_design_set(
+        n_candidates=1, types=[_GO_DARK], target_budget=None
+    )
+    _, go_dark_design = report_test_utils.first_design(go_dark_set)
+    go_dark_summary = report_data.design_summaries(go_dark_set, goals)[0]
+    self.assertIsNone(
+        report_data.national_budget_scope(
+            go_dark_summary, go_dark_design, goals
+        )
+    )
+
+  def test_windows_and_candidate_diagnostics(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1, cells=2)
+    design_set = report_test_utils.with_metric(design_set, 'cell_1', 'r2', 0.91)
+    design_set = report_test_utils.with_metric(design_set, 'cell_2', 'r2', 0.84)
+    design_id, design = report_test_utils.first_design(design_set)
+    design = dataclasses.replace(
+        design,
+        designs={
+            cell: dataclasses.replace(design.designs[cell], p_value=p)
+            for cell, p in (('cell_1', 0.62), ('cell_2', 0.31))
+        },
+    )
+    design_set.designs[design_id] = design
+    self.assertEqual(
+        report_data.pretest_window(design),
+        (datetime.date(2020, 1, 1), datetime.date(2020, 3, 30)),
+    )
+    excluded = dataclasses.replace(
+        design, excluded_dates={pd.Timestamp('2020-03-30')}
+    )
+    self.assertEqual(
+        report_data.aa_window(excluded),
+        (datetime.date(2020, 2, 29), datetime.date(2020, 3, 29)),
+    )
+    dirty_dates = pd.DataFrame({
+        api.DATE: (
+            list(pd.date_range('2020-01-01', periods=31).astype(str))
+            + ['not-a-date']
+        )
+    })
+    self.assertEqual(
+        report_data.aa_window(
+            dataclasses.replace(
+                design, excluded_dates={pd.Timestamp('2020-01-31')}
+            ),
+            data=dirty_dates,
+        ),
+        (datetime.date(2020, 1, 1), datetime.date(2020, 1, 30)),
+    )
+    short_data = pd.DataFrame(
+        {api.DATE: pd.date_range('2020-01-01', periods=29)}
+    )
+    self.assertIsNone(report_data.aa_window(design, data=short_data))
+    exact_data = pd.DataFrame(
+        {api.DATE: pd.date_range('2020-01-01', periods=30)}
+    )
+    self.assertEqual(
+        report_data.aa_window(design, data=exact_data),
+        (datetime.date(2020, 1, 1), datetime.date(2020, 1, 30)),
+    )
+    weekly_data = pd.DataFrame(
+        {api.DATE: pd.date_range('2020-01-06', periods=6, freq='7D')}
+    )
+    cfg = cast(api.DesignConfig, design.design_config)
+    weekly = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cfg,
+            time_granularity=api.TimeGranularity.WEEKLY,
+            experiment_duration=datetime.timedelta(days=28),
+        ),
+    )
+    self.assertEqual(
+        report_data.aa_window(weekly, data=weekly_data),
+        (datetime.date(2020, 1, 20), datetime.date(2020, 2, 10)),
+    )
+    bad_weekly = dataclasses.replace(
+        weekly,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, weekly.design_config),
+            experiment_duration=datetime.timedelta(days=30),
+        ),
+    )
+    self.assertIsNone(report_data.aa_window(bad_weekly, data=weekly_data))
+    self.assertAlmostEqual(
+        cast(float, report_data.candidate_r2(design_set, design_id)), 0.84
+    )
+    self.assertAlmostEqual(
+        cast(float, report_data.candidate_aa_p_value(design_set, design_id)),
+        0.31,
+    )
+    nan_r2 = report_test_utils.with_metric(
+        design_set, 'cell_2', 'r2', float('nan')
+    )
+    self.assertTrue(
+        math.isnan(cast(float, report_data.candidate_r2(nan_r2, design_id)))
+    )
+    nan_cell_2 = dataclasses.replace(
+        design.designs['cell_2'], p_value=float('nan')
+    )
+    nan_aa = dataclasses.replace(
+        design_set,
+        designs={
+            design_id: dataclasses.replace(
+                design, designs={**design.designs, 'cell_2': nan_cell_2}
+            )
+        },
+    )
+    self.assertTrue(
+        math.isnan(
+            cast(float, report_data.candidate_aa_p_value(nan_aa, design_id))
+        )
+    )
+    metrics_only = report_test_utils.with_metric(
+        dataclasses.replace(design_set, designs={}),
+        'cell_1',
+        'p_value (AA)',
+        0.42,
+    )
+    metrics_only = report_test_utils.with_metric(
+        metrics_only, 'cell_2', 'p_value (AA)', 0.61
+    )
+    self.assertAlmostEqual(
+        cast(float, report_data.candidate_aa_p_value(metrics_only, design_id)),
+        0.42,
+    )
+    no_r2_set = report_test_utils.make_design_set(n_candidates=1)
+    no_r2_id, _ = report_test_utils.first_design(no_r2_set)
+    self.assertIsNone(report_data.candidate_r2(no_r2_set, no_r2_id))
+
+
 if __name__ == '__main__':
   absltest.main()
