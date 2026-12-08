@@ -431,7 +431,10 @@ def choropleth(
           alt.Chart(countries)
           .transform_filter(highlight_expr)
           .mark_geoshape(
-              clip=True, fill='#E8EAED', stroke=charts.GREY_500, strokeWidth=0.7
+              clip=True,
+              fill=charts.GREY_200,
+              stroke=charts.GREY_500,
+              strokeWidth=0.7,
           )
       )
 
