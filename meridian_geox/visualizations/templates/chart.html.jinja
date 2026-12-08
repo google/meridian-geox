@@ -21,9 +21,7 @@ limitations under the License.
   {% include "findings.html.jinja" %}
   <chart-embed id="{{ id }}"></chart-embed>
   {% if description %}
-    <chart-description class="geox-takeaway">
-      → {{ description }}
-    </chart-description>
+    <chart-description class="geox-takeaway">→ {{ description }}</chart-description>
   {% endif %}
   {% if reading_guide %}
     <chart-tools>

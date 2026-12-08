@@ -14,13 +14,10 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
-<stats class="geox-tone-{{ tone }}">
-  <stats-title>{{ title }}</stats-title>
+<stats class="geox-tone-{{ tone }}"{% if report_view != 'all_views' %} data-report-view="{{ report_view }}"{% endif %}>
+  <stats-title{% if help_text %} class="geox-has-help" data-help="{{ help_text }}"{% endif %}>{{ title }}</stats-title>
   <stat>{{ stat }}</stat>
-  {% if note %}
-    <stats-note>{{ note }}</stats-note>
-  {% endif %}
-  {% if detail %}
-    <stats-detail>{{ detail }}</stats-detail>
-  {% endif %}
+  {%- set note_el %}{% if note %}<stats-note>{{ note }}</stats-note>{% endif %}{% endset %}
+  {%- set detail_el %}{% if detail %}<stats-detail{% if detail_tone %} class="geox-detail-tone-{{ detail_tone }}"{% endif %}>{{ detail }}</stats-detail>{% endif %}{% endset %}
+  {%- if detail_first %}{{ detail_el }}{{ note_el }}{% else %}{{ note_el }}{{ detail_el }}{% endif %}
 </stats>

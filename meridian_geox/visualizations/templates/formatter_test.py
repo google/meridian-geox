@@ -1038,6 +1038,131 @@ class TextAndSectionTest(absltest.TestCase):
         '.geox-detail { color: var(--geox-muted); font-size: 13px; }', html
     )
 
+  def test_stats_grid_detail_tone_and_per_tile_view(self):
+    env = formatter.create_template_env()
+    stats = formatter.StatsSectionSpec(
+        [
+            formatter.StatsSpec(
+                'Spend',
+                '$8.9k',
+                note='formula',
+                detail='within goal',
+                tone='neutral',
+                detail_tone='success',
+                detail_first=True,
+                help_text='Help?',
+            ),
+            formatter.StatsSpec(
+                'Fit', 'Good', tone='success', report_view='full_only'
+            ),
+        ],
+        columns=3,
+        executive_columns=2,
+        candidate='d1',
+    )
+    card = formatter.create_card_html(
+        env,
+        formatter.CardSpec('rec', 'Recommended'),
+        [stats],
+    )
+    page = formatter.create_summary_html(
+        env,
+        'Title',
+        [card],
+        subtitle='Sub',
+        chips=[formatter.ChipSpec('Region', 'US')],
+    )
+    self.assertIn(
+        '<stats-title class="geox-has-help" data-help="Help?">Spend'
+        '</stats-title>',
+        page,
+    )
+    self.assertNotIn('title="Help?"', page)
+    self.assertIn(
+        "el.setAttribute('title', el.getAttribute('data-help'))", page
+    )
+    self.assertIn(
+        '<stats-detail class="geox-detail-tone-success">within goal'
+        '</stats-detail>',
+        page,
+    )
+    self.assertLess(
+        page.index('within goal'),
+        page.index('<stats-note>formula</stats-note>'),
+    )
+    self.assertIn(
+        '<stats class="geox-tone-success" data-report-view="full_only">', page
+    )
+    self.assertIn(
+        'class="geox-stats-grid geox-cols-full geox-cols-exec"'
+        ' style="--geox-cols-full: 3;--geox-cols-exec: 2;"',
+        page,
+    )
+
+    exec_only = formatter.create_card_html(
+        env,
+        formatter.CardSpec('exec', 'Exec'),
+        [formatter.StatsSectionSpec([], executive_columns=2)],
+    )
+    self.assertIn(
+        'class="geox-stats-grid geox-cols-exec" style="--geox-cols-exec: 2;"',
+        exec_only,
+    )
+    self.assertNotIn('geox-cols-full', exec_only)
+
+    # CustomBlockSpec bypasses StatsSectionSpec.__post_init__: missing keys
+    # must not fail StrictUndefined, and non-int / CSS-injection values must
+    # not reach `style`.
+    custom = formatter.create_card_html(
+        env,
+        formatter.CardSpec('custom', 'Custom'),
+        [
+            formatter.CustomBlockSpec(
+                'stats_section.html.jinja', {'stats': []}
+            ),
+            formatter.CustomBlockSpec(
+                'stats_section.html.jinja',
+                {
+                    'stats': [],
+                    'columns': '1; background:url(x)',
+                    'executive_columns': True,
+                },
+            ),
+        ],
+    )
+    self.assertNotIn('geox-stats-grid', custom)
+    self.assertNotIn('style=', custom)
+
+    for bad_call in (
+        lambda: formatter.StatsSpec('a', '1', detail_tone='bad'),  # type: ignore[arg-type]
+        lambda: formatter.StatsSectionSpec([], columns=0),
+        lambda: formatter.StatsSectionSpec([], executive_columns=-1),
+        lambda: formatter.StatsSectionSpec([], columns=True),
+        lambda: formatter.StatsSectionSpec([], columns=2.5),  # type: ignore[arg-type]
+        lambda: formatter.StatsSectionSpec([], columns=float('nan')),  # type: ignore[arg-type]
+        lambda: formatter.StatsSectionSpec([], executive_columns=float('inf')),  # type: ignore[arg-type]
+    ):
+      with self.assertRaises(ValueError):
+        bad_call()
+
+  def test_aside_chart_takeaway_preserves_newlines(self):
+    html = _render([
+        formatter.ChartSpec(
+            'cal',
+            _SIMPLE_CHART,
+            description='Line 1\nLine 2',
+            css_class='geox-aside-chart',
+        )
+    ])
+    self.assertIn(
+        '<chart-description class="geox-takeaway">'
+        '→ Line 1\nLine 2</chart-description>',
+        html,
+    )
+    self.assertIn(
+        '.geox-aside-chart .geox-takeaway { white-space: pre-line; }', html
+    )
+
   def test_section_freezes_and_validates_entries(self):
     raw_check = {'status': 'pass', 'text': 'Fit OK'}
     checks = [raw_check]

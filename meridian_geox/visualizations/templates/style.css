@@ -233,3 +233,30 @@ infos { background: var(--geox-background); }
 errors { background: var(--geox-red-light); }
 errors-icon img, warnings-icon img, infos-icon img { display: block; height: 20px; width: 20px; }
 .error-text, .warning-text, .info-text { margin: 0; }
+
+/* Additive opt-in scorecard grid and aside chart framing. */
+stats-section.geox-stats-grid { gap: 22px 20px; }
+stats-section.geox-cols-full { grid-template-columns: repeat(var(--geox-cols-full), minmax(0, 1fr)); }
+body[data-geox-view='all_views'] stats-section.geox-cols-exec { grid-template-columns: repeat(var(--geox-cols-exec), minmax(0, 1fr)); }
+stats-section.geox-stats-grid stats { max-width: 240px; }
+stats-section.geox-stats-grid stat { font-size: clamp(26px, 2vw, 32px); line-height: 1.25; }
+stats-title.geox-has-help { cursor: help; text-decoration: underline dotted #80868b; text-underline-offset: 4px; }
+body[data-geox-view='all_views'] stats-title.geox-has-help { cursor: default; text-decoration: none; }
+stats stats-detail.geox-detail-tone-neutral { color: var(--geox-muted); font-size: 15px; font-weight: 400; }
+stats stats-detail.geox-detail-tone-info { color: #1967d2; }
+stats stats-detail.geox-detail-tone-success { color: var(--geox-green); }
+stats stats-detail.geox-detail-tone-warning { color: var(--geox-yellow); }
+stats stats-detail.geox-detail-tone-error { color: var(--geox-red); }
+stats stats-detail.geox-detail-tone-info, stats stats-detail.geox-detail-tone-success, stats stats-detail.geox-detail-tone-warning, stats stats-detail.geox-detail-tone-error { font-size: 17px; font-weight: 500; }
+.geox-row > .geox-aside-chart { flex: 0 0 auto; max-width: 100%; }
+.geox-row:has(> .geox-aside-chart) > stats-section { margin: 12px 0; }
+.geox-aside-chart > :not(chart-embed) { box-sizing: border-box; min-width: 100%; width: 0; }
+.geox-aside-chart .geox-guide-inline { margin-top: 12px; }
+.geox-aside-chart .geox-takeaway { white-space: pre-line; }
+@media (max-width: 1120px) {
+  .geox-row > .geox-aside-chart { flex: 1 1 100%; }
+}
+@media print {
+  stats-title.geox-has-help { cursor: default; text-decoration: none; }
+  .geox-row > .geox-aside-chart { flex: 1 1 100%; }
+}

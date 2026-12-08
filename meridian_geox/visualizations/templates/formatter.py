@@ -58,6 +58,11 @@ def _is_hex_color(value: Any) -> bool:
   )
 
 
+def _is_positive_int(value: Any) -> bool:
+  """Returns whether `value` is a positive `int` (excluding `bool`)."""
+  return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
 def _sequence_tuple(items: Sequence[Any], owner: str) -> tuple[Any, ...]:
   """Converts a sequence to a tuple, rejecting strings, bytes, and mappings."""
   if isinstance(items, (str, bytes, Mapping)):
@@ -229,10 +234,15 @@ class StatsSpec:
   Attributes:
     title: Tile title.
     stat: Headline value.
-    note: Small muted line under the stat (above the detail), for example
-      a formula, legend or confidence interval.
+    note: Small muted line under the stat, for example a formula, legend or
+      confidence interval.
     detail: Detail line under the stat.
-    tone: Colour tone of the tile.
+    tone: Colour tone of the tile (`stat`, and `detail` unless `detail_tone`
+      is set).
+    detail_tone: Optional override colour tone for `detail` only.
+    detail_first: Whether to show `detail` above `note`.
+    help_text: Optional hover tooltip shown on the tile title in Full report.
+    report_view: Report view visibility for this individual tile.
   """
 
   title: str
@@ -240,20 +250,39 @@ class StatsSpec:
   note: str | None = None
   detail: str | None = None
   tone: Tone = 'neutral'
+  detail_tone: Tone | None = None
+  detail_first: bool = False
+  help_text: str | None = None
+  report_view: ReportView = 'all_views'
 
   def __post_init__(self):
     _validate_tone(self.tone, 'Stats')
+    if self.detail_tone is not None:
+      _validate_tone(self.detail_tone, 'Stats detail')
 
 
 @dataclasses.dataclass(frozen=True)
 class StatsSectionSpec(_Scoped):
-  """A row of stats inside a card.
+  """A row or grid of stats inside a card.
 
   Attributes:
     stats: Tiles of the row.
+    columns: Optional fixed column count in Full report (`None` = auto-fit).
+    executive_columns: Optional fixed column count in Executive view (inherits
+      `columns` when `None`; auto-fits when both are `None`).
   """
 
   stats: Sequence[StatsSpec]
+  columns: int | None = None
+  executive_columns: int | None = None
+
+  def __post_init__(self):
+    for attr in ('columns', 'executive_columns'):
+      val = getattr(self, attr)
+      if val is not None and not _is_positive_int(val):
+        raise ValueError(
+            f'StatsSection {attr} must be a positive int, got {val!r}.'
+        )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -783,6 +812,7 @@ class _ReportEnvironment(jinja2.Environment):
     )
     self.page = _Page()
     self.tests['hex_color'] = _is_hex_color
+    self.tests['positive_int'] = _is_positive_int
 
 
 def _report_env(template_env: jinja2.Environment) -> _ReportEnvironment:

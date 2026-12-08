@@ -15,7 +15,11 @@ limitations under the License.
 #}
 
 {% from "macros.html.jinja" import scope %}
-<stats-section {{ scope(report_view, candidate) }}>
+{%- set full_cols = columns|default(none) -%}
+{%- set exec_cols = executive_columns|default(none) -%}
+{%- set has_full = full_cols is positive_int -%}
+{%- set has_exec = exec_cols is positive_int -%}
+<stats-section {{ scope(report_view, candidate) }}{% if has_full or has_exec %} class="geox-stats-grid{% if has_full %} geox-cols-full{% endif %}{% if has_exec %} geox-cols-exec{% endif %}" style="{% if has_full %}--geox-cols-full: {{ '%d'|format(full_cols) }};{% endif %}{% if has_exec %}--geox-cols-exec: {{ '%d'|format(exec_cols) }};{% endif %}"{% endif %}>
   {% for item in stats %} {# Each `item` is pre-rendered Markup, so autoescape keeps it. #}
     {{ item }}
   {% endfor %}

@@ -223,6 +223,13 @@ limitations under the License.
       document.querySelectorAll('.geox-view-toggle button').forEach(function(b) {
         b.setAttribute('aria-pressed', String(b.getAttribute('data-view') === view));
       });
+      document.querySelectorAll('[data-help]').forEach(function(el) {
+        if (view === 'full_only') {
+          el.setAttribute('title', el.getAttribute('data-help'));
+        } else {
+          el.removeAttribute('title');
+        }
+      });
     }
 
     document.querySelectorAll('.geox-view-toggle button').forEach(function(b) {
