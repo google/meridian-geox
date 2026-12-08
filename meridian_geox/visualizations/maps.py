@@ -353,10 +353,8 @@ def _format_geo_names(
   ordered = sorted(
       locs, key=lambda l: (-geo_totals.get(l, 0.0), geo_metadata.get(l, l))
   )
-  names = [geo_metadata.get(loc, loc) for loc in ordered[:_MAX_LEGEND_NAMES]]
-  if len(ordered) <= _MAX_LEGEND_NAMES:
-    return ', '.join(names)
-  return f"{', '.join(names)}, and {len(ordered) - _MAX_LEGEND_NAMES} more"
+  names = [geo_metadata.get(loc, loc) for loc in ordered]
+  return report_text.format_name_sample(names, max_items=_MAX_LEGEND_NAMES)
 
 
 def choropleth(

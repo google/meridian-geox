@@ -566,5 +566,294 @@ class DesignCardCopyTest(parameterized.TestCase):
     self.assertNotIn('cooldown', no_duration[1])
 
 
+class AnalysisTextTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('positive', 918.2, 0, '+918', '+$918'),
+      ('negative', -42.6, 0, '-43', '-$43'),
+      ('zero', 0.0, 0, '0', '$0'),
+      ('near_zero', 0.01, 0, '0', '$0'),
+      ('neg_near_zero', -0.01, 0, '0', '$0'),
+      ('decimals', 12.34, 1, '+12.3', '+$12.3'),
+  )
+  def test_format_number_and_money_signed(
+      self, value: float, digits: int, expected_num: str, expected_money: str
+  ):
+    self.assertEqual(
+        report_text.format_number(value, digits, signed=True), expected_num
+    )
+    self.assertEqual(
+        report_text.format_money(value, '$', digits, signed=True),
+        expected_money,
+    )
+
+  def test_fit_and_gap_titles(self):
+    self.assertEqual(
+        report_text.fit_title(_HOLDBACK),
+        'Did treatment geos beat the expected trend after launch?',
+    )
+    self.assertEqual(
+        report_text.fit_title(_HEAVY_UP),
+        'Did treatment geos beat the expected trend after launch?',
+    )
+    self.assertEqual(
+        report_text.fit_title(_GO_DARK),
+        'Did treatment geos fall below the expected trend once ads paused?',
+    )
+    self.assertEqual(
+        report_text.gap_title('day'), 'How big was the daily gap?'
+    )
+    self.assertEqual(
+        report_text.gap_title('week'), 'How big was the weekly gap?'
+    )
+
+  @parameterized.named_parameters(
+      ('daily_with_ci', report_text.AnalysisText(),
+       (32_500.0, 10_300.0, 44_900.0), 1_500.0, (30, 7),
+       'May 1 – May 7, 2020',
+       ('~32.5k extra conversions', '30-day test (90% CI: 10.3k – 44.9k)',
+        '~1.5k delayed conversions', '7-day cooldown (May 1 – May 7, 2020)'),
+       ()),
+      ('missing_ci_omits_interval', report_text.AnalysisText(),
+       (32_500.0, None, float('inf')), 1_500.0, (30, 7), 'May 1 – May 7, 2020',
+       ('~32.5k extra conversions during the 30-day test and ~1.5k',),
+       ('CI:',)),
+      ('one_sided_pos_inf_ci', report_text.AnalysisText(),
+       (32_500.0, 10_300.0, float('inf')), 1_500.0, (30, 7),
+       'May 1 – May 7, 2020', ('90% CI: 10.3k – ∞',), ()),
+      ('one_sided_neg_inf_ci', report_text.AnalysisText(),
+       (32_500.0, float('-inf'), 44_900.0), 1_500.0, (30, 7),
+       'May 1 – May 7, 2020', ('90% CI: -∞ – 44.9k',), ()),
+      ('negative_cooldown_avoids_tilde_minus', report_text.AnalysisText(),
+       (32_500.0, None, None), -1_500.0, (30, 7), 'May 1 – May 7, 2020',
+       ('about -1.5k delayed conversions',), ('~-',)),
+      ('weekly', report_text.AnalysisText(period_unit='week'),
+       (300.0, None, None), 50.0, (3, 1), 'Apr 20 – Apr 26, 2020',
+       ('~300 extra conversions', '3-week test', '1-week cooldown'), ()),
+      ('value_mode',
+       report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+       (32_500.0, 10_300.0, 44_900.0), 1_500.0, (30, 7), 'May 1 – May 7, 2020',
+       ('~$32.5k extra conversion value', '90% CI: $10.3k – $44.9k',
+        '~$1.5k delayed conversion value'),
+       ()),
+  )
+  def test_cooldown_note(
+      self,
+      text: report_text.AnalysisText,
+      test_effect: tuple[float, float | None, float | None],
+      cooldown_effect: float,
+      periods: tuple[int, int],
+      dates: str,
+      present: tuple[str, ...],
+      absent: tuple[str, ...],
+  ):
+    note = text.cooldown_note(test_effect, cooldown_effect, periods, dates, 0.9)
+    for snippet in present:
+      self.assertIn(snippet, note)
+    for snippet in absent:
+      self.assertNotIn(snippet, note)
+
+  @parameterized.named_parameters(
+      ('daily_cooldown_and_spend', report_text.AnalysisText(), True, True,
+       ('Note A.',),
+       ('Shaded days after the planned test end (Cooldown)', 'Note A.',
+        'observed daily spend'),
+       ()),
+      ('daily_plain', report_text.AnalysisText(), False, False, (),
+       ('observed conversions',), ('Cooldown', 'spend pacing')),
+      ('weekly_cooldown_and_spend',
+       report_text.AnalysisText(period_unit='week'), True, True, (),
+       ('Shaded weeks after the planned test end (Cooldown)',
+        'observed weekly spend'),
+       ()),
+  )
+  def test_counterfactual_intro(
+      self,
+      text: report_text.AnalysisText,
+      cooldown: bool,
+      has_spend: bool,
+      cooldown_notes: tuple[str, ...],
+      present: tuple[str, ...],
+      absent: tuple[str, ...],
+  ):
+    intro = text.counterfactual_intro(
+        cooldown=cooldown, has_spend=has_spend, cooldown_notes=cooldown_notes
+    )
+    for snippet in present:
+      self.assertIn(snippet, intro)
+    for snippet in absent:
+      self.assertNotIn(snippet, intro)
+
+  @parameterized.named_parameters(
+      ('holdback_daily', report_text.AnalysisText(), _HOLDBACK,
+       917_553.0, 883_600.0, 37,
+       ('37 analysed days', '+3.8%', 'expected without the change',
+        '+33,953 conversions')),
+      ('go_dark_daily', report_text.AnalysisText(), _GO_DARK,
+       85_660.0, 256_474.0, 30,
+       ('30 analysed days', '-66.6%', 'expected had ads kept running',
+        '+170,814 conversions')),
+      ('zero_counterfactual', report_text.AnalysisText(), _HOLDBACK,
+       100.0, 0.0, 10,
+       ('observed conversions were 100 versus counterfactual 0',
+        '+100 conversions')),
+      ('value_mode',
+       report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+       _HOLDBACK, 1_500.0, 1_000.0, 30,
+       ('+50.0%', '+$500 conversion value')),
+      ('value_mode_zero_counterfactual',
+       report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+       _HOLDBACK, 100.0, 0.0, 10,
+       ('observed conversion value was $100 versus counterfactual $0',
+        '+$100 conversion value')),
+      ('weekly', report_text.AnalysisText(period_unit='week'), _HOLDBACK,
+       1_100.0, 1_000.0, 4, ('4 analysed weeks', '+10.0%', '+100 conversions')),
+      ('singular_day', report_text.AnalysisText(), _HOLDBACK,
+       110.0, 100.0, 1, ('1 analysed day',)),
+  )
+  def test_fit_takeaway(
+      self,
+      text: report_text.AnalysisText,
+      experiment_type: api.ExperimentType,
+      observed: float,
+      counterfactual: float,
+      observed_periods: int,
+      present: tuple[str, ...],
+  ):
+    takeaway = text.fit_takeaway(
+        experiment_type, observed, counterfactual, observed_periods
+    )
+    for snippet in present:
+      self.assertIn(snippet, takeaway)
+
+  @parameterized.named_parameters(
+      ('daily_with_above_zero', report_text.AnalysisText(), 918.0, 37, 28,
+       ('Daily incremental conversions averaged +918',
+        'on 28 of 37 days the band stayed above zero.'),
+       ()),
+      ('value_mode_without_ci',
+       report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+       918.0, 30, None,
+       ('Daily incremental conversion value averaged +$918',),
+       ('stayed above zero',)),
+      ('weekly', report_text.AnalysisText(period_unit='week'), 25.0, 4, 3,
+       ('Weekly incremental conversions averaged +25', 'on 3 of 4 weeks'), ()),
+      ('singular_week', report_text.AnalysisText(period_unit='week'),
+       25.0, 1, 1, ('on 1 of 1 week',), ()),
+  )
+  def test_gap_takeaway(
+      self,
+      text: report_text.AnalysisText,
+      mean: float,
+      periods: int,
+      periods_above_zero: int | None,
+      present: tuple[str, ...],
+      absent: tuple[str, ...],
+  ):
+    takeaway = text.gap_takeaway(mean, periods, periods_above_zero)
+    for snippet in present:
+      self.assertIn(snippet, takeaway)
+    for snippet in absent:
+      self.assertNotIn(snippet, takeaway)
+
+  def test_guides_substitute_kpi_cadence_and_cooldown(self):
+    daily = report_text.AnalysisText()
+    weekly_val = report_text.AnalysisText(
+        response_is_value=True, currency_symbol='$', period_unit='week'
+    )
+    self.assertNotIn('cooldown', daily.fit_guide(cooldown=False).lower())
+    self.assertIn('Shaded days after the test', daily.fit_guide(cooldown=True))
+    self.assertIn('Shaded weeks after the test',
+                  weekly_val.fit_guide(cooldown=True))
+    self.assertIn('observed conversion value',
+                  weekly_val.fit_guide(cooldown=False))
+
+    self.assertIn('observed − counterfactual conversions per day',
+                  daily.gap_guide(_HOLDBACK))
+    self.assertIn('counterfactual − observed conversions per day',
+                  daily.gap_guide(_GO_DARK))
+    self.assertIn('conversion value per week', weekly_val.gap_guide(_HOLDBACK))
+
+    self.assertStartsWith(daily.spend_pacing_guide(), 'Daily spend')
+    self.assertStartsWith(weekly_val.spend_pacing_guide(), 'Weekly spend')
+
+  @parameterized.named_parameters(
+      ('holdback_unverified_neutral', _HOLDBACK, 1.44, None, None, (), True,
+       ('Treatment spend rose +144% relative to control while the campaign'
+        ' ran.')),
+      ('go_dark_verified', _GO_DARK, -1.0, -1.0, True, (), True,
+       '✓ Treatment spend fell 100%, as a go-dark requires.'),
+      ('heavy_up_verified', _HEAVY_UP, 1.0, 1.0, True, (), True,
+       '✓ Treatment spend rose +100% relative to control (planned +100%).'),
+      ('heavy_up_off_plan', _HEAVY_UP, 0.4, 1.0, False, (), True,
+       '⚠ Treatment spend rose +40% relative to control (planned +100%).'),
+      ('go_dark_issue_geos', _GO_DARK, -0.85, -1.0, False, ('Berlin',), True,
+       ('⚠ Treatment spend fell 85% relative to control, but 1 treatment geo'
+        ' kept spending: Berlin.')),
+      ('no_pretest_baseline', _HOLDBACK, None, None, None, (), True,
+       'Treatment geos had no pretest spend to compare against.'),
+      ('holdback_no_control_baseline', _HOLDBACK, 1.61, None, None, (), False,
+       'Treatment spend rose +161% vs. pretest while the campaign ran.'),
+      ('holdback_spend_fell', _HOLDBACK, -0.5, None, False, (), True,
+       ('⚠ Treatment spend fell 50% relative to control while the campaign'
+        ' ran.')),
+      ('holdback_sub_half_percent_flat', _HOLDBACK, 0.004, None, False, (),
+       True,
+       ('⚠ Treatment spend stayed flat (0%) relative to control while the'
+        ' campaign ran.')),
+      ('holdback_finite_change_with_issue_geos', _HOLDBACK, 0.5, None, False,
+       ('New York', 'Chicago'), True,
+       ('⚠ Treatment spend rose +50% relative to control, but 2 treatment geos'
+        ' had no campaign spend: New York, Chicago.')),
+      ('holdback_zero_pretest_with_issue_geos', _HOLDBACK, None, None, False,
+       ('New York', 'Chicago'), False,
+       '⚠ 2 treatment geos had no campaign spend: New York, Chicago.'),
+      ('heavy_up_many_issue_geos_truncates', _HEAVY_UP, 0.0, 1.0, False,
+       ('A', 'B', 'C', 'D', 'E', 'F', 'G'), True,
+       ('⚠ Treatment spend stayed flat (0%) relative to control, but 7'
+        ' treatment geos did not increase spend: A, B, C, D, E, and 2 more.')),
+      ('partial_go_dark_verified', _GO_DARK, -0.5, -0.5, True, (), True,
+       '✓ Treatment spend fell 50% relative to control (planned -50%).'),
+      ('exactly_five_issue_geos_not_truncated', _GO_DARK, -0.5, -1.0, False,
+       ('A', 'B', 'C', 'D', 'E'), True,
+       ('⚠ Treatment spend fell 50% relative to control, but 5 treatment geos'
+        ' kept spending: A, B, C, D, E.')),
+      ('nan_no_issue_geos', _HOLDBACK, float('nan'), None, None, (), True,
+       'Treatment geos had no pretest spend to compare against.'),
+      ('pos_inf_no_issue_geos', _HOLDBACK, float('inf'), None, None, (), True,
+       'Treatment geos had no pretest spend to compare against.'),
+      ('neg_inf_no_issue_geos', _GO_DARK, float('-inf'), -1.0, False, (), True,
+       'Treatment geos had no pretest spend to compare against.'),
+      ('nan_with_issue_geos', _HOLDBACK, float('nan'), None, False,
+       ('New York',), True,
+       '⚠ 1 treatment geo had no campaign spend: New York.'),
+      ('inf_with_issue_geos', _HEAVY_UP, float('inf'), 1.0, False,
+       ('New York',), True,
+       '⚠ 1 treatment geo did not increase spend: New York.'),
+  )
+  def test_spend_pacing_takeaway(
+      self,
+      experiment_type: api.ExperimentType,
+      observed_change: float | None,
+      planned_change: float | None,
+      status: bool | None,
+      issue_geos: tuple[str, ...],
+      has_control_baseline: bool,
+      expected: str,
+  ):
+    text = report_text.AnalysisText()
+    self.assertEqual(
+        text.spend_pacing_takeaway(
+            experiment_type,
+            observed_change=observed_change,
+            planned_change=planned_change,
+            status=status,
+            issue_geos=issue_geos,
+            has_control_baseline=has_control_baseline,
+        ),
+        expected,
+    )
+
+
 if __name__ == '__main__':
   absltest.main()
