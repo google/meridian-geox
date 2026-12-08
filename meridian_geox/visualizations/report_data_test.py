@@ -23,6 +23,7 @@ from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+import numpy as np
 import pandas as pd
 
 _HOLDBACK, _GO_DARK, _HEAVY_UP = (
@@ -1715,6 +1716,253 @@ class PretestQualityTest(parameterized.TestCase):
         self.design, _quality(self.design, data), data
     )
     self.assertEqual(list(totals.columns), ['date', 'conversions', 'marked'])
+
+  def test_weekly_geo_conversions_sums_calendar_weeks_of_daily_data(self):
+    conversions = report_data.weekly_geo_conversions(self.design, self.quality)
+
+    # 90 days from Wednesday Jan 1 to Monday Mar 30 cover 12 full Mon-Sun weeks
+    # from Jan 6 to Mar 23; the partial 5-day head and 1-day tail are dropped.
+    self.assertLen(conversions.columns, 12)
+    self.assertEqual(conversions.columns[0], pd.Timestamp('2020-01-06'))
+    self.assertEqual(conversions.columns[-1], pd.Timestamp('2020-03-23'))
+    self.assertNotIn(_USER_GEO, conversions.index)
+    self.assertEqual(
+        conversions.loc[_GAP, report_test_utils.GAP_WEEK_START], 0.0
+    )
+    data = cast(pd.DataFrame, self.design.data)
+    geo = data[data['location'] == '200501']
+    first_full = geo['date'].between('2020-01-06', '2020-01-12')
+    self.assertAlmostEqual(
+        conversions.loc['200501', pd.Timestamp('2020-01-06')],
+        geo.loc[first_full, 'conversions'].sum(),
+    )
+    # The week of the excluded spike date keeps the spike.
+    spike_week = geo['date'].between('2020-02-03', '2020-02-09')
+    self.assertAlmostEqual(
+        conversions.loc['200501', pd.Timestamp('2020-02-03')],
+        geo.loc[spike_week, 'conversions'].sum(),
+    )
+    # Interior weeks with a missing date stay in (only boundary partials drop).
+    interior_gap = data[data['date'] != pd.Timestamp('2020-01-15')]
+    gap_conversions = report_data.weekly_geo_conversions(
+        self.design, _quality(self.design, interior_gap), interior_gap
+    )
+    self.assertIn(pd.Timestamp('2020-01-13'), gap_conversions.columns)
+
+  def test_weekly_geo_conversions_keeps_weekly_data(self):
+    weekly_design = report_test_utils.make_design(
+        ['1', '2'],
+        {'cell_1': ['1']},
+        time_granularity=api.TimeGranularity.WEEKLY,
+    )
+    self.assertTrue(report_data.is_weekly_design(weekly_design))
+    self.assertFalse(report_data.is_weekly_design(self.design))
+    # Wednesdays, which daily data would move to the Monday of their week.
+    # Omit ('1', 2020-01-15) to verify missing geo-weeks zero-fill.
+    data = pd.DataFrame({
+        'date': pd.to_datetime(['2020-01-08', '2020-01-08', '2020-01-15']),
+        'location': ['1', '2', '2'],
+        'conversions': [5.0, 3.0, 4.0],
+    })
+    conversions = report_data.weekly_geo_conversions(
+        weekly_design, _quality(weekly_design, data), data
+    )
+
+    self.assertEqual(
+        list(conversions.columns),
+        list(pd.to_datetime(['2020-01-08', '2020-01-15'])),
+    )
+    self.assertEqual(conversions.loc['1'].tolist(), [5.0, 0.0])
+
+  def test_geo_week_anomalies_without_deviation_score_zero(self):
+    shares = (0.1, 0.2, 0.3, 0.4)
+    conversions = pd.DataFrame(
+        [[size * share for share in shares] for size in (100.0, 50.0, 0.0)],
+        index=['a', 'b', 'c'],
+        columns=pd.date_range('2020-01-06', periods=4, freq='7D'),
+    )
+    anomalies = report_data.geo_week_anomalies(conversions)
+
+    self.assertEqual(
+        list(anomalies.columns),
+        ['location', 'week', 'conversions', 'expected', 'z'],
+    )
+    self.assertLen(anomalies, 12)
+    np.testing.assert_allclose(
+        anomalies['expected'], anomalies['conversions'], atol=1e-9
+    )
+    np.testing.assert_array_equal(anomalies['z'], 0.0)
+
+  def test_geo_week_anomalies_score_zero_when_the_mad_is_zero(self):
+    # Four of the five weeks of each geo have the same residual, so the MADs
+    # are 0 and the last week scores 0 although it deviates.
+    conversions = pd.DataFrame(
+        [[10.0, 10.0, 10.0, 10.0, 100.0], [10.0] * 5],
+        index=['a', 'b'],
+        columns=pd.date_range('2020-01-06', periods=5, freq='7D'),
+    )
+    anomalies = report_data.geo_week_anomalies(conversions)
+
+    last_week = anomalies.iloc[4]
+    self.assertGreater(last_week['conversions'], last_week['expected'] + 10)
+    np.testing.assert_array_equal(anomalies['z'], 0.0)
+
+  def test_geo_week_anomalies_use_median_ratio_baseline(self):
+    # Geos 'a' and 'b' share exact week factors [0.4, 0.8, 1.2, 1.6], so geo
+    # 'c' gets level median([30, 22.5, 25, 50]) = 27.5 and expected
+    # [11, 22, 33, 44], residuals [1, -4, -3, 36] (median -1, MAD 2.5).
+    conversions = pd.DataFrame(
+        [
+            [10.0, 20.0, 30.0, 40.0],
+            [20.0, 40.0, 60.0, 80.0],
+            [12.0, 18.0, 30.0, 80.0],
+        ],
+        index=['a', 'b', 'c'],
+        columns=pd.date_range('2020-01-06', periods=4, freq='7D'),
+    )
+    anomalies = report_data.geo_week_anomalies(conversions)
+
+    c_rows = anomalies[anomalies['location'] == 'c']
+    np.testing.assert_allclose(c_rows['expected'], [11.0, 22.0, 33.0, 44.0])
+    np.testing.assert_allclose(
+        c_rows['z'], np.array([2.0, -3.0, -2.0, 37.0]) / (1.4826 * 2.5)
+    )
+    # Healthy geos 'a' and 'b' remain exact with z = 0.
+    healthy = anomalies[anomalies['location'] != 'c']
+    np.testing.assert_array_equal(healthy['z'], 0.0)
+
+  @parameterized.named_parameters(
+      dict(testcase_name='spike', factor=3.0, expected_sign=1.0),
+      dict(testcase_name='drop', factor=0.0, expected_sign=-1.0),
+  )
+  def test_geo_week_anomalies_flag_spike_and_drop_without_shifting_others(
+      self, factor, expected_sign
+  ):
+    # 11 geos cycling through 98..102 over 10 weeks (2 full cycles).
+    values = np.array(
+        [[100.0 + (i + w) % 5 - 2 for w in range(10)] for i in range(11)]
+    )
+    values[0, 3] *= factor
+    conversions = pd.DataFrame(
+        values,
+        index=[f'g{i}' for i in range(11)],
+        columns=pd.date_range('2020-01-06', periods=10, freq='7D'),
+    )
+    anomalies = report_data.geo_week_anomalies(conversions)
+    by_cell = anomalies.set_index(['location', 'week'])['z']
+
+    event_week = conversions.columns[3]
+    # Unclipped z reflects full severity (> 10 in magnitude).
+    self.assertGreater(expected_sign * by_cell[('g0', event_week)], 10.0)
+    self.assertLessEqual(
+        by_cell['g0'].drop(index=event_week).abs().max(),
+        report_data.STRONG_Z,
+    )
+    # Healthy geos stay well within STRONG_Z despite the single-geo event.
+    healthy = by_cell.drop(index='g0', level='location')
+    self.assertLessEqual(healthy.abs().max(), report_data.STRONG_Z)
+    self.assertEqual(report_data.unusual_week_geos(anomalies), ('g0',))
+
+  def test_zero_week_and_heatmap_geos(self):
+    weeks = pd.date_range('2020-01-06', periods=4, freq='7D')
+    conversions = pd.DataFrame(
+        {
+            'big': [90.0, 95.0, 100.0, 105.0],
+            'mid': [40.0, 42.0, 44.0, 46.0],
+            'border': [30.0, 31.0, 32.0, 33.0],
+            'spike_a': [25.0, 26.0, 27.0, 28.0],
+            'spike_b': [15.0, 16.0, 17.0, 18.0],
+            'spike_two': [12.0, 13.0, 14.0, 15.0],
+            'gap': [20.0, 0.0, 22.0, 24.0],
+            'empty': [0.0] * 4,
+        },
+        index=weeks,
+    ).T
+    anomalies = report_data.geo_week_anomalies(conversions).assign(z=0.0)
+    # Set explicit z-scores: |z| == 3.0 on 'border' is NOT unusual, 'spike_two'
+    # has 2 unusual weeks, and 'spike_a' / 'spike_b' tie at 1 unusual week.
+    anomalies.loc[
+        (anomalies['location'] == 'border') & (anomalies['week'] == weeks[0]),
+        'z',
+    ] = 3.0
+    anomalies.loc[
+        (anomalies['location'] == 'spike_two')
+        & (anomalies['week'].isin([weeks[0], weeks[1]])),
+        'z',
+    ] = 4.5
+    anomalies.loc[
+        (anomalies['location'] == 'spike_a') & (anomalies['week'] == weeks[2]),
+        'z',
+    ] = -4.0
+    anomalies.loc[
+        (anomalies['location'] == 'spike_b') & (anomalies['week'] == weeks[2]),
+        'z',
+    ] = 3.2
+
+    self.assertEqual(report_data.zero_week_geos(conversions), ('empty', 'gap'))
+    self.assertEqual(
+        report_data.unusual_week_geos(anomalies),
+        ('spike_two', 'spike_a', 'spike_b'),
+    )
+    # Active problem geos ('gap', 'spike_*') sort ahead of all-zero 'empty',
+    # with 'border' (|z| == 3.0) treated as a healthy geo.
+    self.assertEqual(
+        report_data.heatmap_geos(anomalies),
+        ('big', 'mid', 'border', 'gap', 'spike_two', 'spike_a', 'spike_b',
+         'empty'),
+    )
+    # Problem geos get at most half of the rows while others are left, and
+    # active problem geos aren't crowded out by 'empty'.
+    self.assertEqual(
+        report_data.heatmap_geos(anomalies, max_geos=4),
+        ('big', 'mid', 'gap', 'spike_two'),
+    )
+    self.assertEqual(
+        report_data.heatmap_geos(anomalies, max_geos=2), ('big', 'gap')
+    )
+    self.assertEqual(report_data.heatmap_geos(anomalies, max_geos=0), ())
+    with self.assertRaisesRegex(ValueError, 'max_geos'):
+      report_data.heatmap_geos(anomalies, max_geos=-1)
+
+  def test_heatmap_geos_give_problem_geos_the_rows_others_leave(self):
+    weeks = pd.date_range('2020-01-06', periods=4, freq='7D')
+    conversions = pd.DataFrame(
+        {
+            'ok': [50.0, 52.0, 54.0, 56.0],
+            'gap_a': [30.0, 0.0, 31.0, 32.0],
+            'gap_b': [20.0, 21.0, 0.0, 22.0],
+            'empty': [0.0] * 4,
+        },
+        index=weeks,
+    ).T
+    anomalies = report_data.geo_week_anomalies(conversions).assign(z=0.0)
+
+    # Only one other geo is left, so the problem geos get 3 of the 4 rows,
+    # with active gap geos ahead of all-zero 'empty'.
+    self.assertEqual(
+        report_data.heatmap_geos(anomalies, max_geos=4),
+        ('ok', 'gap_a', 'gap_b', 'empty'),
+    )
+
+  @parameterized.named_parameters(
+      ('empty', 0, 0.0), ('all_zero', 2, 0.0), ('mostly_zero', 2, 5.0)
+  )
+  def test_geo_week_helpers_without_active_medians(self, n_geos, last_value):
+    geos = [f'g{i}' for i in range(n_geos)]
+    conversions = pd.DataFrame(
+        0.0,
+        index=geos,
+        columns=pd.date_range('2020-01-06', periods=4, freq='7D'),
+    )
+    if n_geos and last_value:
+      conversions.iloc[:, -1] = last_value
+    anomalies = report_data.geo_week_anomalies(conversions)
+
+    self.assertLen(anomalies, 4 * n_geos)
+    np.testing.assert_array_equal(anomalies['z'], 0.0)
+    self.assertEqual(report_data.zero_week_geos(conversions), tuple(geos))
+    self.assertEqual(report_data.unusual_week_geos(anomalies), ())
+    self.assertEqual(report_data.heatmap_geos(anomalies), tuple(geos))
 
   def test_geo_quality_frame_strata_follow_assigned_geo_order(self):
     frame = report_data.geo_quality_frame(self.design, self.quality).set_index(

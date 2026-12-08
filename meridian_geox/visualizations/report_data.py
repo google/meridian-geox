@@ -1409,6 +1409,15 @@ def execution_checks(
 # --------------------------------------------------------------------------
 
 
+# Robust z-scores beyond this size mark a strongly unusual geo-week.
+STRONG_Z = 3.0
+# Scales a median absolute deviation (MAD) to a standard deviation.
+_MAD_TO_STD = 1.4826
+# Relative size below which a geo's deviation counts as floating-point noise.
+_REL_TOL = 1e-9
+_MAX_HEATMAP_GEOS = 24
+
+
 class GeoStatus(enum.Enum):
   """Pretest data status of a geo."""
 
@@ -1624,6 +1633,209 @@ def pretest_totals(
       {*quality.flagged_dates, *quality.user_excluded_dates}
   )
   return totals
+
+
+def is_weekly_design(design: api.Design) -> bool:
+  """Returns whether `design` uses weekly time granularity."""
+  config = design.design_config
+  return (
+      config is not None
+      and config.time_granularity == api.TimeGranularity.WEEKLY
+  )
+
+
+def weekly_geo_conversions(
+    design: api.Design,
+    quality: PretestQuality,
+    data: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+  """Pretest conversions per geo and week.
+
+  Daily data is summed over full Monday-to-Sunday calendar weeks; partial
+  boundary weeks at the start or end of the pretest are dropped so short
+  edges don't look like tracking gaps. Weekly data is used as is.
+  User-excluded geos are left out. The dates that the design excluded stay
+  in, so the weeks show the spikes that the data quality checks found.
+
+  Args:
+    design: The design; its time granularity tells whether to sum weeks.
+    quality: Findings of `pretest_quality` for the same design and data.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    Conversions indexed by location, in location order, with one column per
+    week labelled by its Monday (or its first date for weekly data), in date
+    order. Weeks without rows count as 0.
+
+  Raises:
+    ValueError: If there is no pretest data.
+  """
+  frame = _without_geos(
+      _pretest_source(design, data), quality.user_excluded_geos
+  )
+  if frame.empty:
+    return pd.DataFrame()
+  dates = pd.to_datetime(frame[api.DATE])
+  if is_weekly_design(design):
+    weeks = dates
+  else:
+    weeks = dates.dt.to_period('W-SUN').dt.start_time
+    # Drop truncated boundary weeks; interior missing-day weeks stay in.
+    min_date = dates.min().normalize()
+    max_date = dates.max().normalize()
+    full_week = (weeks >= min_date) & (weeks + pd.Timedelta(days=6) <= max_date)
+    frame = frame.loc[full_week]
+    weeks = weeks.loc[full_week]
+  return frame.assign(
+      **{api.LOCATION: frame[api.LOCATION].astype(str), 'week': weeks}
+  ).pivot_table(
+      index=api.LOCATION,
+      columns='week',
+      values=api.CONVERSIONS,
+      aggfunc='sum',
+      fill_value=0.0,
+  )
+
+
+def geo_week_anomalies(conversions: pd.DataFrame) -> pd.DataFrame:
+  """Robust z-scores of each geo-week against what its geo and week predict.
+
+  The expected conversions of a geo-week come from a median-ratio baseline
+  across active geos (those with positive median weekly conversions): each
+  week's factor is the median across active geos of `value / geo_median`, and
+  each geo's level is the median of `value / week_factor` over weeks with a
+  positive factor. Each geo's residuals are centred on their median and scaled
+  by 1.4826 times their median absolute deviation (MAD). A geo whose MAD is 0
+  scores 0 in every week, even in a week that deviates: more than half of its
+  weeks have the same residual, which noisy data rarely does.
+
+  Args:
+    conversions: Conversions per geo and week, from `weekly_geo_conversions`.
+
+  Returns:
+    A frame with `location`, `week`, `conversions`, `expected` and `z`
+    columns, one row per geo-week.
+  """
+  values = conversions.to_numpy(dtype=float)
+  n_geos, n_weeks = values.shape
+  expected = np.zeros_like(values)
+  z = np.zeros_like(values)
+  if n_geos > 0 and n_weeks > 0:
+    geo_medians = np.median(values, axis=1)
+    active = geo_medians > 0
+    if np.any(active):
+      week_factors = np.median(
+          values[active] / geo_medians[active, None], axis=0
+      )
+      positive_weeks = week_factors > 0
+      if np.any(positive_weeks):
+        geo_levels = np.median(
+            values[:, positive_weeks] / week_factors[positive_weeks],
+            axis=1,
+            keepdims=True,
+        )
+        expected = geo_levels * week_factors[None, :]
+    residuals = values - expected
+    centred = residuals - np.median(residuals, axis=1, keepdims=True)
+    scale = _MAD_TO_STD * np.median(np.abs(centred), axis=1, keepdims=True)
+    # Deviations at floating-point noise level count as none.
+    min_scale = _REL_TOL * np.maximum(values.mean(axis=1, keepdims=True), 1.0)
+    np.divide(centred, scale, out=z, where=scale > min_scale)
+  return pd.DataFrame({
+      api.LOCATION: np.repeat(conversions.index.to_numpy(), n_weeks),
+      'week': np.tile(conversions.columns.to_numpy(), n_geos),
+      api.CONVERSIONS: values.ravel(),
+      'expected': expected.ravel(),
+      'z': z.ravel(),
+  })
+
+
+def zero_week_geos(conversions: pd.DataFrame) -> tuple[str, ...]:
+  """Geos with a week without any conversion, the most such weeks first.
+
+  Args:
+    conversions: Conversions per geo and week, from `weekly_geo_conversions`.
+
+  Returns:
+    The geos; ties are in location order.
+  """
+  zero_weeks = (conversions <= 0).sum(axis=1)
+  gaps = zero_weeks[zero_weeks > 0]
+  return tuple(sorted(gaps.index, key=lambda geo: (-gaps[geo], geo)))
+
+
+def unusual_week_geos(anomalies: pd.DataFrame) -> tuple[str, ...]:
+  """Geos with a strongly unusual week (|z| > 3), the most such weeks first.
+
+  Args:
+    anomalies: Geo-week frame from `geo_week_anomalies`.
+
+  Returns:
+    The geos; ties are in location order.
+  """
+  is_unusual = anomalies['z'].abs() > STRONG_Z
+  counts = anomalies.loc[is_unusual, api.LOCATION].value_counts()
+  return tuple(sorted(counts.index, key=lambda geo: (-counts[geo], geo)))
+
+
+def heatmap_geos(
+    anomalies: pd.DataFrame, max_geos: int = _MAX_HEATMAP_GEOS
+) -> tuple[str, ...]:
+  """Geos shown in the heatmaps: the largest geos, then the problem geos.
+
+  Problem geos have a week without any conversion or a strongly unusual week
+  (|z| > 3). They fill at most half of the rows unless too few other geos are
+  left, and the largest other geos fill the remaining rows for reference.
+  Active problem geos (positive total conversions) come ahead of all-zero
+  geos so already-flagged zero geos don't crowd out partial gaps or spikes;
+  within each group, problem geos are ordered by their number of zero weeks,
+  then of unusual weeks, then by total conversions, and other geos by total
+  conversions. Larger numbers come first, and ties are in location order.
+
+  Args:
+    anomalies: Geo-week frame from `geo_week_anomalies`.
+    max_geos: Largest number of geos to show.
+
+  Returns:
+    The geos in display order.
+
+  Raises:
+    ValueError: If `max_geos` is negative.
+  """
+  if max_geos < 0:
+    raise ValueError(f'max_geos must be at least 0, got {max_geos}.')
+  by_geo = (
+      anomalies.assign(
+          zero_weeks=anomalies[api.CONVERSIONS] <= 0,
+          unusual_weeks=anomalies['z'].abs() > STRONG_Z,
+      )
+      .groupby(api.LOCATION)[[api.CONVERSIONS, 'zero_weeks', 'unusual_weeks']]
+      .sum()
+      .reset_index()
+  )
+  is_problem = (by_geo['zero_weeks'] > 0) | (by_geo['unusual_weeks'] > 0)
+  problem = (
+      by_geo[is_problem]
+      .assign(has_conversions=lambda df: df[api.CONVERSIONS] > 0)
+      .sort_values(
+          [
+              'has_conversions',
+              'zero_weeks',
+              'unusual_weeks',
+              api.CONVERSIONS,
+              api.LOCATION,
+          ],
+          ascending=[False, False, False, False, True],
+      )
+  )
+  others = by_geo[~is_problem].sort_values(
+      [api.CONVERSIONS, api.LOCATION], ascending=[False, True]
+  )
+  n_problem = min(len(problem), max(max_geos // 2, max_geos - len(others)))
+  return (
+      *others[api.LOCATION].iloc[: max_geos - n_problem],
+      *problem[api.LOCATION].iloc[:n_problem],
+  )
 
 
 def _geo_strata(design: api.Design) -> Mapping[str, int]:
