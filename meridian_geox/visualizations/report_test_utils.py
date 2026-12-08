@@ -320,6 +320,7 @@ def make_analysis_result(
     observed_days: int | None = None,
     lift: float = 1_000.0,
     half_width: float = 400.0,
+    icpd: float | None = None,
     test_start: pd.Timestamp | None = None,
     analysis_end_date: pd.Timestamp | None = None,
     alpha: float | None = None,
@@ -405,6 +406,41 @@ def make_analysis_result(
     )
     lower, upper = lift - half_width, lift + half_width
     p_value = 0.01 if lower > 0 or upper < 0 else 0.4
+    icpd_estimate = None
+    cumulative_icpd = None
+    if icpd is not None:
+      if icpd != 0 and lift / icpd > 0:
+        spend = lift / icpd
+        cumulative_spend = spend * frac
+        cumulative_icpd = cumulative_lift.div(cumulative_spend, axis=0).rename(
+            columns={'lift': 'icpd'}
+        )
+        icpd_estimate = api.Estimate(
+            point_estimate=icpd,
+            lower_bound=lower / spend,
+            upper_bound=upper / spend,
+            standard_deviation=half_width / spend / 1.645,
+            p_value=p_value,
+        )
+      else:
+        icpd_half = half_width / 1_000.0
+        icpd_vals = np.full(observed_periods, icpd, dtype=float)
+        icpd_width = icpd_half / np.sqrt(frac)
+        cumulative_icpd = pd.DataFrame(
+            {
+                'icpd': icpd_vals,
+                'lower_bound': icpd_vals - icpd_width,
+                'upper_bound': icpd_vals + icpd_width,
+            },
+            index=test_dates,
+        )
+        icpd_estimate = api.Estimate(
+            point_estimate=icpd,
+            lower_bound=icpd - icpd_half,
+            upper_bound=icpd + icpd_half,
+            standard_deviation=icpd_half / 1.645,
+            p_value=p_value,
+        )
     results[cell] = api.AnalysisMetrics(
         lift=api.Estimate(lift, lower, upper, half_width / 1.645, p_value),
         percent_lift=api.Estimate(
@@ -413,6 +449,8 @@ def make_analysis_result(
         cumulative_lift=cumulative_lift,
         counterfactual_conversions=counterfactual_df,
         pointwise_difference=pointwise,
+        icpd=icpd_estimate,
+        cumulative_icpd=cumulative_icpd,
     )
   return api.AnalysisResult(results=results, analysis_config=config)
 

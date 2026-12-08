@@ -24,6 +24,7 @@ import dataclasses
 import datetime
 import enum
 import math
+import numbers
 import re
 import statistics
 import types
@@ -2199,3 +2200,237 @@ def geo_quality_frame(
           [strata.get(geo) for geo in quality.geos], dtype=object
       ),
   })
+
+
+def _target_cpic_or_none(value: Any) -> float | None:
+  """Returns `value` as a float if it is a usable target iCPA, else `None`."""
+  if isinstance(value, bool) or not isinstance(value, numbers.Real):
+    return None
+  numeric = float(value)
+  # Also rejects subnormals, whose reciprocal (the target iCPD) overflows.
+  if 0 < numeric < math.inf and math.isfinite(1.0 / numeric):
+    return numeric
+  return None
+
+
+def _validate_target_cpic(value: Any) -> float:
+  """Returns `value` as a float, raising if it is not a usable target iCPA."""
+  numeric = _target_cpic_or_none(value)
+  if numeric is None:
+    raise ValueError(f'target_cpic must be finite and positive, got {value!r}.')
+  return numeric
+
+
+def window_frame(
+    frame: pd.DataFrame | None, window: AnalysisWindow
+) -> pd.DataFrame | None:
+  """Returns the rows of a date-indexed `frame` inside the analysis window.
+
+  Args:
+    frame: Time series indexed by date, such as `cumulative_lift`.
+    window: Analysis date window.
+
+  Returns:
+    The rows in `[window.start, window.end]` sorted by a `DatetimeIndex`, or
+    `None` when `frame` is missing or has no rows there.
+  """
+  if frame is None or frame.empty:
+    return None
+  sliced = frame.copy(deep=False)
+  if not isinstance(sliced.index, pd.DatetimeIndex):
+    sliced.index = pd.to_datetime(sliced.index)
+  sliced = sliced.sort_index()
+  sliced = sliced[(sliced.index >= window.start) & (sliced.index <= window.end)]
+  return None if sliced.empty else sliced
+
+
+def cell_target_cpic(
+    design: api.Design,
+    cell: str,
+    target_cpic: float | Mapping[str, float] | None = None,
+) -> float | None:
+  """Returns the target iCPA (or `1 / target iROAS`) for `cell`, if set.
+
+  An explicit `target_cpic` wins: a scalar applies to `cell`, and a mapping
+  looks up `cell` directly (returning `None` if absent, so `{}` hides design
+  defaults). Otherwise holdback cells fall back to
+  `design.design_config.cost_per_incremental_conversion`; go-dark and heavy-up
+  cells, and unset or non-positive config values, return `None`.
+
+  Args:
+    design: Experiment design holding per-cell definitions and config.
+    cell: Cell name in `design.designs`.
+    target_cpic: Optional scalar or per-cell target iCPA override.
+
+  Returns:
+    A finite positive target iCPA for `cell`, or `None` when unset.
+
+  Raises:
+    ValueError: If `cell` is unknown, `target_cpic` has unknown cell keys, or
+      any explicit `target_cpic` value is not finite and positive.
+  """
+  if cell not in design.designs:
+    raise ValueError(f'Unknown cell {cell!r}.')
+  if isinstance(target_cpic, Mapping):
+    unknown = sorted(set(target_cpic) - set(design.designs))
+    if unknown:
+      raise ValueError(f'Unknown cell(s) in target_cpic: {unknown}.')
+    targets = {
+        key: _validate_target_cpic(value)
+        for key, value in target_cpic.items()
+        if value is not None
+    }
+    return targets.get(cell)
+  if target_cpic is not None:
+    return _validate_target_cpic(target_cpic)
+  config = design.design_config
+  if (
+      config is None
+      or experiment_types(design).get(cell) != api.ExperimentType.HOLDBACK
+  ):
+    return None
+  raw_cpic = config.cost_per_incremental_conversion
+  return _target_cpic_or_none(
+      raw_cpic.get(cell) if isinstance(raw_cpic, Mapping) else raw_cpic
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class CumulativeLiftSummary:
+  """End-of-window summary of the cumulative lift trajectory.
+
+  Attributes:
+    final_date: Last analysed date in the window.
+    final_lift: Cumulative incremental KPI at `final_date`.
+    direction: Conclusive sign of the final confidence band (`1` when
+      `lower_bound > 0`, `-1` when `upper_bound < 0`, `0` when the band includes
+      zero, or `None` when either bound is missing).
+    conclusive_since: Earliest date of the uninterrupted trailing run through
+      `final_date` where the band stayed strictly on the `direction` side of
+      zero, or `None` when `direction` is `0` or `None`.
+  """
+
+  final_date: pd.Timestamp
+  final_lift: float
+  direction: int | None = None
+  conclusive_since: pd.Timestamp | None = None
+
+
+def cumulative_lift_summary(
+    metrics: api.AnalysisMetrics, window: AnalysisWindow
+) -> CumulativeLiftSummary | None:
+  """Summarizes cumulative lift conclusiveness at the end of the window.
+
+  Missing (`NaN`) bounds mean the CI is unavailable; one-sided tests report
+  `-inf` / `inf` on the open side instead, so those still count.
+
+  Args:
+    metrics: Per-cell analysis metrics holding `cumulative_lift`.
+    window: Analysis date window.
+
+  Returns:
+    A `CumulativeLiftSummary`, or `None` when `cumulative_lift` has no rows
+    inside `[window.start, window.end]` or its last row there has a
+    non-finite `lift` (matching `effect_split`).
+  """
+  sliced = window_frame(metrics.cumulative_lift, window)
+  if sliced is None:
+    return None
+  lift = sliced['lift'].astype(float)
+  lower = sliced['lower_bound'].astype(float)
+  upper = sliced['upper_bound'].astype(float)
+  final_lift = float(lift.iloc[-1])
+  if not math.isfinite(final_lift):
+    return None
+
+  if pd.isna(lower.iloc[-1]) or pd.isna(upper.iloc[-1]):
+    direction = None
+  elif lower.iloc[-1] > 0:
+    direction = 1
+  elif upper.iloc[-1] < 0:
+    direction = -1
+  else:
+    direction = 0
+
+  conclusive_since = None
+  if direction in (1, -1):
+    bound = lower if direction == 1 else upper
+    clear = (
+        (lift.abs() < math.inf)
+        & lower.notna()
+        & upper.notna()
+        & (direction * bound > 0)
+    ).tolist()
+    start = len(clear) - 1
+    while start > 0 and clear[start - 1]:
+      start -= 1
+    conclusive_since = pd.Timestamp(sliced.index[start])
+
+  return CumulativeLiftSummary(
+      final_date=pd.Timestamp(sliced.index[-1]),
+      final_lift=final_lift,
+      direction=direction,
+      conclusive_since=conclusive_since,
+  )
+
+
+@dataclasses.dataclass(frozen=True)
+class CumulativeEfficiencySummary:
+  """End-of-window summary of the cumulative iCPD (or iROAS) trajectory.
+
+  Attributes:
+    final_icpd: Cumulative incremental KPI per unit spend at the end of the
+      analysis window.
+    target_icpd: Target efficiency (`1 / target_cpic`) on the iCPD scale, if
+      `target_cpic` is set.
+    meets_target: Whether `final_icpd >= target_icpd` (within float tolerance),
+      or `None` when `target_icpd` is unset.
+  """
+
+  final_icpd: float
+  target_icpd: float | None = None
+  meets_target: bool | None = None
+
+
+def cumulative_efficiency_summary(
+    metrics: api.AnalysisMetrics,
+    window: AnalysisWindow,
+    *,
+    target_cpic: float | None = None,
+) -> CumulativeEfficiencySummary | None:
+  """Summarizes cumulative iCPD (or iROAS) at the end of the window.
+
+  Args:
+    metrics: Per-cell analysis metrics holding optional `cumulative_icpd`.
+    window: Analysis date window.
+    target_cpic: Optional finite positive target iCPA (or `1 / target iROAS`)
+      against which `final_icpd` is evaluated.
+
+  Returns:
+    A `CumulativeEfficiencySummary`, or `None` when `cumulative_icpd` has no
+    rows inside `[window.start, window.end]` or its last row there is
+    non-finite (e.g. cumulative spend fell to zero), so a stale earlier value
+    is never reported as the result.
+
+  Raises:
+    ValueError: If `target_cpic` is provided and not finite and positive.
+  """
+  target_icpd = (
+      None if target_cpic is None else 1.0 / _validate_target_cpic(target_cpic)
+  )
+  sliced = window_frame(metrics.cumulative_icpd, window)
+  if sliced is None:
+    return None
+  final_icpd = float(sliced['icpd'].iloc[-1])
+  if not math.isfinite(final_icpd):
+    return None
+  meets_target = (
+      None
+      if target_icpd is None
+      else final_icpd >= target_icpd * (1.0 - _GOAL_REL_TOL)
+  )
+  return CumulativeEfficiencySummary(
+      final_icpd=final_icpd,
+      target_icpd=target_icpd,
+      meets_target=meets_target,
+  )

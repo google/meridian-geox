@@ -14,9 +14,10 @@
 
 import dataclasses
 import datetime
+import fractions
 import itertools
 import math
-from typing import cast
+from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -2592,6 +2593,382 @@ class DesignScheduleAndChanceTest(parameterized.TestCase):
     no_r2_set = report_test_utils.make_design_set(n_candidates=1)
     no_r2_id, _ = report_test_utils.first_design(no_r2_set)
     self.assertIsNone(report_data.candidate_r2(no_r2_set, no_r2_id))
+
+
+class CumulativeSummaryTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.geos = report_test_utils.locations(6)
+    self.design = report_test_utils.make_design(
+        self.geos, {'cell_1': self.geos[:2]}
+    )
+    self.multicell_design = report_test_utils.make_multicell_design(self.geos)
+    self.two_holdback = report_test_utils.make_design(
+        self.geos, {'cell_1': self.geos[:2], 'cell_2': self.geos[2:4]}
+    )
+    self.dates = pd.date_range('2020-04-01', periods=4)
+    self.window = report_data.AnalysisWindow(
+        start=self.dates[0], end=self.dates[-1], planned_days=4
+    )
+    self.metrics = report_test_utils.make_analysis_result(
+        self.design, observed_days=4
+    ).results['cell_1']
+
+  def _with_config_cpic(
+      self, design: api.Design, cpic: float | dict[str, float]
+  ) -> api.Design:
+    assert design.design_config is not None
+    # Assign after construction so a scalar is not normalized into a dict.
+    config = dataclasses.replace(design.design_config)
+    config.cost_per_incremental_conversion = cpic
+    return dataclasses.replace(design, design_config=config)
+
+  def _lift_summary(
+      self,
+      rows: list[tuple[float, float, float]],
+      window: report_data.AnalysisWindow | None = None,
+  ) -> report_data.CumulativeLiftSummary | None:
+    frame = pd.DataFrame(
+        rows,
+        columns=['lift', 'lower_bound', 'upper_bound'],
+        index=self.dates[: len(rows)],
+    )
+    return report_data.cumulative_lift_summary(
+        dataclasses.replace(self.metrics, cumulative_lift=frame),
+        window or self.window,
+    )
+
+  def _icpd_metrics(
+      self, rows: list[tuple[float, float, float]]
+  ) -> api.AnalysisMetrics:
+    frame = pd.DataFrame(
+        rows,
+        columns=['icpd', 'lower_bound', 'upper_bound'],
+        index=self.dates[: len(rows)],
+    )
+    return dataclasses.replace(self.metrics, cumulative_icpd=frame)
+
+  def test_cell_target_cpic_design_defaults(self):
+    self.assertEqual(report_data.cell_target_cpic(self.design, 'cell_1'), 1.0)
+    # Design-config targets apply only to holdback cells.
+    for cell in ('cell_1', 'cell_2'):
+      self.assertIsNone(
+          report_data.cell_target_cpic(self.multicell_design, cell)
+      )
+    two_targets = self._with_config_cpic(
+        self.two_holdback, {'cell_1': 1.5, 'cell_2': 3.0}
+    )
+    self.assertEqual(report_data.cell_target_cpic(two_targets, 'cell_1'), 1.5)
+    self.assertEqual(report_data.cell_target_cpic(two_targets, 'cell_2'), 3.0)
+
+  def test_cell_target_cpic_explicit_target_wins(self):
+    self.assertEqual(
+        report_data.cell_target_cpic(
+            self.multicell_design, 'cell_1', target_cpic=2.5
+        ),
+        2.5,
+    )
+    self.assertEqual(
+        report_data.cell_target_cpic(
+            self.two_holdback, 'cell_1', target_cpic={'cell_1': 4.0}
+        ),
+        4.0,
+    )
+    # A mapping hides design defaults for cells it does not list.
+    self.assertIsNone(
+        report_data.cell_target_cpic(
+            self.two_holdback, 'cell_2', target_cpic={'cell_1': 4.0}
+        )
+    )
+    self.assertIsNone(
+        report_data.cell_target_cpic(self.design, 'cell_1', target_cpic={})
+    )
+    # Non-float Real scalars are accepted.
+    self.assertEqual(
+        report_data.cell_target_cpic(
+            self.design,
+            'cell_1',
+            target_cpic=cast(float, fractions.Fraction(3, 2)),
+        ),
+        1.5,
+    )
+
+  @parameterized.named_parameters(
+      ('zero', 0.0),
+      ('subnormal', 1e-310),
+      ('scalar_on_go_dark', 2.0, 'multicell'),
+      ('dict_on_go_dark', {'cell_1': 2.0}, 'multicell'),
+  )
+  def test_cell_target_cpic_ignores_unusable_config(
+      self, cpic: float | dict[str, float], design_name: str = 'single'
+  ):
+    design = self.design if design_name == 'single' else self.multicell_design
+    self.assertIsNone(
+        report_data.cell_target_cpic(
+            self._with_config_cpic(design, cpic), 'cell_1'
+        )
+    )
+
+  def test_cell_target_cpic_without_design_config(self):
+    no_config = dataclasses.replace(self.design, design_config=None)
+    self.assertIsNone(report_data.cell_target_cpic(no_config, 'cell_1'))
+
+  @parameterized.named_parameters(
+      ('zero', 0.0),
+      ('negative', -1.0),
+      ('nan', float('nan')),
+      ('inf', float('inf')),
+      ('subnormal', 1e-310),
+      ('bool', True),
+      ('string', '1.0'),
+  )
+  def test_cell_target_cpic_rejects_invalid_target(self, bad_target: Any):
+    with self.assertRaisesRegex(ValueError, 'target_cpic'):
+      report_data.cell_target_cpic(
+          self.design, 'cell_1', target_cpic=bad_target
+      )
+    with self.assertRaisesRegex(ValueError, 'target_cpic'):
+      report_data.cell_target_cpic(
+          self.design, 'cell_1', target_cpic={'cell_1': bad_target}
+      )
+
+  def test_cell_target_cpic_validates_every_mapping_value(self):
+    with self.assertRaisesRegex(ValueError, 'target_cpic'):
+      report_data.cell_target_cpic(
+          self.two_holdback, 'cell_1', {'cell_1': 2.0, 'cell_2': -1.0}
+      )
+
+  def test_cell_target_cpic_unknown_cell_raises(self):
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      report_data.cell_target_cpic(self.design, 'cell_99')
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      report_data.cell_target_cpic(
+          self.design, 'cell_1', target_cpic={'cell1': 2.0}
+      )
+
+  def test_cumulative_lift_summary_tracks_trailing_positive_streak(self):
+    dates = pd.date_range('2020-04-01', periods=5)
+    # Day 2 touches zero (inconclusive), days 3-5 stay strictly above it.
+    cum = pd.DataFrame(
+        {
+            'lift': [100.0, 150.0, 250.0, 400.0, 550.0],
+            'lower_bound': [10.0, 0.0, 20.0, 80.0, 150.0],
+            'upper_bound': [190.0, 300.0, 480.0, 720.0, 950.0],
+        },
+        index=dates,
+    )
+    window = report_data.AnalysisWindow(
+        start=dates[0], end=dates[-1], planned_days=5
+    )
+    summary = report_data.cumulative_lift_summary(
+        dataclasses.replace(self.metrics, cumulative_lift=cum.iloc[::-1]),
+        window,
+    )
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertEqual(summary.final_date, dates[-1])
+    self.assertAlmostEqual(summary.final_lift, 550.0)
+    self.assertEqual(summary.direction, 1)
+    self.assertEqual(summary.conclusive_since, dates[2])
+
+  @parameterized.named_parameters(
+      ('nan_row', (math.nan, math.nan, math.nan)),
+      ('half_missing_row', (150.0, 20.0, math.nan)),
+  )
+  def test_cumulative_lift_summary_gap_breaks_streak(
+      self, gap_row: tuple[float, float, float]
+  ):
+    summary = self._lift_summary([
+        (100.0, 15.0, 190.0),
+        gap_row,
+        (250.0, 20.0, 480.0),
+        (400.0, 80.0, 720.0),
+    ])
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertEqual(summary.direction, 1)
+    self.assertEqual(summary.conclusive_since, self.dates[2])
+
+  def test_cumulative_lift_summary_tracks_trailing_negative_streak(self):
+    summary = self._lift_summary([
+        (-20.0, -80.0, 40.0),
+        (-50.0, -130.0, 0.0),
+        (-120.0, -220.0, -20.0),
+        (-200.0, -320.0, -80.0),
+    ])
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertEqual(summary.direction, -1)
+    self.assertEqual(summary.conclusive_since, self.dates[2])
+
+  @parameterized.named_parameters(
+      ('touches_zero', (200.0, 0.0, 400.0), 0),
+      ('one_sided_above_zero', (200.0, 15.0, math.inf), 1),
+      ('one_sided_below_zero', (-200.0, -math.inf, -15.0), -1),
+      ('one_sided_includes_zero', (200.0, -5.0, math.inf), 0),
+      ('unbounded', (200.0, -math.inf, math.inf), 0),
+      ('missing_lower', (200.0, math.nan, 500.0), None),
+      ('missing_upper', (200.0, 10.0, math.nan), None),
+      ('missing_both', (200.0, math.nan, math.nan), None),
+  )
+  def test_cumulative_lift_summary_final_band_direction(
+      self, row: tuple[float, float, float], expected: int | None
+  ):
+    summary = self._lift_summary([row])
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertAlmostEqual(summary.final_lift, row[0])
+    self.assertEqual(summary.direction, expected)
+    self.assertEqual(
+        summary.conclusive_since, self.dates[0] if expected else None
+    )
+
+  def test_cumulative_lift_summary_clips_to_window(self):
+    # Rows outside the window would break the streak and flip the final band.
+    window = report_data.AnalysisWindow(
+        start=self.dates[1], end=self.dates[2], planned_days=2
+    )
+    summary = self._lift_summary(
+        [
+            (10.0, -5.0, 25.0),
+            (100.0, 15.0, 185.0),
+            (250.0, 80.0, 420.0),
+            (999.0, -10.0, 2_000.0),
+        ],
+        window,
+    )
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertEqual(summary.final_date, self.dates[2])
+    self.assertEqual(summary.direction, 1)
+    self.assertEqual(summary.conclusive_since, self.dates[1])
+
+  @parameterized.named_parameters(
+      ('trailing_nan', [(100.0, 10.0, 190.0), (math.nan, 20.0, 300.0)]),
+      ('trailing_inf', [(100.0, 10.0, 190.0), (math.inf, 20.0, 300.0)]),
+      ('all_nan', [(math.nan, math.nan, math.nan)] * 2),
+  )
+  def test_cumulative_lift_summary_non_finite_final_lift_returns_none(
+      self, rows: list[tuple[float, float, float]]
+  ):
+    self.assertIsNone(self._lift_summary(rows))
+
+  def test_cumulative_lift_summary_without_in_window_rows_returns_none(self):
+    self.assertIsNone(
+        report_data.cumulative_lift_summary(
+            dataclasses.replace(self.metrics, cumulative_lift=pd.DataFrame()),
+            self.window,
+        )
+    )
+    later = report_data.AnalysisWindow(
+        start=pd.Timestamp('2021-01-01'),
+        end=pd.Timestamp('2021-01-04'),
+        planned_days=4,
+    )
+    self.assertIsNone(self._lift_summary([(100.0, 10.0, 190.0)], later))
+
+  @parameterized.named_parameters(
+      ('meets_target', 1.0, 1.0, True),
+      ('misses_target', 0.25, 4.0, False),
+      ('no_target', None, None, None),
+  )
+  def test_cumulative_efficiency_summary_against_target(
+      self,
+      target_cpic: float | None,
+      target_icpd: float | None,
+      meets_target: bool | None,
+  ):
+    # Leading NaN day (zero ramp-up spend) and a one-sided +inf upper bound.
+    metrics = self._icpd_metrics([
+        (math.nan, math.nan, math.nan),
+        (1.8, 0.6, math.inf),
+        (2.5, 1.1, math.inf),
+        (2.773, 1.3, math.inf),
+    ])
+    summary = report_data.cumulative_efficiency_summary(
+        metrics, self.window, target_cpic=target_cpic
+    )
+    self.assertEqual(
+        summary,
+        report_data.CumulativeEfficiencySummary(
+            final_icpd=2.773,
+            target_icpd=target_icpd,
+            meets_target=meets_target,
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ('within_tolerance', 1.0 - 1e-12, True),
+      ('just_outside_tolerance', 1.0 - 1e-6, False),
+  )
+  def test_cumulative_efficiency_summary_tolerance(
+      self, final_icpd: float, meets_target: bool
+  ):
+    summary = report_data.cumulative_efficiency_summary(
+        self._icpd_metrics([(final_icpd, 0.5, 1.5)]),
+        self.window,
+        target_cpic=1.0,
+    )
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertEqual(summary.meets_target, meets_target)
+
+  @parameterized.named_parameters(
+      ('positive_icpd', 2.0), ('zero_icpd', 0.0), ('negative_icpd', -0.5)
+  )
+  def test_cumulative_efficiency_summary_from_fixture(self, icpd: float):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=4, lift=400.0, icpd=icpd
+    )
+    summary = report_data.cumulative_efficiency_summary(
+        result.results['cell_1'], report_data.analysis_window(result)
+    )
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertAlmostEqual(summary.final_icpd, icpd)
+
+  @parameterized.named_parameters(
+      ('trailing_nan', [(1.8, 0.6, 3.0), (math.nan, math.nan, math.nan)]),
+      (
+          'all_non_finite',
+          [(math.nan, math.nan, math.nan), (math.inf, 1.0, 2.0)],
+      ),
+  )
+  def test_cumulative_efficiency_summary_non_finite_final_returns_none(
+      self, rows: list[tuple[float, float, float]]
+  ):
+    self.assertIsNone(
+        report_data.cumulative_efficiency_summary(
+            self._icpd_metrics(rows), self.window, target_cpic=1.0
+        )
+    )
+
+  def test_cumulative_efficiency_summary_without_in_window_rows(self):
+    self.assertIsNone(
+        report_data.cumulative_efficiency_summary(self.metrics, self.window)
+    )
+    empty = dataclasses.replace(self.metrics, cumulative_icpd=pd.DataFrame())
+    self.assertIsNone(
+        report_data.cumulative_efficiency_summary(empty, self.window)
+    )
+    later = report_data.AnalysisWindow(
+        start=pd.Timestamp('2021-01-01'),
+        end=pd.Timestamp('2021-01-04'),
+        planned_days=4,
+    )
+    self.assertIsNone(
+        report_data.cumulative_efficiency_summary(
+            self._icpd_metrics([(1.8, 0.6, 3.0)]), later
+        )
+    )
+
+  def test_cumulative_efficiency_summary_invalid_target_raises(self):
+    # Raises even when there is no cumulative_icpd to summarize.
+    with self.assertRaisesRegex(ValueError, 'target_cpic'):
+      report_data.cumulative_efficiency_summary(
+          self.metrics, self.window, target_cpic=0.0
+      )
 
 
 if __name__ == '__main__':
