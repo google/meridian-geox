@@ -552,6 +552,14 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     self.assertIn('Save Executive PDF', html)
     self.assertIn('Select one', html)
     self.assertIn('How to read', html)
+    self.assertIn('.geox-half-chart { max-width: calc(50% - 12px); }', html)
+    self.assertIn(
+        '@container (width < 744px) { .geox-half-chart { max-width: 100%; } }',
+        html,
+    )
+    self.assertIn(
+        'card-blocks { container-type: inline-size; display: block; }', html
+    )
     self.assertIn('style="background:#1A73E8"', html)
     self.assertIn('10 geos, 50% of conversions', html)
     self.assertIn('Fit OK', html)

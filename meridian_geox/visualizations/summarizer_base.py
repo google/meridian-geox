@@ -18,7 +18,7 @@ import base64
 from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import json
-from typing import Any
+from typing import Any, overload
 
 import altair as alt
 from meridian_geox import api
@@ -80,6 +80,44 @@ def boundary_coverage(
           for location in unique_locations
           if location not in feature_locations
       ),
+  )
+
+
+@overload
+def chart_spec(
+    chart_id: str,
+    chart: alt.TopLevelMixin,
+    framing: charts.Framing,
+    **kwargs: Any,
+) -> formatter.ChartSpec:
+  ...
+
+
+@overload
+def chart_spec(
+    chart_id: str,
+    chart: alt.TopLevelMixin | None,
+    framing: charts.Framing,
+    **kwargs: Any,
+) -> formatter.ChartSpec | None:
+  ...
+
+
+def chart_spec(
+    chart_id: str,
+    chart: alt.TopLevelMixin | None,
+    framing: charts.Framing,
+    **kwargs: Any,
+) -> formatter.ChartSpec | None:
+  """Converts an optional Altair chart and `Framing` into a `ChartSpec`."""
+  if chart is None:
+    return None
+  return formatter.ChartSpec(
+      id=chart_id,
+      chart_json=charts.to_json(chart, framing),
+      description=framing.takeaway,
+      reading_guide=framing.reading_guide,
+      **kwargs,
   )
 
 
@@ -157,13 +195,7 @@ class BaseSummarizer:
       framing: charts.Framing,
       **kwargs: Any,
   ) -> formatter.ChartSpec:
-    return formatter.ChartSpec(
-        id=chart_id,
-        chart_json=charts.to_json(chart, framing),
-        description=framing.takeaway,
-        reading_guide=framing.reading_guide,
-        **kwargs,
-    )
+    return chart_spec(chart_id, chart, framing, **kwargs)
 
   def _region_chip(
       self, design: api.Design | None = None
@@ -297,7 +329,7 @@ class BaseSummarizer:
           f'{len(coverage.missing)} {noun} no matching boundary polygon and'
           f' will be omitted from the map: {missing_geos}.'
       ]
-    chart_spec = self._chart_spec(
+    map_spec = self._chart_spec(
         chart_id,
         map_chart,
         framing,
@@ -306,6 +338,6 @@ class BaseSummarizer:
         report_view=report_view,
     )
     return [
-        formatter.RowSpec([chart_spec, *legends], report_view=report_view),
+        formatter.RowSpec([map_spec, *legends], report_view=report_view),
         *candidate_notes,
     ]

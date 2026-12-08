@@ -139,7 +139,9 @@ chart-table tr.geox-selected { background: var(--geox-blue-light); box-shadow: i
 .geox-row-warning td:last-child { color: var(--geox-yellow); }
 .geox-row-error td:last-child { color: var(--geox-red); }
 chart { display: block; margin: 12px 0; position: relative; }
-card-blocks { display: block; }
+.geox-half-chart { max-width: calc(50% - 12px); }
+@container (width < 744px) { .geox-half-chart { max-width: 100%; } }
+card-blocks { container-type: inline-size; display: block; }
 chart-tools { display: flex; font-size: 12px; gap: 12px; justify-content: flex-end; margin-top: 4px; }
 .geox-guide-toggle { background: none; border: 0; color: #1967d2; cursor: pointer; font: 500 13px/20px 'Google Sans', sans-serif; padding: 0; }
 .geox-guide-toggle:hover, .geox-guide-toggle[aria-expanded='true'] { text-decoration: underline; }
