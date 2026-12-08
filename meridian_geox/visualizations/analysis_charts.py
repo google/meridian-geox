@@ -43,17 +43,24 @@ def _frame_with_dates(df: pd.DataFrame) -> pd.DataFrame:
 
 
 def _ci_band_frame(
-    frame: pd.DataFrame, value_columns: Sequence[str], digits: int = 0
+    frame: pd.DataFrame,
+    value_columns: Sequence[str],
+    digits: int = 0,
+    *,
+    anchors: Sequence[float] = (),
 ) -> pd.DataFrame:
   """Returns finite CI band rows with raw-bound tooltip labels.
 
-  Clamps one-sided `-inf`/`+inf` bounds to the finite data range for Vega-Lite
-  area geometry while preserving `'-∞'`/`'∞'` in `lower_label`/`upper_label`.
+  Clamps one-sided `-inf`/`+inf` bounds to the finite data range (including any
+  reference `anchors` such as zero or a target line) for Vega-Lite area
+  geometry while preserving `'-∞'`/`'∞'` in `lower_label`/`upper_label`.
 
   Args:
     frame: Source DataFrame containing `date`, `lower_bound`, and `upper_bound`.
     value_columns: Primary value columns used to anchor clamped edge bounds.
     digits: Decimal precision for finite tooltip labels.
+    anchors: Optional finite y-axis reference values that clamped infinite
+      bounds must extend past (for example `0.0` or `target_icpd`).
 
   Returns:
     A DataFrame with columns `['date', 'lower_bound', 'upper_bound',
@@ -86,6 +93,10 @@ def _ci_band_frame(
     return pd.DataFrame(columns=empty_cols)
   low_ref = float(finite_values.min())
   high_ref = float(finite_values.max())
+  finite_anchors = [float(a) for a in anchors if np.isfinite(a)]
+  if finite_anchors:
+    low_ref = min(low_ref, *finite_anchors)
+    high_ref = max(high_ref, *finite_anchors)
   span = high_ref - low_ref
   pad = span * _INFINITE_CI_PAD_FRACTION if span > 0 else 1.0
   band['lower_label'] = [
@@ -104,6 +115,26 @@ def _ci_band_frame(
   return band[valid]
 
 
+def _ci_band_chart(band_data: pd.DataFrame, *, color: str) -> alt.Chart:
+  """Returns a shaded CI area layer (or vertical whisker for 1-point data)."""
+  chart = alt.Chart(band_data)
+  marked = (
+      chart.mark_bar(color=color, opacity=0.45, size=3)
+      if len(band_data) == 1
+      else chart.mark_area(color=color, opacity=0.15)
+  )
+  return marked.encode(
+      x='date:T',
+      y='lower_bound:Q',
+      y2='upper_bound:Q',
+      tooltip=[
+          charts.DATE_TOOLTIP,
+          alt.Tooltip('lower_label:N', title='CI lower'),
+          alt.Tooltip('upper_label:N', title='CI upper'),
+      ],
+  )
+
+
 def _ci_band_layer(
     frame: pd.DataFrame,
     value_columns: Sequence[str],
@@ -112,40 +143,36 @@ def _ci_band_layer(
     digits: int,
 ) -> alt.Chart:
   """Returns a shaded confidence-interval area layer with raw-bound tooltips."""
-  band_data = _ci_band_frame(frame, value_columns, digits=digits)
-  return (
-      alt.Chart(band_data)
-      .mark_area(color=color, opacity=0.15)
-      .encode(
-          x='date:T',
-          y='lower_bound:Q',
-          y2='upper_bound:Q',
-          tooltip=[
-              charts.DATE_TOOLTIP,
-              alt.Tooltip('lower_label:N', title='CI lower'),
-              alt.Tooltip('upper_label:N', title='CI upper'),
-          ],
-      )
+  return _ci_band_chart(
+      _ci_band_frame(frame, value_columns, digits=digits), color=color
   )
 
 
-def _phase_layers(window: report_data.AnalysisWindow) -> list[alt.Chart]:
+def _phase_layers(
+    window: report_data.AnalysisWindow,
+    *,
+    include_test: bool = True,
+) -> list[alt.Chart]:
   """Shaded test and cooldown background bands."""
   exclusive_end = window.start + pd.Timedelta(days=window.observed_days)
-  test_rect_end = (
-      window.cooldown_start if window.has_cooldown else exclusive_end
-  )
-  rows = [{
-      'start': window.start,
-      'end': test_rect_end,
-      'phase': 'Test',
-  }]
+  rows: list[dict[str, object]] = []
+  if include_test:
+    test_rect_end = (
+        window.cooldown_start if window.has_cooldown else exclusive_end
+    )
+    rows.append({
+        'start': window.start,
+        'end': test_rect_end,
+        'phase': 'Test',
+    })
   if window.has_cooldown:
     rows.append({
         'start': window.cooldown_start,
         'end': exclusive_end,
         'phase': 'Cooldown',
     })
+  if not rows:
+    return []
   frame = pd.DataFrame(rows)
   return [
       alt.Chart(frame)
@@ -197,12 +224,16 @@ def _pill_layers(
 def _milestone_layers(
     window: report_data.AnalysisWindow,
     x_start: pd.Timestamp,
+    *,
+    include_test_start: bool = True,
 ) -> list[alt.Chart]:
   """Vertical dashed boundary rules with pill labels for Test start/Cooldown."""
   stagger_cooldown = False
-  rows: list[dict[str, object]] = [
-      {'date': window.start, 'label': 'Test start'}
-  ]
+  rows: list[dict[str, object]] = (
+      [{'date': window.start, 'label': 'Test start'}]
+      if include_test_start
+      else []
+  )
   if window.has_cooldown:
     exclusive_end = window.start + pd.Timedelta(days=window.observed_days)
     span_start = min(x_start, window.start)
@@ -211,8 +242,13 @@ def _milestone_layers(
     pixel_gap = (
         _WIDTH * gap_seconds / span_seconds if span_seconds > 0 else _WIDTH
     )
-    stagger_cooldown = pixel_gap < _PILL_WIDTH + _PILL_PADDING
+    # Only a Test start pill can collide with the Cooldown pill.
+    stagger_cooldown = (
+        include_test_start and pixel_gap < _PILL_WIDTH + _PILL_PADDING
+    )
     rows.append({'date': window.cooldown_start, 'label': 'Cooldown'})
+  if not rows:
+    return []
   frame = pd.DataFrame(rows)
   rules = charts.rule(frame, charts.GREY_700, [4, 3], x='date:T')
   if not stagger_cooldown:
@@ -382,6 +418,37 @@ def pointwise_chart(
   )
 
 
+def _labeled_y_rule(
+    y: float, label: str, *, align: str = 'left', label_below: bool = False
+) -> list[alt.Chart]:
+  """Returns a dashed grey reference rule at `y` with a small end label.
+
+  Args:
+    y: Y value of the rule.
+    label: Text drawn at the left (`align='left'`) or right end of the rule.
+    align: Which end of the rule carries the label.
+    label_below: Whether to draw the label below the rule instead of above.
+  """
+  frame = pd.DataFrame({'y': [y], 'label': [label]})
+  text = (
+      alt.Chart(frame)
+      .mark_text(
+          align=align,
+          baseline='top' if label_below else 'bottom',
+          dy=4 if label_below else -3,
+          font=charts.FONT,
+          fontSize=10,
+          color=charts.GREY_700,
+      )
+      .encode(
+          x=alt.value(4 if align == 'left' else _WIDTH),
+          y='y:Q',
+          text='label:N',
+      )
+  )
+  return [charts.rule(frame, charts.GREY_700, [4, 3], y='y:Q'), text]
+
+
 def spend_pacing_chart(
     spend: pd.DataFrame,
     window: report_data.AnalysisWindow,
@@ -468,23 +535,11 @@ def spend_pacing_chart(
   layers: list[alt.Chart] = [*_phase_layers(window)]
   if planned_change is not None:
     level = 100.0 * (1.0 + planned_change)
-    planned = pd.DataFrame({
-        'y': [level],
-        'label': [f'Planned treatment level ({level:.0f})'],
-    })
-    layers.extend([
-        charts.rule(planned, charts.GREY_700, [4, 3], y='y:Q'),
-        alt.Chart(planned)
-        .mark_text(
-            align='right',
-            baseline='bottom',
-            dy=-3,
-            font=charts.FONT,
-            fontSize=10,
-            color=charts.GREY_700,
+    layers.extend(
+        _labeled_y_rule(
+            level, f'Planned treatment level ({level:.0f})', align='right'
         )
-        .encode(x=alt.value(_WIDTH), y='y:Q', text='label:N'),
-    ])
+    )
   # Draw spend lines above the planned rule so a go-dark level at 0 stays clear.
   x_start = pd.Timestamp(frame['date'].min())
   layers.extend([line, *_milestone_layers(window, x_start)])
@@ -492,4 +547,230 @@ def spend_pacing_chart(
       alt.layer(*layers)
       .resolve_scale(color='independent')
       .properties(width=_WIDTH, height=_HEIGHT)
+  )
+
+
+def _windowed_series(
+    source: pd.DataFrame | None,
+    window: report_data.AnalysisWindow,
+    value_column: str,
+) -> pd.DataFrame | None:
+  """Returns in-window rows of `source` with finite values and a `date` column.
+
+  Uses `report_data.window_frame`, like the cumulative summaries, and returns
+  `None` when no rows fall inside the window or the last one is non-finite, so
+  a chart is drawn exactly when its takeaway is.
+
+  Args:
+    source: Cumulative series indexed by date.
+    window: Analysis date window.
+    value_column: Column holding the plotted values.
+  """
+  sliced = report_data.window_frame(source, window)
+  if sliced is None:
+    return None
+  values = sliced[value_column].astype(float)
+  if not np.isfinite(values.iloc[-1]):
+    return None
+  frame = sliced.assign(**{value_column: values})[values.abs() < np.inf]
+  return frame.rename_axis('date').reset_index()
+
+
+def _has_negative(values: pd.Series, band_data: pd.DataFrame) -> bool:
+  """Whether the plotted series or its clamped CI lower bound drops below 0."""
+  return bool(
+      (values < 0).any()
+      or (not band_data.empty and (band_data['lower_bound'] < 0).any())
+  )
+
+
+def _target_label_below(
+    target_y: float, values: pd.Series, band_data: pd.DataFrame
+) -> bool:
+  """Places the target label below the rule when near the top of the y-axis."""
+  y_min = min(0.0, target_y, float(values.min()))
+  y_max = max(0.0, target_y, float(values.max()))
+  if not band_data.empty:
+    y_min = min(y_min, float(band_data['lower_bound'].min()))
+    y_max = max(y_max, float(band_data['upper_bound'].max()))
+  span = y_max - y_min
+  return span == 0 or target_y >= y_max - 0.1 * span
+
+
+def _cumulative_chart(
+    frame: pd.DataFrame,
+    value_column: str,
+    window: report_data.AnalysisWindow,
+    *,
+    y_title: str,
+    tooltip_title: str,
+    digits: int,
+    target: tuple[float, str] | None = None,
+) -> alt.LayerChart:
+  """Returns a purple cumulative series layered with its CI band and markers.
+
+  A single period draws a point with a CI whisker instead of a line and area.
+  A dashed zero rule appears only when the series or band dips below zero.
+
+  Args:
+    frame: Rows from `_windowed_series`.
+    value_column: Column holding the plotted values.
+    window: Analysis date window for cooldown shading and boundary markers.
+    y_title: Y-axis title.
+    tooltip_title: Tooltip title for the plotted value.
+    digits: Decimal precision for value and CI tooltips.
+    target: Optional `(y, label)` for a dashed target rule. The zero rule is
+      then drawn lighter so the target stands out.
+  """
+  anchors = (0.0,) if target is None else (0.0, target[0])
+  band_data = _ci_band_frame(
+      frame, (value_column,), digits=digits, anchors=anchors
+  )
+  layers: list[alt.Chart] = [
+      *_phase_layers(window, include_test=False),
+      _ci_band_chart(band_data, color=charts.PURPLE),
+  ]
+  if _has_negative(frame[value_column], band_data):
+    zero_color = charts.GREY_700 if target is None else charts.GREY_500
+    layers.append(
+        charts.rule(pd.DataFrame({'y': [0.0]}), zero_color, [4, 3], y='y:Q')
+    )
+  if target is not None:
+    layers.extend(
+        _labeled_y_rule(
+            *target,
+            label_below=_target_label_below(
+                target[0], frame[value_column], band_data
+            ),
+        )
+    )
+  layers.extend([
+      alt.Chart(frame)
+      .mark_line(
+          color=charts.PURPLE,
+          strokeWidth=1.8,
+          point=(
+              alt.OverlayMarkDef(color=charts.PURPLE)
+              if len(frame) == 1
+              else 'transparent'
+          ),
+      )
+      .encode(
+          x=charts.DATE_X,
+          y=alt.Y(f'{value_column}:Q', title=y_title),
+          tooltip=[
+              charts.DATE_TOOLTIP,
+              alt.Tooltip(
+                  f'{value_column}:Q',
+                  title=tooltip_title,
+                  format=f',.{digits}f',
+              ),
+          ],
+      ),
+      *_milestone_layers(window, window.start, include_test_start=False),
+  ])
+  return (
+      alt.layer(*layers)
+      .resolve_scale(color='independent')
+      .properties(width=_WIDTH, height=_HEIGHT)
+  )
+
+
+def cumulative_lift_chart(
+    metrics: api.AnalysisMetrics,
+    window: report_data.AnalysisWindow,
+    *,
+    response_is_value: bool = False,
+) -> alt.LayerChart | None:
+  """Plots running cumulative incremental conversions over the analysis window.
+
+  Args:
+    metrics: Per-cell analysis metrics containing `cumulative_lift`.
+    window: Analysis date window for cooldown shading and boundary markers.
+    response_is_value: Whether conversions represent monetary value.
+
+  Returns:
+    A layered Altair chart, or `None` when `cumulative_lift` has no rows inside
+    `[window.start, window.end]` or its last row there is non-finite.
+  """
+  frame = _windowed_series(metrics.cumulative_lift, window, 'lift')
+  if frame is None:
+    return None
+  kpi = report_text.AnalysisText(response_is_value=response_is_value).kpi
+  return _cumulative_chart(
+      frame,
+      'lift',
+      window,
+      y_title=f'Cumulative incremental {kpi}',
+      tooltip_title=(
+          'Cumulative value' if response_is_value else 'Cumulative conversions'
+      ),
+      digits=0,
+  )
+
+
+def cumulative_icpd_chart(
+    metrics: api.AnalysisMetrics,
+    window: report_data.AnalysisWindow,
+    *,
+    target_cpic: float | None = None,
+    response_is_value: bool = False,
+    currency_symbol: str = '',
+) -> alt.LayerChart | None:
+  """Plots running cumulative iCPD (or iROAS) over the analysis window.
+
+  Args:
+    metrics: Per-cell analysis metrics containing `cumulative_icpd`.
+    window: Analysis date window for cooldown shading and boundary markers.
+    target_cpic: Optional target iCPA (or `1 / target iROAS` when
+      `response_is_value` is `True`); draws a dashed horizontal reference line
+      at `1 / target_cpic` when set, labeled with the same precision as the
+      efficiency takeaway.
+    response_is_value: Whether conversions represent monetary value.
+    currency_symbol: Currency prefix for y-axis and target label formatting.
+
+  Returns:
+    A layered Altair chart, or `None` when `cumulative_icpd` has no rows inside
+    `[window.start, window.end]` or its last row there is non-finite.
+
+  Raises:
+    ValueError: If `target_cpic` is provided and not finite and positive.
+  """
+  summary = report_data.cumulative_efficiency_summary(
+      metrics, window, target_cpic=target_cpic
+  )
+  frame = _windowed_series(metrics.cumulative_icpd, window, 'icpd')
+  if summary is None or frame is None:
+    return None
+
+  text = report_text.AnalysisText(
+      response_is_value=response_is_value,
+      currency_symbol=currency_symbol,
+  )
+  target_icpd = summary.target_icpd
+  max_abs = float(frame['icpd'].abs().max())
+  digits = report_text.icpd_digits(
+      max_abs if target_icpd is None else min(target_icpd, max_abs or np.inf)
+  )
+  target = None
+  if target_icpd is not None and target_cpic is not None:
+    _, target_digits = report_text.icpd_pair_digits(
+        summary.final_icpd,
+        target_icpd,
+        meets_target=bool(summary.meets_target),
+    )
+    target = (
+        target_icpd,
+        text.target_icpd_label(float(target_cpic), digits=target_digits),
+    )
+  return _cumulative_chart(
+      frame,
+      'icpd',
+      window,
+      y_title=f'Incremental {text.kpi} {text.per_spend_unit}',
+      tooltip_title=(
+          'Cumulative iROAS' if response_is_value else 'Cumulative iCPD'
+      ),
+      digits=digits,
+      target=target,
   )

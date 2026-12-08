@@ -17,7 +17,7 @@
 import dataclasses
 import datetime
 import json
-from typing import Any
+from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -522,6 +522,468 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertIsNone(
         analysis_charts.pointwise_chart(self.metrics, early_window)
     )
+    self.assertIsNone(
+        analysis_charts.cumulative_lift_chart(self.metrics, early_window)
+    )
+
+  def test_cumulative_lift_with_cooldown(self):
+    positive = report_test_utils.make_analysis_result(
+        self.design, observed_days=37, lift=3_700.0
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            positive.results['cell_1'], report_data.analysis_window(positive)
+        )
+    )
+    self.assertEqual(_phase_spans(spec), [('Cooldown', 7)])
+    self.assertEqual(_milestone_labels(spec), ['Cooldown'])
+    line_layer = _find_layer(spec, 'line')
+    line_rows = _data_values(spec, line_layer)
+    self.assertLen(line_rows, 37)
+    self.assertEqual(line_rows[0]['date'], '2020-03-31T00:00:00')
+    self.assertEqual(
+        line_layer['encoding']['y']['title'],
+        'Cumulative incremental conversions',
+    )
+    self.assertEqual(line_layer['mark']['color'], charts.PURPLE)
+    self.assertEqual(line_layer['mark']['point'], 'transparent')
+    self.assertEqual(
+        [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
+        ['Cumulative conversions'],
+    )
+    self.assertEmpty(_layers(spec, 'rule', has_encoding='y'))
+
+  def test_cumulative_lift_weekly_cooldown(self):
+    design = report_test_utils.make_design(
+        self.geos,
+        {'cell_1': self.geos[:2]},
+        time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(days=28),
+    )
+    result = report_test_utils.make_analysis_result(design, observed_days=42)
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            result.results['cell_1'], report_data.analysis_window(result)
+        )
+    )
+    self.assertEqual(_phase_spans(spec), [('Cooldown', 14)])
+    self.assertEqual(_milestone_labels(spec), ['Cooldown'])
+
+  def test_cumulative_lift_adds_zero_rule_when_negative(self):
+    negative = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, lift=-2_000.0, half_width=400.0
+    )
+    neg_spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            negative.results['cell_1'], report_data.analysis_window(negative)
+        )
+    )
+    neg_rule = _find_layer(neg_spec, 'rule', has_encoding='y')
+    self.assertEqual(_data_values(neg_spec, neg_rule), [{'y': 0.0}])
+    self.assertEqual(neg_rule['mark']['color'], charts.GREY_700)
+
+    # Positive point estimates whose CI lower bound dips below zero also show 0.
+    dip_spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(self.metrics, self.window)
+    )
+    dip_rule = _find_layer(dip_spec, 'rule', has_encoding='y')
+    self.assertEqual(_data_values(dip_spec, dip_rule), [{'y': 0.0}])
+
+  def test_cumulative_lift_value_mode_without_cooldown(self):
+    no_cd = report_test_utils.make_analysis_result(
+        self.design, observed_days=30
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            no_cd.results['cell_1'],
+            report_data.analysis_window(no_cd),
+            response_is_value=True,
+        )
+    )
+    self.assertEmpty(_layers(spec, 'rect', has_encoding='x2'))
+    self.assertEmpty(_layers(spec, 'rule', has_encoding='x'))
+    line_layer = _find_layer(spec, 'line')
+    self.assertEqual(
+        line_layer['encoding']['y']['title'],
+        'Cumulative incremental conversion value',
+    )
+    self.assertEqual(
+        [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
+        ['Cumulative value'],
+    )
+
+  def test_cumulative_lift_single_day_enables_point_marker(self):
+    interim = report_test_utils.make_analysis_result(
+        self.design, observed_days=1
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            interim.results['cell_1'], report_data.analysis_window(interim)
+        )
+    )
+    line_layer = _find_layer(spec, 'line')
+    self.assertLen(_data_values(spec, line_layer), 1)
+    self.assertEqual(line_layer['mark']['point'], {'color': charts.PURPLE})
+    ci_whisker = _find_layer(spec, 'bar', has_encoding='y2')
+    self.assertLen(_data_values(spec, ci_whisker), 1)
+    self.assertEqual(ci_whisker['mark']['color'], charts.PURPLE)
+
+  def test_cumulative_lift_sorts_and_trims_to_window(self):
+    cum = self.metrics.cumulative_lift
+    padded = pd.concat([
+        cum.iloc[:3].set_axis(cum.index[:3] - pd.Timedelta(days=30)),
+        cum,
+        cum.iloc[:3].set_axis(cum.index[-3:] + pd.Timedelta(days=30)),
+    ]).iloc[::-1]
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            dataclasses.replace(self.metrics, cumulative_lift=padded),
+            self.window,
+        )
+    )
+    dates = [
+        row['date'] for row in _data_values(spec, _find_layer(spec, 'line'))
+    ]
+    self.assertLen(dates, 37)
+    self.assertEqual(dates, sorted(dates))
+    self.assertEqual(pd.Timestamp(dates[0]), self.window.start)
+    self.assertEqual(pd.Timestamp(dates[-1]), self.window.end)
+
+  def test_cumulative_lift_one_sided_infinite_bounds(self):
+    cum = self.metrics.cumulative_lift.copy()
+    cum['upper_bound'] = np.inf
+    metrics = dataclasses.replace(self.metrics, cumulative_lift=cum)
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(metrics, self.window)
+    )
+    band_rows = _data_values(spec, _find_layer(spec, 'area'))
+    self.assertLen(band_rows, 37)
+    self.assertTrue(all(row['upper_label'] == '∞' for row in band_rows))
+
+    # Negative one-sided lift (upper_bound=+inf) must visibly cross y = 0.
+    neg = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, lift=-2_000.0, half_width=400.0
+    )
+    neg_metrics = neg.results['cell_1']
+    neg_cum = neg_metrics.cumulative_lift.copy()
+    neg_cum['upper_bound'] = np.inf
+    neg_spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            dataclasses.replace(neg_metrics, cumulative_lift=neg_cum),
+            report_data.analysis_window(neg),
+        )
+    )
+    neg_band = _data_values(neg_spec, _find_layer(neg_spec, 'area'))
+    self.assertTrue(all(row['upper_bound'] > 0.0 for row in neg_band))
+
+  def test_cumulative_lift_without_ci_still_plots_line(self):
+    cum = self.metrics.cumulative_lift.copy()
+    cum[['lower_bound', 'upper_bound']] = np.nan
+    spec = self._require_spec(
+        analysis_charts.cumulative_lift_chart(
+            dataclasses.replace(self.metrics, cumulative_lift=cum), self.window
+        )
+    )
+    self.assertLen(_data_values(spec, _find_layer(spec, 'line')), 37)
+    self.assertEmpty(_data_values(spec, _find_layer(spec, 'area')))
+
+  @parameterized.named_parameters(
+      ('empty', slice(0, 0), None),
+      ('all_nan', slice(None), np.nan),
+      ('trailing_nan', slice(-1, None), np.nan),
+      ('trailing_inf', slice(-1, None), np.inf),
+  )
+  def test_cumulative_lift_returns_none(self, rows: slice, fill: float | None):
+    cum = self.metrics.cumulative_lift.copy()
+    if fill is None:
+      cum = cum.iloc[rows]
+    else:
+      cum.iloc[rows, cum.columns.get_loc('lift')] = fill
+    self.assertIsNone(
+        analysis_charts.cumulative_lift_chart(
+            dataclasses.replace(self.metrics, cumulative_lift=cum), self.window
+        )
+    )
+
+  def test_cumulative_icpd_with_target_and_cooldown(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=37, lift=3_700.0, icpd=2.773
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            result.results['cell_1'],
+            report_data.analysis_window(result),
+            target_cpic=1.0,
+            currency_symbol='$',
+        )
+    )
+    self.assertEqual(_phase_spans(spec), [('Cooldown', 7)])
+    self.assertEqual(_milestone_labels(spec), ['Cooldown'])
+    line_layer = _find_layer(spec, 'line')
+    self.assertLen(_data_values(spec, line_layer), 37)
+    self.assertEqual(line_layer['mark']['point'], 'transparent')
+    self.assertEqual(
+        line_layer['encoding']['y']['title'],
+        'Incremental conversions per $1',
+    )
+    self.assertEqual(
+        [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
+        ['Cumulative iCPD'],
+    )
+    target_rule = _find_layer(spec, 'rule', has_encoding='y')
+    self.assertEqual(
+        _data_values(spec, target_rule),
+        [{'y': 1.0, 'label': 'Target iCPA $1.00 = 1.000 per $1'}],
+    )
+    target_texts = [
+        layer
+        for layer in _layers(spec, 'text', has_encoding='y')
+        if 'value' not in layer['encoding']['y']
+    ]
+    self.assertLen(target_texts, 1)
+    self.assertEqual(target_texts[0]['mark']['align'], 'left')
+    self.assertEqual(target_texts[0]['mark']['baseline'], 'bottom')
+    self.assertEqual(target_texts[0]['mark']['dy'], -3)
+    self.assertEqual(target_texts[0]['encoding']['x'], {'value': 4})
+
+  def test_cumulative_icpd_target_label_matches_takeaway_precision(self):
+    # 0.0012 vs. 1/700 would both print 0.001, so both gain a digit.
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, icpd=0.0012
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            result.results['cell_1'],
+            report_data.analysis_window(result),
+            target_cpic=700.0,
+            currency_symbol='$',
+        )
+    )
+    target_rule = _layers(spec, 'rule', has_encoding='y')[-1]
+    self.assertEqual(
+        _data_values(spec, target_rule)[0]['label'],
+        'Target iCPA $700.00 = 0.0014 per $1',
+    )
+
+  def test_cumulative_icpd_flips_target_label_below_when_near_top(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            result.results['cell_1'],
+            report_data.analysis_window(result),
+            target_cpic=cast(float, np.float32(0.25)),
+            currency_symbol='$',
+        )
+    )
+    target_texts = [
+        layer
+        for layer in _layers(spec, 'text', has_encoding='y')
+        if 'value' not in layer['encoding']['y']
+    ]
+    self.assertLen(target_texts, 1)
+    self.assertEqual(target_texts[0]['mark']['baseline'], 'top')
+    self.assertEqual(target_texts[0]['mark']['dy'], 4)
+
+  def test_cumulative_icpd_value_mode_and_no_currency(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, lift=3_000.0, icpd=4.5
+    )
+    window = report_data.analysis_window(result)
+    metrics = result.results['cell_1']
+
+    no_target = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            metrics, window, response_is_value=True, currency_symbol='$'
+        )
+    )
+    self.assertEmpty(_layers(no_target, 'rule', has_encoding='y'))
+    self.assertEmpty(_layers(no_target, 'rect', has_encoding='x2'))
+    no_target_line = _find_layer(no_target, 'line')
+    self.assertEqual(
+        no_target_line['encoding']['y']['title'],
+        'Incremental conversion value per $1',
+    )
+    self.assertEqual(
+        [
+            t['title']
+            for t in no_target_line['encoding']['tooltip']
+            if 'title' in t
+        ],
+        ['Cumulative iROAS'],
+    )
+
+    with_target = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            metrics,
+            window,
+            target_cpic=0.25,
+            response_is_value=True,
+            currency_symbol='$',
+        )
+    )
+    self.assertEqual(
+        _data_values(
+            with_target, _find_layer(with_target, 'rule', has_encoding='y')
+        ),
+        [{'y': 4.0, 'label': 'Target iROAS = 4.000'}],
+    )
+
+    no_currency = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(metrics, window)
+    )
+    self.assertEqual(
+        _find_layer(no_currency, 'line')['encoding']['y']['title'],
+        'Incremental conversions per unit spend',
+    )
+
+  def test_cumulative_icpd_drops_non_finite_rows_and_clamps_one_sided_inf(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=37, icpd=2.0
+    )
+    window = report_data.analysis_window(result)
+    metrics = result.results['cell_1']
+    assert metrics.cumulative_icpd is not None
+    icpd_df = metrics.cumulative_icpd.copy()
+    icpd_df.iloc[:3] = np.nan  # Zero ramp-up spend.
+    icpd_df.iloc[10, icpd_df.columns.get_loc('icpd')] = np.inf
+    icpd_df.iloc[3:, icpd_df.columns.get_loc('lower_bound')] = -np.inf
+    spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            dataclasses.replace(metrics, cumulative_icpd=icpd_df), window
+        )
+    )
+    self.assertLen(_data_values(spec, _find_layer(spec, 'line')), 33)
+    band_rows = _data_values(spec, _find_layer(spec, 'area'))
+    self.assertLen(band_rows, 33)
+    self.assertTrue(all(row['lower_label'] == '-∞' for row in band_rows))
+    self.assertTrue(all(row['lower_bound'] < 0.0 for row in band_rows))
+    zero_rule = _find_layer(spec, 'rule', has_encoding='y')
+    self.assertEqual(_data_values(spec, zero_rule), [{'y': 0.0}])
+    self.assertEqual(zero_rule['mark']['color'], charts.GREY_700)
+
+    # One-sided upper_bound=+inf must extend past a target line above the data.
+    pos_inf_df = metrics.cumulative_icpd.copy()
+    pos_inf_df['upper_bound'] = np.inf
+    target_spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            dataclasses.replace(metrics, cumulative_icpd=pos_inf_df),
+            window,
+            target_cpic=0.25,
+            currency_symbol='$',
+        )
+    )
+    target_band = _data_values(target_spec, _find_layer(target_spec, 'area'))
+    self.assertTrue(all(row['upper_bound'] > 4.0 for row in target_band))
+
+  def test_cumulative_icpd_dims_zero_rule_next_to_target(self):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, icpd=-0.5
+    )
+    spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            result.results['cell_1'],
+            report_data.analysis_window(result),
+            target_cpic=1.0,
+            currency_symbol='$',
+        )
+    )
+    y_rules = _layers(spec, 'rule', has_encoding='y')
+    self.assertLen(y_rules, 2)
+    self.assertEqual(_data_values(spec, y_rules[0]), [{'y': 0.0}])
+    self.assertEqual(y_rules[0]['mark']['color'], charts.GREY_500)
+    self.assertEqual(_data_values(spec, y_rules[1])[0]['y'], 1.0)
+    self.assertEqual(y_rules[1]['mark']['color'], charts.GREY_700)
+
+  def test_cumulative_icpd_single_day_and_small_target_precision(self):
+    interim = report_test_utils.make_analysis_result(
+        self.design, observed_days=1, icpd=0.0004
+    )
+    window = report_data.analysis_window(interim)
+    spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            interim.results['cell_1'],
+            window,
+            target_cpic=2_000.0,
+            currency_symbol='$',
+        )
+    )
+    line_layer = _find_layer(spec, 'line')
+    self.assertEqual(line_layer['mark']['point'], {'color': charts.PURPLE})
+    self.assertEqual(line_layer['encoding']['tooltip'][1]['format'], ',.4f')
+    self.assertEqual(
+        _data_values(spec, _find_layer(spec, 'rule', has_encoding='y')),
+        [{'y': 0.0005, 'label': 'Target iCPA $2,000.00 = 0.0005 per $1'}],
+    )
+    self.assertLen(_layers(spec, 'bar', has_encoding='y2'), 1)
+
+    no_target_spec = self._require_spec(
+        analysis_charts.cumulative_icpd_chart(
+            interim.results['cell_1'], window, currency_symbol='$'
+        )
+    )
+    no_target_line = _find_layer(no_target_spec, 'line')
+    self.assertEqual(no_target_line['encoding']['tooltip'][1]['format'], ',.4f')
+
+  @parameterized.named_parameters(
+      ('empty', slice(0, 0), None),
+      ('all_nan', slice(None), np.nan),
+      ('all_inf', slice(None), np.inf),
+      ('trailing_nan', slice(-1, None), np.nan),
+      ('trailing_neg_inf', slice(-1, None), -np.inf),
+  )
+  def test_cumulative_icpd_returns_none(self, rows: slice, fill: float | None):
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, icpd=2.0
+    )
+    metrics = result.results['cell_1']
+    assert metrics.cumulative_icpd is not None
+    icpd_df = metrics.cumulative_icpd.copy()
+    if fill is None:
+      icpd_df = icpd_df.iloc[rows]
+    else:
+      icpd_df.iloc[rows, icpd_df.columns.get_loc('icpd')] = fill
+    self.assertIsNone(
+        analysis_charts.cumulative_icpd_chart(
+            dataclasses.replace(metrics, cumulative_icpd=icpd_df),
+            report_data.analysis_window(result),
+            target_cpic=1.0,
+        )
+    )
+
+  def test_cumulative_icpd_returns_none_when_missing_or_out_of_window(self):
+    self.assertIsNone(
+        analysis_charts.cumulative_icpd_chart(self.metrics, self.window)
+    )
+    result = report_test_utils.make_analysis_result(
+        self.design, observed_days=30, icpd=2.0
+    )
+    early_window = report_data.AnalysisWindow(
+        start=pd.Timestamp('2019-01-01'),
+        end=pd.Timestamp('2019-01-30'),
+        planned_days=30,
+    )
+    self.assertIsNone(
+        analysis_charts.cumulative_icpd_chart(
+            result.results['cell_1'], early_window
+        )
+    )
+
+  @parameterized.named_parameters(
+      ('zero', 0.0),
+      ('negative', -1.0),
+      ('nan', float('nan')),
+      ('inf', float('inf')),
+      ('subnormal', 1e-310),
+      ('bool', True),
+      ('np_bool', np.bool_(True)),
+  )
+  def test_cumulative_icpd_invalid_target_cpic_raises(self, bad_target: Any):
+    with self.assertRaisesRegex(ValueError, 'target_cpic'):
+      analysis_charts.cumulative_icpd_chart(
+          self.metrics, self.window, target_cpic=bad_target
+      )
 
 
 if __name__ == '__main__':
