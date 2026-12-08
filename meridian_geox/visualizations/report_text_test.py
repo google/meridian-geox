@@ -16,6 +16,7 @@
 
 import datetime
 import functools
+from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -853,6 +854,378 @@ class AnalysisTextTest(parameterized.TestCase):
         ),
         expected,
     )
+
+  def test_cumulative_titles(self):
+    self.assertEqual(report_text.CUMULATIVE_TITLE, 'Cumulative effect')
+    self.assertEqual(
+        report_text.cumulative_lift_title(is_interim=True),
+        'Is the result conclusive yet?',
+    )
+    self.assertEqual(
+        report_text.cumulative_lift_title(is_interim=False),
+        'Is the result conclusive?',
+    )
+    self.assertEqual(
+        report_text.cumulative_efficiency_title(True),
+        'Is efficiency on target?',
+    )
+    self.assertEqual(
+        report_text.cumulative_efficiency_title(False),
+        'How has efficiency evolved?',
+    )
+
+  def test_short_date(self):
+    self.assertEqual(report_text.short_date(datetime.date(2020, 4, 1)), 'Apr 1')
+    self.assertEqual(
+        report_text.short_date(datetime.date(2020, 4, 1), include_year=True),
+        'Apr 1, 2020',
+    )
+
+  @parameterized.named_parameters(
+      ('count_usd', '$', False, 1.0, None, 'Target iCPA $1.00 = 1.000 per $1'),
+      (
+          'count_no_currency',
+          '',
+          False,
+          2.0,
+          None,
+          'Target iCPA 2.00 = 0.500 per unit spend',
+      ),
+      (
+          'count_mid_icpa',
+          '$',
+          False,
+          70.0,
+          None,
+          'Target iCPA $70.00 = 0.014 per $1',
+      ),
+      (
+          'count_small_icpd',
+          '$',
+          False,
+          2000.0,
+          None,
+          'Target iCPA $2,000.00 = 0.0005 per $1',
+      ),
+      (
+          'count_sub_cent_icpa',
+          '$',
+          False,
+          0.004,
+          None,
+          'Target iCPA $0.004 = 250.000 per $1',
+      ),
+      (
+          'count_takeaway_digits',
+          '$',
+          False,
+          700.0,
+          4,
+          'Target iCPA $700.00 = 0.0014 per $1',
+      ),
+      ('value_mode_iroas', '$', True, 0.25, None, 'Target iROAS = 4.000'),
+  )
+  def test_target_icpd_label(
+      self,
+      currency_symbol: str,
+      response_is_value: bool,
+      target_cpic: float,
+      digits: int | None,
+      expected: str,
+  ):
+    text = report_text.AnalysisText(
+        response_is_value=response_is_value, currency_symbol=currency_symbol
+    )
+    self.assertEqual(
+        text.target_icpd_label(target_cpic, digits=digits), expected
+    )
+
+  def test_icpd_digits(self):
+    self.assertEqual(report_text.icpd_digits(1.0), 3)
+    self.assertEqual(report_text.icpd_digits(0.001), 3)
+    self.assertEqual(report_text.icpd_digits(0.0004), 4)
+    self.assertEqual(report_text.icpd_digits(-0.00005), 5)
+    self.assertEqual(report_text.icpd_digits(0.0), 3)
+    self.assertEqual(report_text.icpd_digits(float('nan')), 3)
+    self.assertEqual(report_text.icpd_digits(float('inf')), 3)
+    self.assertEqual(report_text.icpd_digits(1e-7), 6)
+    self.assertEqual(report_text.icpd_digits(0.005, min_digits=2), 3)
+    self.assertEqual(report_text.icpd_digits(1e-9, min_digits=8), 8)
+
+  @parameterized.named_parameters(
+      ('meets_target', 2.773, 1.0, True, (3, 3)),
+      ('meets_within_tolerance', 1.0 - 1e-12, 1.0, True, (3, 3)),
+      ('clear_miss', 3.2, 4.0, False, (3, 3)),
+      ('value_rounds_onto_target', 0.9999, 1.0, False, (4, 3)),
+      ('miss_past_six_digits', 0.9999999, 1.0, False, (7, 3)),
+      ('small_target', 0.00049, 0.0005, False, (5, 4)),
+      ('target_rounds_onto_value', 0.333, 1.0 / 3.0, False, (4, 4)),
+      ('small_target_rounds_onto_value', 0.0012, 1.0 / 700.0, False, (4, 4)),
+  )
+  def test_icpd_pair_digits(
+      self,
+      value: float,
+      target: float,
+      meets_target: bool,
+      expected: tuple[int, int],
+  ):
+    self.assertEqual(
+        report_text.icpd_pair_digits(value, target, meets_target=meets_target),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'positive_conclusive',
+          report_text.AnalysisText(),
+          dict(direction=1, conclusive_since=datetime.date(2020, 4, 1)),
+          (
+              'The band has stayed above zero since Apr 1: the cumulative'
+              ' effect is conclusive.'
+          ),
+      ),
+      (
+          'positive_conclusive_multi_year',
+          report_text.AnalysisText(),
+          dict(
+              direction=1,
+              conclusive_since=datetime.date(2019, 12, 28),
+              include_year=True,
+          ),
+          (
+              'The band has stayed above zero since Dec 28, 2019: the'
+              ' cumulative effect is conclusive.'
+          ),
+      ),
+      (
+          'negative_conclusive',
+          report_text.AnalysisText(),
+          dict(direction=-1, conclusive_since=datetime.date(2020, 4, 15)),
+          (
+              'The band has stayed below zero since Apr 15: the cumulative'
+              ' effect is conclusively negative.'
+          ),
+      ),
+      (
+          'conclusive_without_start_date',
+          report_text.AnalysisText(),
+          dict(direction=1),
+          (
+              'The band has stayed above zero since Apr 30: the cumulative'
+              ' effect is conclusive.'
+          ),
+      ),
+      (
+          'inconclusive_interim',
+          report_text.AnalysisText(),
+          dict(direction=0, is_interim=True),
+          (
+              'The band still includes zero on Apr 30: the cumulative effect is'
+              ' not yet conclusive.'
+          ),
+      ),
+      (
+          'inconclusive_completed',
+          report_text.AnalysisText(),
+          dict(direction=0),
+          (
+              'The band includes zero on Apr 30: the cumulative effect is'
+              ' inconclusive.'
+          ),
+      ),
+      (
+          'missing_ci_count',
+          report_text.AnalysisText(),
+          dict(direction=None),
+          'By Apr 30, cumulative incremental conversions reached +1,250.',
+      ),
+      (
+          'missing_ci_negative',
+          report_text.AnalysisText(),
+          dict(direction=None, final_lift=-250.0),
+          'By Apr 30, cumulative incremental conversions reached -250.',
+      ),
+      (
+          'missing_ci_value',
+          report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+          dict(direction=None),
+          'By Apr 30, cumulative incremental conversion value reached +$1,250.',
+      ),
+  )
+  def test_cumulative_lift_takeaway(
+      self,
+      text: report_text.AnalysisText,
+      overrides: dict[str, Any],
+      expected: str,
+  ):
+    kwargs: dict[str, Any] = dict(
+        final_date=datetime.date(2020, 4, 30), final_lift=1_250.0
+    )
+    self.assertEqual(
+        text.cumulative_lift_takeaway(**(kwargs | overrides)), expected
+    )
+
+  @parameterized.named_parameters(
+      (
+          'count_above_target',
+          report_text.AnalysisText(currency_symbol='$'),
+          2.773,
+          1.0,
+          True,
+          (
+              'Cumulative iCPD is 2.773 per $1, at or above the 1.000 that your'
+              ' target iCPA implies.'
+          ),
+      ),
+      (
+          'count_below_target_expands_both',
+          report_text.AnalysisText(currency_symbol='$'),
+          0.0012,
+          1.0 / 700.0,
+          False,
+          (
+              'Cumulative iCPD is 0.0012 per $1, below the 0.0014 that your'
+              ' target iCPA implies.'
+          ),
+      ),
+      (
+          'count_no_currency_below_target',
+          report_text.AnalysisText(),
+          0.0002,
+          0.0005,
+          False,
+          (
+              'Cumulative iCPD is 0.0002 per unit spend, below the 0.0005 that'
+              ' your target iCPA implies.'
+          ),
+      ),
+      (
+          'count_no_target_zero',
+          report_text.AnalysisText(currency_symbol='$'),
+          0.0,
+          None,
+          None,
+          'Cumulative iCPD is 0.000 per $1.',
+      ),
+      (
+          'count_no_target_positive',
+          report_text.AnalysisText(currency_symbol='$'),
+          2.0,
+          None,
+          None,
+          'Cumulative iCPD is 2.000 per $1 (implied iCPA: $0.50).',
+      ),
+      (
+          'count_no_target_very_small_positive',
+          report_text.AnalysisText(currency_symbol='$'),
+          0.0004,
+          None,
+          None,
+          'Cumulative iCPD is 0.0004 per $1 (implied iCPA: $2,500.00).',
+      ),
+      (
+          'count_no_target_sub_cent_implied_icpa',
+          report_text.AnalysisText(currency_symbol='$'),
+          250.0,
+          None,
+          None,
+          'Cumulative iCPD is 250.000 per $1 (implied iCPA: $0.004).',
+      ),
+      (
+          'count_no_target_subnormal_skips_implied_icpa',
+          report_text.AnalysisText(currency_symbol='$'),
+          1e-310,
+          None,
+          None,
+          'Cumulative iCPD is 0.000000 per $1.',
+      ),
+      (
+          'count_no_target_negative',
+          report_text.AnalysisText(currency_symbol='$'),
+          -0.25,
+          None,
+          None,
+          'Cumulative iCPD is -0.250 per $1.',
+      ),
+      (
+          'value_mode_above_target',
+          report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+          4.5,
+          4.0,
+          True,
+          'Cumulative iROAS is 4.500, at or above your 4.000 target iROAS.',
+      ),
+      (
+          'value_mode_below_target_expands_both',
+          report_text.AnalysisText(response_is_value=True, currency_symbol='€'),
+          3.333,
+          1.0 / 0.3,
+          False,
+          'Cumulative iROAS is 3.3330, below your 3.3333 target iROAS.',
+      ),
+      (
+          'value_mode_no_target',
+          report_text.AnalysisText(response_is_value=True),
+          3.5,
+          None,
+          None,
+          'Cumulative iROAS is 3.500.',
+      ),
+  )
+  def test_cumulative_efficiency_takeaway(
+      self,
+      text: report_text.AnalysisText,
+      final_icpd: float,
+      target_icpd: float | None,
+      meets_target: bool | None,
+      expected: str,
+  ):
+    self.assertEqual(
+        text.cumulative_efficiency_takeaway(
+            final_icpd, target_icpd=target_icpd, meets_target=meets_target
+        ),
+        expected,
+    )
+
+  def test_cumulative_lift_guide(self):
+    daily = report_text.AnalysisText()
+    weekly_value = report_text.AnalysisText(
+        response_is_value=True, period_unit='week'
+    )
+    self.assertNotIn(
+        'cooldown', daily.cumulative_lift_guide(cooldown=False).lower()
+    )
+    self.assertIn(
+        'Shaded days after the test',
+        daily.cumulative_lift_guide(cooldown=True),
+    )
+    weekly_guide = weekly_value.cumulative_lift_guide(cooldown=True)
+    self.assertIn('incremental conversion value', weekly_guide)
+    self.assertIn('Shaded weeks after the test', weekly_guide)
+
+  def test_cumulative_efficiency_guide(self):
+    count_guide = report_text.AnalysisText(
+        currency_symbol='$'
+    ).cumulative_efficiency_guide(has_target=True, cooldown=True)
+    self.assertIn('conversions per $1 (iCPD)', count_guide)
+    self.assertIn('iCPA = 1 ÷ iCPD', count_guide)
+    self.assertIn('implied by your target iCPA', count_guide)
+    self.assertIn('Shaded days after the test', count_guide)
+
+    value_guide = report_text.AnalysisText(
+        response_is_value=True, currency_symbol='$', period_unit='week'
+    ).cumulative_efficiency_guide(has_target=True, cooldown=True)
+    self.assertIn('conversion value per $1 (iROAS)', value_guide)
+    self.assertIn('your target iROAS', value_guide)
+    self.assertNotIn('iCPA', value_guide)
+    self.assertIn('Shaded weeks after the test', value_guide)
+
+    no_target = report_text.AnalysisText(
+        response_is_value=True
+    ).cumulative_efficiency_guide(has_target=False, cooldown=False)
+    self.assertIn('conversion value per unit spend (iROAS)', no_target)
+    self.assertNotIn('dashed horizontal line', no_target)
+    self.assertNotIn('cooldown', no_target.lower())
 
 
 if __name__ == '__main__':

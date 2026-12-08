@@ -134,6 +134,13 @@ def date_range(start, end) -> str:
   )
 
 
+def short_date(value: datetime.date, *, include_year: bool = False) -> str:
+  """Formats a date like `'Apr 1'`, or `'Apr 1, 2020'` when `include_year`."""
+  if include_year:
+    return f'{value:%b} {value.day}, {value.year}'
+  return f'{value:%b} {value.day}'
+
+
 def treatment_label(
     cell: str, experiment_type: api.ExperimentType, multi_cell: bool
 ) -> str:
@@ -204,6 +211,52 @@ def threshold_number(value: float, threshold: float, digits: int = 2) -> str:
   ):
     digits += 1
   return format_number(value, digits)
+
+
+# Digits past which a float carries no more precision.
+_MAX_FLOAT_DIGITS = 17
+
+
+def icpd_digits(value: float, *, min_digits: int = 3) -> int:
+  """Picks decimal digits so small non-zero iCPD values do not round to zero."""
+  magnitude = abs(value)
+  if (
+      not math.isfinite(magnitude)
+      or magnitude == 0
+      or magnitude >= 10.0 ** (-min_digits)
+  ):
+    return min_digits
+  return max(min_digits, min(6, -math.floor(math.log10(magnitude))))
+
+
+def icpd_pair_digits(
+    value: float, target: float, *, meets_target: bool
+) -> tuple[int, int]:
+  """Returns `(value_digits, target_digits)` for an iCPD next to its target.
+
+  Both start from `icpd_digits`. When `value` misses `target`, digits are added
+  until the rounded value prints strictly below the rounded target, so a miss
+  never reads as a tie. Only float precision caps this, because
+  `meets_target` uses a much finer tolerance than a fixed digit count.
+
+  Args:
+    value: Finite cumulative iCPD (or iROAS).
+    target: Finite positive target on the same scale.
+    meets_target: Whether `value` meets `target`.
+  """
+  target_digits = icpd_digits(target)
+  value_digits = icpd_digits(value, min_digits=target_digits)
+  while (
+      not meets_target
+      and value_digits < _MAX_FLOAT_DIGITS
+      and round(value, value_digits) >= round(target, target_digits)
+  ):
+    if round(value, value_digits) >= target:
+      value_digits += 1
+    else:
+      target_digits += 1
+      value_digits = max(value_digits, target_digits)
+  return value_digits, target_digits
 
 
 def chance_text(chance: Optional[float]) -> str:
@@ -866,6 +919,21 @@ _CI_LINE = '{level:.0%} CI: {lower} – {upper}'
 _MAX_ISSUE_GEO_NAMES = 5
 _STATUS_ICONS = types.MappingProxyType({True: '✓', False: '⚠', None: ''})
 SPEND_PACING_TITLE = 'How did spend behave during the test?'
+CUMULATIVE_TITLE = 'Cumulative effect'
+
+
+def cumulative_lift_title(is_interim: bool) -> str:
+  """Returns the question title for the cumulative lift chart."""
+  if is_interim:
+    return 'Is the result conclusive yet?'
+  return 'Is the result conclusive?'
+
+
+def cumulative_efficiency_title(has_target: bool) -> str:
+  """Returns the question title for the cumulative efficiency chart."""
+  if has_target:
+    return 'Is efficiency on target?'
+  return 'How has efficiency evolved?'
 
 
 def fit_title(experiment_type: api.ExperimentType) -> str:
@@ -1167,3 +1235,179 @@ class AnalysisText:
     return (
         f'{prefix}Treatment spend {move} {comparison} while the campaign ran.'
     )
+
+  @property
+  def per_spend_unit(self) -> str:
+    """Plain-language spend denominator (`'per $1'` or `'per unit spend'`)."""
+    if self.currency_symbol:
+      return f'per {self.currency_symbol}1'
+    return 'per unit spend'
+
+  def target_icpd_label(
+      self, target_cpic: float, *, digits: Optional[int] = None
+  ) -> str:
+    """Returns the target reference-line label on the cumulative iCPD chart.
+
+    Args:
+      target_cpic: Finite positive target iCPA (or `1 / target iROAS`).
+      digits: Decimal digits for the target iCPD. Defaults to `icpd_digits`;
+        pass the takeaway's target digits from `icpd_pair_digits` so the line
+        and the takeaway show the same number.
+    """
+    target_icpd = 1.0 / target_cpic
+    if digits is None:
+      digits = icpd_digits(target_icpd)
+    icpd_text = format_number(target_icpd, digits)
+    if self.response_is_value:
+      return f'Target iROAS = {icpd_text}'
+    cpic_text = format_money(
+        target_cpic,
+        self.currency_symbol,
+        icpd_digits(target_cpic, min_digits=2),
+    )
+    return f'Target iCPA {cpic_text} = {icpd_text} {self.per_spend_unit}'
+
+  def cumulative_lift_guide(self, cooldown: bool) -> str:
+    """Returns the reading guide for the cumulative lift chart."""
+    guide = (
+        f'Purple: running total of incremental {self.kpi} from the start of'
+        ' the test, with its confidence band. Once the entire band stays clear'
+        ' of zero, the cumulative effect is statistically significant.'
+    )
+    if cooldown:
+      units = self._plural_unit(2)
+      guide += (
+          f' Shaded {units} after the test are the cooldown, still included in'
+          ' the running total.'
+      )
+    return guide
+
+  def cumulative_lift_takeaway(
+      self,
+      *,
+      final_date: datetime.date,
+      final_lift: float,
+      direction: Optional[int],
+      conclusive_since: Optional[datetime.date] = None,
+      include_year: bool = False,
+      is_interim: bool = False,
+  ) -> str:
+    """Returns the takeaway sentence under the cumulative lift chart.
+
+    Args:
+      final_date: Last analysed date in the window.
+      final_lift: Cumulative incremental KPI at `final_date`.
+      direction: Side of zero of the final confidence band: `1` above, `-1`
+        below, `0` including zero, or `None` when the band is unavailable.
+      conclusive_since: Start of the trailing run where the band stayed on the
+        `direction` side of zero. Defaults to `final_date`.
+      include_year: Whether dates show the year (windows crossing a new year).
+      is_interim: Whether the test is still running, so a band that includes
+        zero may still clear it.
+    """
+    end = short_date(final_date, include_year=include_year)
+    if direction in (1, -1):
+      since = short_date(
+          final_date if conclusive_since is None else conclusive_since,
+          include_year=include_year,
+      )
+      side, verdict = (
+          ('above', 'conclusive')
+          if direction == 1
+          else ('below', 'conclusively negative')
+      )
+      return (
+          f'The band has stayed {side} zero since {since}: the cumulative'
+          f' effect is {verdict}.'
+      )
+    if direction == 0 and is_interim:
+      return (
+          f'The band still includes zero on {end}: the cumulative effect is not'
+          ' yet conclusive.'
+      )
+    if direction == 0:
+      return (
+          f'The band includes zero on {end}: the cumulative effect is'
+          ' inconclusive.'
+      )
+    return (
+        f'By {end}, cumulative incremental {self.kpi} reached'
+        f' {self.lift(final_lift)}.'
+    )
+
+  def cumulative_efficiency_guide(
+      self, *, has_target: bool, cooldown: bool
+  ) -> str:
+    """Returns the reading guide for the cumulative efficiency chart."""
+    per_unit = self.per_spend_unit
+    if self.response_is_value:
+      guide = (
+          f'Purple: cumulative incremental {self.kpi} {per_unit} (iROAS) over'
+          ' time, with its confidence band. Higher is more efficient.'
+      )
+      if has_target:
+        guide += ' The dashed horizontal line shows your target iROAS.'
+    else:
+      guide = (
+          f'Purple: cumulative incremental {self.kpi} {per_unit} (iCPD) over'
+          ' time, with its confidence band. Higher is more efficient because'
+          ' iCPA = 1 ÷ iCPD.'
+      )
+      if has_target:
+        guide += (
+            ' The dashed horizontal line shows the iCPD implied by your target'
+            ' iCPA.'
+        )
+    if cooldown:
+      units = self._plural_unit(2)
+      guide += (
+          f' Shaded {units} after the test are the cooldown, still included in'
+          ' the cumulative estimate.'
+      )
+    return guide
+
+  def cumulative_efficiency_takeaway(
+      self,
+      final_icpd: float,
+      *,
+      target_icpd: Optional[float] = None,
+      meets_target: Optional[bool] = None,
+  ) -> str:
+    """Returns the takeaway sentence under the cumulative efficiency chart.
+
+    iROAS is already a return per unit of spend, so it is shown without the
+    `per_spend_unit` denominator that iCPD needs.
+
+    Args:
+      final_icpd: Finite cumulative iCPD (or iROAS) at the end of the window.
+      target_icpd: Target on the same scale (`1 / target_cpic`), if set.
+      meets_target: Whether `final_icpd` meets `target_icpd`. Set together with
+        `target_icpd`, as in `report_data.CumulativeEfficiencySummary`.
+    """
+    if self.response_is_value:
+      metric, unit = 'Cumulative iROAS', ''
+    else:
+      metric, unit = 'Cumulative iCPD', f' {self.per_spend_unit}'
+    if target_icpd is not None and meets_target is not None:
+      value_digits, target_digits = icpd_pair_digits(
+          final_icpd, target_icpd, meets_target=meets_target
+      )
+      value = format_number(final_icpd, value_digits)
+      target = format_number(target_icpd, target_digits)
+      comparison = 'at or above' if meets_target else 'below'
+      if self.response_is_value:
+        return f'{metric} is {value}, {comparison} your {target} target iROAS.'
+      return (
+          f'{metric} is {value}{unit}, {comparison} the {target} that your'
+          ' target iCPA implies.'
+      )
+    value = format_number(final_icpd, icpd_digits(final_icpd))
+    implied_icpa = 1.0 / final_icpd if final_icpd > 0 else math.inf
+    if not self.response_is_value and math.isfinite(implied_icpa):
+      icpa = format_money(
+          implied_icpa,
+          self.currency_symbol,
+          icpd_digits(implied_icpa, min_digits=2),
+      )
+      return f'{metric} is {value}{unit} (implied iCPA: {icpa}).'
+    return f'{metric} is {value}{unit}.'
