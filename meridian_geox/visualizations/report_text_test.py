@@ -328,5 +328,243 @@ class DesignTextTest(parameterized.TestCase):
     self.assertEqual(report_text.change_percent(-0.5, signed=True), '-50%')
 
 
+class DesignCardCopyTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('high', 0.8, 'high'),
+      ('just_below_high', 0.7999, 'medium'),
+      ('medium_lower_bound', 0.5, 'medium'),
+      ('just_below_medium', 0.4999, 'low'),
+  )
+  def test_chance_tier(self, chance, expected):
+    self.assertEqual(report_text.chance_tier(chance), expected)
+
+  @parameterized.named_parameters(
+      ('nan', float('nan')),
+      ('inf', float('inf')),
+      ('neg_inf', float('-inf')),
+  )
+  def test_chance_tier_rejects_non_finite(self, chance):
+    with self.assertRaisesRegex(ValueError, 'chance must be finite'):
+      report_text.chance_tier(chance)
+
+  @parameterized.named_parameters(
+      ('daily_plural', 30, False, '30 days'),
+      ('daily_singular', 1, False, '1 day'),
+      ('weekly_plural', 28, True, '4 weeks'),
+      ('weekly_singular', 7, True, '1 week'),
+  )
+  def test_duration_label(self, days, is_weekly, expected):
+    self.assertEqual(
+        report_text.duration_label(days, is_weekly=is_weekly), expected
+    )
+
+  @parameterized.named_parameters(
+      ('holdback', api.ExperimentType.HOLDBACK, 'Campaign spend', 'Holdback:'),
+      ('go_dark', api.ExperimentType.GO_DARK, 'Paused spend', 'Go-dark:'),
+      ('heavy_up', api.ExperimentType.HEAVY_UP, 'Extra spend', 'Heavy-up:'),
+      ('multi_cell', None, 'Incremental spend', 'Multi-cell:'),
+  )
+  def test_spend_definition(self, exp_type, expected_title, expected_prefix):
+    title, body = report_text.spend_definition(exp_type)
+    self.assertEqual(title, expected_title)
+    self.assertStartsWith(body, expected_prefix)
+
+  def test_method_summary(self):
+    self.assertEqual(
+        report_text.method_summary(
+            api.Methodology.TBR, api.GeoAssignmentRule.STRATIFIED_SAMPLING
+        ),
+        'TBR · Stratified sampling',
+    )
+
+  def test_schedule_takeaway_dated_and_undated(self):
+    pretest = (datetime.date(2020, 1, 1), datetime.date(2020, 3, 31))
+    dated = report_text.schedule_takeaway(
+        duration_days=30,
+        ramp_days=5,
+        cooldown_days=7,
+        pretest=pretest,
+        start=datetime.date(2020, 4, 1),
+    )
+    self.assertEqual(
+        dated,
+        '\n'.join([
+            'Ramp-up: Wed, Apr 1 – Sun, Apr 5, 2020 (5 days)',
+            'Main test: Mon, Apr 6 – Thu, Apr 30, 2020 (25 days)',
+            'Cooldown: Fri, May 1 – Thu, May 7, 2020 (7 days)',
+            'Pretest data: Jan 1 – Mar 31, 2020',
+        ]),
+    )
+
+    cross_year = report_text.schedule_takeaway(
+        duration_days=30,
+        start=datetime.date(2021, 12, 20),
+    )
+    self.assertEqual(
+        cross_year,
+        'Test: Mon, Dec 20, 2021 – Tue, Jan 18, 2022 (30 days)',
+    )
+
+    undated = report_text.schedule_takeaway(
+        duration_days=28,
+        cooldown_days=7,
+        pretest=pretest,
+        is_weekly=True,
+    )
+    self.assertIn('Test: 4 weeks; cooldown: 7 days.', undated)
+    self.assertIn('Pass test_start to plot the dated launch calendar.', undated)
+
+  def test_goals_chip_value_and_national_budget_note(self):
+    self.assertEqual(
+        report_text.goals_chip_value(
+            target_mde=0.025,
+            target_budget=12_000.0,
+            target_cpic=1.0,
+            currency_symbol='$',
+        ),
+        'MDE ≤ 2.5%, budget ≤ $12.0k, target iCPA $1.00',
+    )
+    self.assertEqual(
+        report_text.goals_chip_value(
+            target_mde=None, target_budget=None, target_cpic=None
+        ),
+        '',
+    )
+    note = report_text.national_budget_note(12_000.0, 3_600.0, 0.3, 0.26, '$')
+    self.assertIn('$12.0k were a national budget', note)
+    self.assertIn('$3.6k would run in the treatment geos (30%', note)
+    self.assertIn('26% chance of a conclusive result', note)
+
+  def test_overview_and_launch_plan_steps(self):
+    p1, p2 = report_text.how_test_isolates(54, 149, 0.3, 30)
+    self.assertIn('54 regions, 30% of baseline volume', p1)
+    self.assertIn('over the 30-day test window', p2)
+
+    no_share_p1, no_share_p2 = report_text.how_test_isolates(1, 1, None, 0)
+    self.assertIn('(1 region) and control (1 region)', no_share_p1)
+    self.assertIn('during the test window', no_share_p2)
+
+    nan_share_p1, weekly_p2 = report_text.how_test_isolates(
+        2, 4, float('nan'), 28, is_weekly=True
+    )
+    self.assertIn('(2 regions) and control (4 regions)', nan_share_p1)
+    self.assertNotIn('n/a', nan_share_p1)
+    self.assertIn('over the 4-week test window', weekly_p2)
+
+    steps = report_text.launch_plan_steps(
+        cell_actions=[
+            (
+                'Treatment 1 · ads paused',
+                api.ExperimentType.GO_DARK,
+                10,
+                -5000.0,
+                -1.0,
+            ),
+            (
+                'Treatment 2 · spend increased',
+                api.ExperimentType.HEAVY_UP,
+                10,
+                4000.0,
+                0.5,
+            ),
+            (
+                'Treatment 3 · campaign on',
+                api.ExperimentType.HOLDBACK,
+                10,
+                6000.0,
+                None,
+            ),
+        ],
+        n_control=20,
+        duration_days=30,
+        ramp_days=5,
+        cooldown_days=7,
+        start=datetime.date(2020, 4, 1),
+        chance=0.6,
+        currency_symbol='€',
+    )
+    self.assertLen(steps, 6)
+    self.assertIn('Treatment 1: Pause campaign spend', steps[0])
+    self.assertIn('Treatment 2: Increase campaign spend', steps[1])
+    self.assertIn(
+        'Treatment 3: Deliver the campaign in the 10 treatment regions',
+        steps[2],
+    )
+    self.assertNotIn('only', steps[2])
+    self.assertIn(
+        '30 days, including a 5-day ramp-up to Sun, Apr 5, 2020', steps[3]
+    )
+    self.assertIn('followed by a 7-day cooldown to Thu, May 7, 2020', steps[3])
+    self.assertIn('Hold the regional split steady', steps[3])
+    self.assertIn(
+        'return all regions to business-as-usual for the cooldown', steps[3]
+    )
+    self.assertIn('relaxing your statistical thresholds', steps[4])
+    self.assertIn('review the post-test analysis readout', steps[5])
+
+    undated = report_text.launch_plan_steps(
+        cell_actions=[
+            ('Treatment', api.ExperimentType.HOLDBACK, 6, 12_000.0, None)
+        ],
+        n_control=14,
+        duration_days=28,
+        ramp_days=4,
+        cooldown_days=7,
+        chance=0.8,
+        currency_symbol='$',
+        is_weekly=True,
+    )
+    self.assertLen(undated, 3)
+    self.assertIn(
+        'Deliver the campaign only in the 6 treatment regions (about $12.0k'
+        ' planned spend) and hold back the 14 control regions.',
+        undated[0],
+    )
+    self.assertIn(
+        'Run the 4-week test window, including a 4-day ramp-up, followed by a'
+        ' 7-day cooldown.',
+        undated[1],
+    )
+    self.assertIn('review the post-test analysis readout', undated[2])
+
+    plain = report_text.launch_plan_steps(
+        cell_actions=[
+            (
+                'Treatment 1 · ads paused',
+                api.ExperimentType.GO_DARK,
+                5,
+                -3_000.0,
+                None,
+            ),
+            (
+                'Treatment 2 · spend increased',
+                api.ExperimentType.HEAVY_UP,
+                5,
+                2_000.0,
+                None,
+            ),
+        ],
+        n_control=10,
+        duration_days=14,
+        start=datetime.date(2020, 4, 1),
+    )
+    self.assertNotIn('of BAU', plain[0])
+    self.assertNotIn(' by ', plain[1])
+    self.assertNotIn('ramp-up', plain[2])
+    self.assertNotIn('cooldown', plain[2])
+
+    no_duration = report_text.launch_plan_steps(
+        cell_actions=[
+            ('Treatment', api.ExperimentType.HOLDBACK, 1, 5_000.0, None)
+        ],
+        n_control=1,
+        duration_days=0,
+        start=datetime.date(2020, 4, 1),
+    )
+    self.assertStartsWith(no_duration[1], 'Run the test window. Hold')
+    self.assertNotIn('cooldown', no_duration[1])
+
+
 if __name__ == '__main__':
   absltest.main()

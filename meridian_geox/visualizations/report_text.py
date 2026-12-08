@@ -89,6 +89,7 @@ def spend_terms(experiment_type: Optional[api.ExperimentType]) -> SpendTerms:
 # Public GeoX documentation linked from the reports.
 _DOCS = 'https://developers.google.com/meridian/geox'
 DOCS_INTRO_TO_DESIGN = f'{_DOCS}/intro-to-design'
+DOCS_EXPERIMENT_TYPES = f'{_DOCS}/types-of-experiments'
 
 CHANCE_LEGEND = 'High ≥ 80% · Medium 50–80% · Low < 50%'
 
@@ -515,3 +516,337 @@ MDE_SPEND_FORMULA = '= {} incremental conversions (MDE) × {} iCPA'
 RECOMMENDED_SUBTITLE = (
     'Which design to run, why, and whether it meets your goals.'
 )
+RECOMMENDED_TITLE = 'Recommended design'
+DESIGN_REPORT_TITLE = 'GeoX experiment design'
+CHANCE_TILE_TITLE = 'Feasibility'
+CALENDAR_TITLE = 'When does the test run?'
+CHANCE_HELP = (
+    'Chance that the test returns a statistically significant result if your'
+    ' goals hold, i.e. its power at the effect your goals imply. Assumes'
+    ' conversions respond linearly to spend. Anchor the target iCPA (cost per'
+    ' incremental conversion) to evidence: your historical iCPA, prior lift'
+    ' tests (GeoX or Conversion Lift) or a marketing mix model (MMM), not an'
+    ' aspirational goal. A lower iCPA makes the same spend look more powerful'
+    ' on paper only.'
+)
+MDE_HELP = (
+    'Smallest relative change in treatment-geo conversions that the design'
+    ' detects at the configured power and alpha.'
+)
+FIT_HELP = (
+    'Out-of-sample R² of the counterfactual on held-out pretest periods: how'
+    ' closely control geos predict treatment-geo conversions. The design search'
+    ' drops candidates below the minimum.'
+)
+AA_HELP = (
+    'A placebo (AA) test on the last pretest periods, when nothing changed: it'
+    ' compares treatment and control geos as if the test had run. A high'
+    ' p-value is good, since it means no pre-existing difference was found.'
+    ' The design search drops candidates that fail it.'
+)
+SPLIT_HELP = (
+    'Number of geos per group. The treatment share of pretest conversions'
+    ' includes all design geos (treatment, control, and excluded).'
+)
+NON_RECOMMENDED_PREFIX = (
+    'You selected this option in the comparison below; the recommended design'
+    ' is Option 1.'
+)
+CALENDAR_READING_GUIDE = (
+    'One calendar per month; weeks start on Monday. Yellow at the start:'
+    ' ramp-up days at the beginning of the test while delivery stabilizes.'
+    ' Blue: main test days, when treatment geos change the campaign while'
+    ' control geos keep business as usual. Yellow at the end: cooldown days,'
+    ' when every geo is back to business as usual while conversions caused'
+    ' during the test are still counted. Hover a day for its date and phase.'
+)
+
+_SPEND_DEFINITIONS = types.MappingProxyType({
+    api.ExperimentType.HOLDBACK: (
+        'Holdback: new campaign spend in the treatment geos during the test,'
+        ' while ads stay off in control geos. The minimum is the spend that'
+        ' buys the minimum detectable effect at your expected cost per'
+        ' incremental conversion (MDE × iCPA).'
+    ),
+    api.ExperimentType.GO_DARK: (
+        'Go-dark: business-as-usual (BAU) spend you stop in the treatment geos'
+        ' during the test, i.e. their BAU spend × the share paused (100% for a'
+        ' full go-dark). It is spend held back, not new budget.'
+    ),
+    api.ExperimentType.HEAVY_UP: (
+        'Heavy-up: extra spend added on top of business-as-usual (BAU) spend in'
+        ' the treatment geos during the test, i.e. their BAU spend × the'
+        ' planned increase. It is incremental spend, not your total campaign'
+        ' budget.'
+    ),
+    None: (
+        'Multi-cell: the size of the spend change summed over cells (campaign'
+        ' spend for holdback cells, extra spend for heavy-up cells and paused'
+        ' spend for go-dark cells).'
+    ),
+})
+
+
+def _plural(count: int, singular: str) -> str:
+  return f'{count} {singular}' if count == 1 else f'{count} {singular}s'
+
+
+def spend_definition(
+    experiment_type: Optional[api.ExperimentType],
+) -> tuple[str, str]:
+  """Returns `(title, explanation)` defining spend for an experiment type."""
+  return spend_terms(experiment_type).label, _SPEND_DEFINITIONS[experiment_type]
+
+
+def chance_tier(chance: float) -> str:
+  """Returns `'high'`, `'medium'`, or `'low'` for a probability in `[0, 1]`."""
+  if not math.isfinite(chance):
+    raise ValueError(f'chance must be finite, got {chance}.')
+  if chance >= 0.8:
+    return 'high'
+  if chance >= 0.5:
+    return 'medium'
+  return 'low'
+
+
+def duration_label(days: int, is_weekly: bool = False) -> str:
+  """Formats an experiment duration as weeks (when weekly) or days."""
+  if is_weekly and days > 0 and days % 7 == 0:
+    return _plural(days // 7, 'week')
+  return _plural(days, 'day')
+
+
+def _duration_modifier(days: int, is_weekly: bool = False) -> str:
+  """Formats a duration as a modifier, e.g. `'30-day'`, `'4-week'`."""
+  return (
+      duration_label(days, is_weekly=is_weekly).rstrip('s').replace(' ', '-')
+  )
+
+
+def day_date(value: datetime.date) -> str:
+  """Formats a date with weekday, e.g. `'Wed, Apr 1, 2020'`."""
+  return f'{value:%a}, {value:%b} {value.day}, {value:%Y}'
+
+
+def _day_range(start: datetime.date, end: datetime.date) -> str:
+  """Formats a weekday date range, omitting the first year when shared."""
+  if start.year == end.year:
+    return f'{start:%a}, {start:%b} {start.day} – {day_date(end)}'
+  return f'{day_date(start)} – {day_date(end)}'
+
+
+def method_summary(
+    methodology: api.Methodology, assignment_rule: api.GeoAssignmentRule
+) -> str:
+  """Formats methodology and geo assignment rule for a header chip."""
+  rule = assignment_rule.name.replace('_', ' ').capitalize()
+  return f'{methodology.name} · {rule}'
+
+
+def schedule_takeaway(
+    *,
+    duration_days: int,
+    ramp_days: int = 0,
+    cooldown_days: int = 0,
+    pretest: Optional[tuple[datetime.date, datetime.date]] = None,
+    start: Optional[datetime.date] = None,
+    is_weekly: bool = False,
+) -> str:
+  """Formats the test schedule summary shown under or instead of a calendar."""
+  parts: list[str] = []
+  test_label = 'main test' if ramp_days > 0 else 'test'
+  for name, offset, length, weekly in (
+      ('ramp-up', 0, ramp_days, False),
+      (test_label, ramp_days, duration_days - ramp_days, is_weekly),
+      ('cooldown', duration_days, cooldown_days, False),
+  ):
+    if length <= 0:
+      continue
+    dur = duration_label(length, is_weekly=weekly)
+    if start is not None:
+      phase_start = start + datetime.timedelta(days=offset)
+      phase_end = phase_start + datetime.timedelta(days=length - 1)
+      parts.append(
+          f'{name[0].upper()}{name[1:]}:'
+          f' {_day_range(phase_start, phase_end)} ({dur})'
+      )
+    else:
+      parts.append(f'{name}: {dur}')
+  if start is not None:
+    if pretest is not None:
+      parts.append(f'Pretest data: {date_range(*pretest)}')
+    return '\n'.join(parts)
+  sentences: list[str] = []
+  if parts:
+    joined = '; '.join(parts)
+    sentences.append(joined[0].upper() + joined[1:] + '.')
+  if pretest is not None:
+    sentences.append(f'Pretest data: {date_range(*pretest)}.')
+  sentences.append('Pass test_start to plot the dated launch calendar.')
+  return ' '.join(sentences)
+
+
+def goals_chip_value(
+    *,
+    target_mde: Optional[float],
+    target_budget: Optional[float],
+    target_cpic: Optional[float],
+    currency_symbol: str = '',
+) -> str:
+  """Formats active design goals for the header `Goals` chip."""
+  parts: list[str] = []
+  if target_mde is not None:
+    parts.append(f'MDE ≤ {format_percent(target_mde)}')
+  if target_budget is not None:
+    parts.append(f'budget ≤ {short_money(target_budget, currency_symbol)}')
+  if target_cpic is not None:
+    parts.append(
+        f'target iCPA {format_money(target_cpic, currency_symbol, 2)}'
+    )
+  return ', '.join(parts)
+
+
+def national_budget_note(
+    budget: float,
+    treatment_spend: float,
+    share: float,
+    chance: float,
+    currency_symbol: str = '',
+) -> str:
+  """Explains the power loss if a holdback budget goal is spent nationally."""
+  return (
+      'Enter the spend planned for the treatment geos only. If'
+      f' {short_money(budget, currency_symbol)} were a national budget, only'
+      f' about {short_money(treatment_spend, currency_symbol)} would run in'
+      f' the treatment geos ({format_percent(share, 0)} of conversions), for a'
+      f' {chance_text(chance)} chance of a conclusive result.'
+  )
+
+
+def how_test_isolates(
+    n_treatment: int,
+    n_control: int,
+    share: Optional[float],
+    duration_days: int,
+    *,
+    is_weekly: bool = False,
+) -> tuple[str, str]:
+  """Returns the two plain-language methodology overview paragraphs."""
+  share_text = (
+      f', {format_percent(share, 0)} of baseline volume'
+      if share is not None and math.isfinite(share)
+      else ''
+  )
+  para_1 = (
+      'This study divides your market into matched treatment'
+      f' ({_plural(n_treatment, "region")}{share_text}) and control'
+      f' ({_plural(n_control, "region")}) groups whose historical conversion'
+      ' trends move together.'
+  )
+  window_phrase = 'during the test window'
+  if duration_days > 0:
+    window_phrase = (
+        f'over the {_duration_modifier(duration_days, is_weekly=is_weekly)}'
+        ' test window'
+    )
+  para_2 = (
+      'Pre-test validation confirms that the control group closely tracks'
+      ' treatment regions with no pre-existing bias, so comparing the two'
+      f' groups {window_phrase} isolates true incremental lift from seasonality'
+      ' and market-wide shifts.'
+  )
+  return para_1, para_2
+
+
+def launch_plan_steps(
+    *,
+    cell_actions: Sequence[
+        tuple[str, api.ExperimentType, int, float, Optional[float]]
+    ],
+    n_control: int,
+    duration_days: int,
+    ramp_days: int = 0,
+    cooldown_days: int = 0,
+    start: Optional[datetime.date] = None,
+    chance: Optional[float] = None,
+    currency_symbol: str = '',
+    is_weekly: bool = False,
+) -> tuple[str, ...]:
+  """Returns numbered launch-plan steps for Card 1 executive overview."""
+  multi = len(cell_actions) > 1
+  ctrl_label = _plural(n_control, 'control region')
+  steps: list[str] = []
+  for label, experiment_type, n_geos, amount, planned_change in cell_actions:
+    trt_label = _plural(n_geos, 'treatment region')
+    money = short_money(abs(amount), currency_symbol)
+    pct = change_percent(planned_change)
+    if experiment_type == api.ExperimentType.GO_DARK:
+      pct_clause = f', {pct} of BAU' if pct else ''
+      action = (
+          f'Pause campaign spend in the {trt_label} (about {money}{pct_clause})'
+          f' while keeping normal spend in the {ctrl_label}.'
+      )
+    elif experiment_type == api.ExperimentType.HEAVY_UP:
+      pct_clause = f' by {pct}' if pct else ''
+      action = (
+          f'Increase campaign spend in the {trt_label}{pct_clause} (about'
+          f' +{money}) while keeping normal spend in the {ctrl_label}.'
+      )
+    else:
+      only = '' if multi else 'only '
+      action = (
+          f'Deliver the campaign {only}in the {trt_label} (about {money}'
+          f' planned spend) and hold back the {ctrl_label}.'
+      )
+    steps.append(f'{short_label(label)}: {action}' if multi else action)
+
+  dur_text = (
+      duration_label(duration_days, is_weekly=is_weekly)
+      if duration_days > 0
+      else ''
+  )
+  if start is not None and duration_days > 0:
+    test_end = start + datetime.timedelta(days=duration_days - 1)
+    ramp_text = ''
+    if ramp_days > 0:
+      ramp_end = day_date(start + datetime.timedelta(days=ramp_days - 1))
+      ramp_text = f', including a {ramp_days}-day ramp-up to {ramp_end}'
+    timing = (
+        f'Run the test from {day_date(start)} to {day_date(test_end)}'
+        f' ({dur_text}{ramp_text})'
+    )
+    if cooldown_days > 0:
+      cooldown_end = test_end + datetime.timedelta(days=cooldown_days)
+      timing += (
+          f', followed by a {cooldown_days}-day cooldown to'
+          f' {day_date(cooldown_end)}'
+      )
+  elif dur_text:
+    ramp_text = (
+        f', including a {ramp_days}-day ramp-up' if ramp_days > 0 else ''
+    )
+    modifier = _duration_modifier(duration_days, is_weekly=is_weekly)
+    timing = f'Run the {modifier} test window{ramp_text}'
+    if cooldown_days > 0:
+      timing += f', followed by a {cooldown_days}-day cooldown'
+  else:
+    timing = 'Run the test window'
+  timing += (
+      '. Hold the regional split steady without running other geo-specific'
+      ' promotions'
+  )
+  if cooldown_days > 0:
+    timing += ', then return all regions to business-as-usual for the cooldown'
+  steps.append(timing + '.')
+
+  if chance is not None and chance < 0.8:
+    steps.append(
+        'To increase the chance of a clear readout before launch, consider a'
+        ' larger spend change, a longer test window, or relaxing your'
+        ' statistical thresholds.'
+    )
+  steps.append(
+      'After the test window finishes, review the post-test analysis readout'
+      ' to confirm incremental conversions and efficiency.'
+  )
+  return tuple(steps)
