@@ -34,6 +34,9 @@ _PHASE_YELLOW = '#FDD663'
 _MONTH_WIDTH = 210
 _CELL_HEIGHT = 30
 _MAX_MONTHS_PER_ROW = 3
+_SENSITIVITY_WIDTH = 440
+_SENSITIVITY_HEIGHT = 230
+_HIGH_CONFIDENCE_FILL = '#E6F4EA'
 
 # Geos flagged by the data quality checks.
 _FLAGGED_COLOR = '#F29900'
@@ -1101,3 +1104,192 @@ def tradeoff_chart(
   if len(views) == 1:
     return plot
   return alt.vconcat(_view_toggle(views, selection), plot, spacing=16)
+
+
+def sensitivity_curve_chart(
+    curve: report_data.SensitivityCurve,
+) -> alt.LayerChart:
+  """Builds the Executive detection sensitivity curve for a candidate design.
+
+  Args:
+    curve: Precomputed `report_data.SensitivityCurve` over `[0, x_max]`.
+
+  Returns:
+    Layered Altair chart showing the high-confidence zone, sensitivity curve,
+    optional target MDE rule, and detectable lift marker.
+
+  Raises:
+    ValueError: If `curve` fields (`points`, `x_max`, `mde`, `target_power`)
+      are invalid or non-finite.
+  """
+  if (
+      not curve.points
+      or not (0 < curve.x_max < math.inf)
+      or not (0 < curve.mde <= curve.x_max)
+      or not (0 < curve.target_power < 1)
+      or any(
+          not (math.isfinite(lift) and math.isfinite(power))
+          for lift, power in curve.points
+      )
+  ):
+    raise ValueError(
+        'curve must have finite non-empty points, positive x_max, mde in'
+        ' (0, x_max], and target_power in (0, 1).'
+    )
+
+  curve_df = pd.DataFrame(
+      [{'lift': lift, 'power': power} for lift, power in curve.points]
+  )
+  powered_df = curve_df[curve_df['lift'] >= curve.mde]
+  power_pct = report_text.format_percent(curve.target_power, digits=0)
+  band_df = pd.DataFrame([{
+      'x0': 0.0,
+      'x1': curve.x_max,
+      'y0': curve.target_power,
+      'y1': 1.0,
+      'label': f'High-confidence zone (≥ {power_pct} chance)',
+  }])
+  power_rule_df = pd.DataFrame([{'power': curve.target_power}])
+  goal = (
+      curve.target_mde
+      if curve.target_mde is not None and 0 < curve.target_mde <= curve.x_max
+      else None
+  )
+  label_digits = report_text.sensitivity_pair_digits(
+      curve.mde, goal, meets_mde=curve.meets_mde
+  )
+  mde_label_text = report_text.format_percent(curve.mde, label_digits)
+  mde_df = pd.DataFrame([{
+      'lift': curve.mde,
+      'power': curve.target_power,
+      'label': f'Detectable lift: {mde_label_text}',
+  }])
+
+  x_format = '.2%' if curve.x_max < 0.01 else '.1%'
+  band_rect = (
+      alt.Chart(band_df)
+      .mark_rect(color=_HIGH_CONFIDENCE_FILL, opacity=0.85)
+      .encode(
+          x=alt.X(
+              'x0:Q',
+              title='True campaign lift (%)',
+              axis=alt.Axis(format=x_format),
+              scale=alt.Scale(domain=[0.0, curve.x_max], nice=False),
+          ),
+          x2='x1:Q',
+          y=charts.percent_y_axis('y0:Q', 'Chance of confirming lift'),
+          y2='y1:Q',
+      )
+  )
+  band_label = (
+      alt.Chart(band_df)
+      .mark_text(
+          align='left',
+          baseline='top',
+          color=charts.GREEN,
+          dx=8,
+          dy=6,
+          fontSize=11,
+          fontWeight=600,
+      )
+      .encode(x='x0:Q', y='y1:Q', text='label:N')
+  )
+  power_rule = charts.rule(
+      power_rule_df, color=charts.GREY_700, dash=(4, 4), y='power:Q'
+  )
+  powered_area = (
+      alt.Chart(powered_df)
+      .mark_area(color=charts.CI_COLOR, opacity=0.3, clip=True)
+      .encode(x='lift:Q', y='power:Q')
+  )
+  curve_line = (
+      alt.Chart(curve_df)
+      .mark_line(
+          color=charts.DARK_BLUE,
+          strokeWidth=2.8,
+          point='transparent',
+          clip=True,
+      )
+      .encode(
+          x='lift:Q',
+          y='power:Q',
+          tooltip=[
+              alt.Tooltip(
+                  'lift:Q', title='True campaign lift', format='.2%'
+              ),
+              alt.Tooltip(
+                  'power:Q', title='Chance of confirming lift', format='.0%'
+              ),
+          ],
+      )
+  )
+
+  layers: list[alt.Chart] = [
+      band_rect,
+      band_label,
+      power_rule,
+      powered_area,
+      curve_line,
+  ]
+  if goal is not None:
+    goal_df = pd.DataFrame([{
+        'lift': goal,
+        'y': 0.06,
+        'label': f'Goal ({report_text.format_percent(goal, label_digits)})',
+    }])
+    goal_rule = (
+        alt.Chart(goal_df)
+        .mark_rule(color=charts.GREEN, strokeDash=[5, 4], strokeWidth=1.6)
+        .encode(x='lift:Q')
+    )
+    goal_left = goal > 0.78 * curve.x_max
+    goal_label = (
+        alt.Chart(goal_df)
+        .mark_text(
+            align='right' if goal_left else 'left',
+            color=charts.GREEN,
+            dx=-5 if goal_left else 5,
+            fontSize=11,
+            fontWeight=600,
+        )
+        .encode(x='lift:Q', y='y:Q', text='label:N')
+    )
+    layers.extend((goal_rule, goal_label))
+
+  mde_dot = (
+      alt.Chart(mde_df)
+      .mark_circle(color=charts.DARK_BLUE, opacity=1.0, size=110)
+      .encode(
+          x='lift:Q',
+          y='power:Q',
+          tooltip=[
+              alt.Tooltip(
+                  'lift:Q',
+                  title='Detectable lift (MDE)',
+                  format=f'.{max(2, label_digits)}%',
+              ),
+              alt.Tooltip('power:Q', title='Target chance', format='.0%'),
+          ],
+      )
+  )
+  mde_left = curve.mde > 0.65 * curve.x_max or (
+      goal is not None
+      and curve.mde > 0.35 * curve.x_max
+      and 0 < goal - curve.mde < 0.25 * curve.x_max
+  )
+  mde_label = (
+      alt.Chart(mde_df)
+      .mark_text(
+          align='right' if mde_left else 'left',
+          color=charts.DARK_BLUE,
+          dx=-8 if mde_left else 8,
+          dy=-6 if mde_left and curve.target_power < 0.85 else 12,
+          fontSize=11,
+          fontWeight=600,
+      )
+      .encode(x='lift:Q', y='power:Q', text='label:N')
+  )
+  layers.extend((mde_dot, mde_label))
+  return alt.layer(*layers).properties(
+      width=_SENSITIVITY_WIDTH, height=_SENSITIVITY_HEIGHT
+  )
