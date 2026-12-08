@@ -1,0 +1,233 @@
+# Copyright 2026 The Meridian GeoX Authors.
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Tests for GeoX DesignSummarizer."""
+
+import dataclasses
+import datetime
+import json
+from typing import Any
+
+from absl.testing import absltest
+from meridian_geox import api
+from meridian_geox.visualizations import design_summarizer
+from meridian_geox.visualizations import maps
+from meridian_geox.visualizations import report_test_utils
+import pandas as pd
+
+
+def _us_map_config() -> tuple[maps.MapConfig, dict[str, str]]:
+  geos = report_test_utils.locations(4)
+  table = pd.DataFrame({
+      'location': [code[3:] for code in geos],
+      'geo_name': ['New York', 'Los Angeles', 'Chicago', 'San Francisco'],
+      'geometry_geojson': [
+          json.dumps({
+              'type': 'Polygon',
+              'coordinates': [[[x, y], [x + 1, y], [x + 1, y + 1], [x, y]]],
+          })
+          for x, y in (
+              (-74.0, 40.7),
+              (-118.2, 34.0),
+              (-87.6, 41.8),
+              (-122.4, 37.7),
+          )
+      ],
+  })
+  map_config, metadata = maps.map_config_from_table(
+      table, region_name='United States'
+  )
+  return map_config, dict(metadata)
+
+
+def _extract_chart_specs(html: str) -> dict[str, Any]:
+  marker = '<script type="application/json" id="geox-specs">'
+  return json.loads(html.split(marker)[1].split('</script>')[0])
+
+
+class DesignSummarizerTest(absltest.TestCase):
+
+  def test_summarize_holdback_renders_chips_card1_and_calendar(self):
+    map_config, metadata = _us_map_config()
+    design_set = report_test_utils.make_design_set(
+        n_candidates=3, target_budget=12_000.0
+    )
+    design_set = report_test_utils.with_metric(design_set, 'cell_1', 'r2', 0.85)
+    summarizer = design_summarizer.DesignSummarizer(
+        geo_metadata=metadata,
+        map_config=map_config,
+        currency_symbol='$',
+    )
+
+    html = summarizer.summarize(
+        design_set,
+        target_mde=0.025,
+        target_budget=12_000.0,
+        target_cpic=1.0,
+        test_start='2020-04-01',
+        ramp_days=5,
+        cooldown_days=7,
+    )
+
+    self.assertIn('<h1>GeoX experiment design</h1>', html)
+    self.assertIn('<span>Region:</span> United States (12 geos)', html)
+    self.assertIn('<span>Pretest:</span> Jan 1 – Mar 30, 2020', html)
+    self.assertIn('<span>Duration:</span> 30 days', html)
+    self.assertIn('<span>Type:</span> Holdback', html)
+    self.assertIn('<span>Method:</span> TBR · Stratified sampling', html)
+    self.assertIn(
+        '<span>Goals:</span> MDE ≤ 2.5%, budget ≤ $12.0k, target iCPA $1.00',
+        html,
+    )
+    self.assertIn('Option 1 (Recommended)', html)
+    self.assertIn('data-report-view="full_only"', html)
+    self.assertIn('data-report-view="executive_only"', html)
+
+    specs = _extract_chart_specs(html)
+    self.assertIn('calendar-chart', specs)
+
+  def test_summarize_multicell_weekly_without_test_start(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2,
+        types=[api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+        target_budget=None,
+    )
+    for design_id, design in design_set.designs.items():
+      config = design.design_config
+      assert config is not None
+      design_set.designs[design_id] = dataclasses.replace(
+          design,
+          design_config=dataclasses.replace(
+              config,
+              experiment_duration=datetime.timedelta(days=28),
+              time_granularity=api.TimeGranularity.WEEKLY,
+          ),
+      )
+
+    summarizer = design_summarizer.DesignSummarizer(currency_symbol='€')
+    html = summarizer.summarize(
+        design_set, target_mde=0.05, target_cpic=6.5, cooldown_days=7
+    )
+
+    self.assertIn('<span>Duration:</span> 4 weeks', html)
+    self.assertIn('<span>Cells:</span> 2', html)
+    self.assertIn(
+        '<span>Types:</span> Treatment 1 go dark, Treatment 2 heavy-up', html
+    )
+    self.assertIn('Incremental spend', html)
+    self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target iCPA €6.50', html)
+    self.assertEqual(_extract_chart_specs(html), {})
+
+  def test_summarize_default_goals_and_unscored_leading_design(self):
+    holdback_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    unscored_id, scored_id = list(holdback_set.designs)
+    holdback_set.designs[unscored_id] = dataclasses.replace(
+        holdback_set.designs[unscored_id],
+        constraints=api.Constraints(
+            budget_constraint={'cell_1': api.Budget(budget=50_000.0)}
+        ),
+    )
+    assert holdback_set.design_metrics is not None
+    holdback_set = dataclasses.replace(
+        holdback_set,
+        design_metrics=holdback_set.design_metrics[
+            holdback_set.design_metrics['design_id'] == scored_id
+        ],
+    )
+    summarizer = design_summarizer.DesignSummarizer(currency_symbol='$')
+    holdback_html = summarizer.summarize(holdback_set)
+    self.assertIn(
+        '<span>Goals:</span> budget ≤ $12.0k\n  </chip>', holdback_html
+    )
+    self.assertIn(f'var selected = "{scored_id}";', holdback_html)
+
+    go_dark_set = report_test_utils.make_design_set(
+        n_candidates=1, types=[api.ExperimentType.GO_DARK], target_budget=None
+    )
+    go_dark_html = summarizer.summarize(go_dark_set)
+    self.assertNotIn('<span>Goals:</span>', go_dark_html)
+
+  def test_summarize_reranked_candidate_drives_selection_and_chips(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    first_id, second_id = list(design_set.designs)
+    first = design_set.designs[first_id]
+    second = design_set.designs[second_id]
+    assert second.design_config is not None
+    first = dataclasses.replace(
+        first,
+        designs={
+            'cell_1': dataclasses.replace(
+                first.designs['cell_1'], budget=15_000.0
+            )
+        },
+    )
+    second = dataclasses.replace(
+        second,
+        constraints=api.Constraints(
+            budget_constraint={'cell_1': api.Budget(budget=50_000.0)}
+        ),
+        design_config=dataclasses.replace(
+            second.design_config,
+            experiment_duration=datetime.timedelta(days=45),
+        ),
+    )
+    # Put lower-ranked second_id first in designs while design_metrics keeps
+    # first_id first; first_id seeds the $12k goal and fails it, so second_id
+    # becomes the recommended candidate.
+    design_set = dataclasses.replace(
+        design_set, designs={second_id: second, first_id: first}
+    )
+
+    html = design_summarizer.DesignSummarizer(currency_symbol='$').summarize(
+        design_set
+    )
+    self.assertIn('<span>Goals:</span> budget ≤ $12.0k', html)
+    self.assertIn('<span>Duration:</span> 45 days', html)
+    self.assertIn(f'var selected = "{second_id}";', html)
+
+  def test_validation_errors(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    summarizer = design_summarizer.DesignSummarizer()
+    with self.assertRaisesRegex(ValueError, 'ramp_days'):
+      summarizer.summarize(design_set, ramp_days=-1)
+    with self.assertRaisesRegex(ValueError, 'cooldown_days'):
+      summarizer.summarize(design_set, cooldown_days=-1)
+    with self.assertRaisesRegex(ValueError, 'exceed experiment duration'):
+      summarizer.summarize(design_set, ramp_days=31)
+
+    no_config_set = report_test_utils.make_design_set(n_candidates=1)
+    first_id, first_design = report_test_utils.first_design(no_config_set)
+    no_config_set.designs[first_id] = dataclasses.replace(
+        first_design, design_config=None
+    )
+    with self.assertRaisesRegex(ValueError, 'design_config'):
+      summarizer.summarize(no_config_set, test_start='2020-04-01')
+
+    assert design_set.design_metrics is not None
+    for empty_set in (
+        dataclasses.replace(design_set, designs={}),
+        dataclasses.replace(
+            design_set, design_metrics=design_set.design_metrics[:0]
+        ),
+    ):
+      with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
+        summarizer.summarize(empty_set)
+
+
+if __name__ == '__main__':
+  absltest.main()
