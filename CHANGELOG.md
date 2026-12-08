@@ -26,7 +26,11 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 * Add native weekly data ingestion support via `TimeGranularity.WEEKLY` on
   `DesignConfig.time_granularity`, validating 7-day intervals and slicing
   design, analysis, and data quality windows by period counts.
-* Add `calibration_metrics` (`CalibrationMetrics`) to `AnalysisResult` with
+* Add `pointwise_difference_covariance` to `AnalysisResult.calibration_metrics`,
+  the placebo covariance of test-period pointwise differences across all cells
+  and dates, capturing within-cell autocorrelation and shared-control
+  cross-cell correlation.
+* Add `calibration_metrics` to `AnalysisResult` with
   `geo_spend` (`dict[str, GeoSpend]`): daily observed and counterfactual spend
   per treatment geo over the pre-test and test periods, with the test-period
   counterfactual predicted by a geo-level TBR on control spend.

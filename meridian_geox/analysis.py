@@ -576,13 +576,32 @@ def _get_analysis_summary(
   ):
     excluded_dates.update(quality_check_result.outlier_dates)
 
+  covariance = base.compute_pointwise_covariance(
+      t_placebos=[
+          r.signed_t_placebo_pointwise for r in methodology_results.values()
+      ],
+      scales=[r.t_placebo_scale for r in methodology_results.values()],
+      use_absolute_placebo_statistics=(
+          analysis_config.use_absolute_placebo_statistics
+      ),
+  )
+  covariance_index = pd.MultiIndex.from_product(
+      [list(methodology_results.keys()), test_dates], names=['cell', api.DATE]
+  )
+  pointwise_difference_covariance = pd.DataFrame(
+      np.array(covariance), index=covariance_index, columns=covariance_index
+  )
+
   return api.AnalysisResult(
       results=results,
       analysis_config=analysis_config,
       excluded_geos=excluded_geos,
       excluded_dates=excluded_dates,
       quality_check_result=quality_check_result,
-      calibration_metrics=api.CalibrationMetrics(geo_spend=geo_spend),
+      calibration_metrics=api.CalibrationMetrics(
+          geo_spend=geo_spend,
+          pointwise_difference_covariance=pointwise_difference_covariance,
+      ),
   )
 
 

@@ -1205,7 +1205,10 @@ class AnalysisTest(parameterized.TestCase):
         for cell in cell_names:
           row[f'spend_{cell}'] = val * 0.5
         data_rows.append(row)
-    return pd.DataFrame(data_rows)
+    data = pd.DataFrame(data_rows)
+    rng = np.random.default_rng(0)
+    data[api.CONVERSIONS] += rng.normal(0.0, 2.0, len(data))
+    return data
 
   def test_analyze_multicell(self):
     data = self._create_multicell_sample_data(n_days=15, n_geos=14)
@@ -1248,7 +1251,7 @@ class AnalysisTest(parameterized.TestCase):
     )
 
     config = api.AnalysisConfig(
-        n_placebo_candidates=10,
+        n_placebo_candidates=50,
         n_top_placebos=2,
         design=study_design,
         analysis_start_date=pd.Timestamp('2024-01-11'),
@@ -1270,6 +1273,21 @@ class AnalysisTest(parameterized.TestCase):
       self.assertLen(metrics.pointwise_difference, 15)
       self.assertLen(metrics.cumulative_lift, 5)
       self.assertIsNotNone(metrics.icpd)
+
+    assert result.calibration_metrics is not None
+    covariance = result.calibration_metrics.pointwise_difference_covariance
+    assert covariance is not None
+    self.assertEqual(covariance.shape, (10, 10))
+    self.assertEqual(covariance.index.names, ['cell', api.DATE])
+    pd.testing.assert_index_equal(covariance.index, covariance.columns)
+    np.testing.assert_allclose(covariance.values, covariance.values.T)
+    for cell in cell_names:
+      # The variance of the final cumulative lift is the sum of the cell's
+      # block.
+      lift_std = result.results[cell].lift.standard_deviation
+      self.assertGreater(lift_std, 0.0)
+      block = covariance.loc[cell, cell].values
+      np.testing.assert_allclose(block.sum(), lift_std**2, rtol=1e-3)
 
   def test_analyze_estimated_bau_spend_holdback(self):
     data = self._create_sample_data(n_days=20, n_geos=10, include_spend=True)

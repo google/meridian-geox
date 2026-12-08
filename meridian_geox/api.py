@@ -610,6 +610,13 @@ class CalibrationMetrics:
   geo_spend: dict[str, GeoSpend] | None = dataclasses.field(
       default=None, repr=False
   )
+  # Placebo covariance of the test-period pointwise differences across all
+  # cells and dates, indexed by (cell, date) on both axes. Captures the
+  # autocorrelation within a cell and the shared-control correlation across
+  # cells.
+  pointwise_difference_covariance: pd.DataFrame | None = dataclasses.field(
+      default=None, repr=False
+  )
 
 
 @dataclasses.dataclass

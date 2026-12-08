@@ -1029,6 +1029,34 @@ class BaseMethodologyTest(parameterized.TestCase):
         result.counterfactual_conversions_with_cis[4:, 2:], inf_cols
     )
 
+  @parameterized.named_parameters(
+      ('signed', False),
+      ('absolute', True),
+  )
+  def test_compute_pointwise_covariance(
+      self, use_absolute_placebo_statistics
+  ):
+    # 3 placebos, 2 days, 2 cells; cell 2 is the negation of cell 1.
+    t_cell_1 = jnp.array([[1.0, 0.0], [0.0, 2.0], [-1.0, 1.0]])
+    t_placebos = [t_cell_1, -t_cell_1]
+    scales = [2.0, 3.0]
+
+    covariance = base.compute_pointwise_covariance(
+        t_placebos, scales, use_absolute_placebo_statistics
+    )
+
+    effects = np.concatenate([2.0 * t_cell_1, -3.0 * t_cell_1], axis=1)
+    if not use_absolute_placebo_statistics:
+      effects -= effects.mean(axis=0)
+    expected = effects.T @ effects / 3.0
+    self.assertEqual(covariance.shape, (4, 4))
+    np.testing.assert_allclose(covariance, expected, rtol=5e-5, atol=5e-5)
+    np.testing.assert_allclose(covariance, covariance.T, rtol=5e-5, atol=5e-5)
+    # Cross-cell block is negatively proportional to the within-cell block.
+    np.testing.assert_allclose(
+        covariance[:2, 2:], -1.5 * covariance[:2, :2], rtol=5e-5, atol=5e-5
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

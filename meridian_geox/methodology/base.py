@@ -15,6 +15,7 @@
 """Base abstractions and result containers for GeoX methodologies."""
 
 import abc
+from collections.abc import Sequence
 import dataclasses
 import functools
 
@@ -117,6 +118,10 @@ class MethodologyAnalysisResult:
       CIs.
     pointwise_difference_with_cis: (T, 3) Pointwise difference and CIs.
     counterfactual_spend: (T,) Predicted counterfactual spend.
+    signed_t_placebo_pointwise: (J, T_test) Studentized placebo pointwise
+      effects, signed like the reported lift.
+    t_placebo_scale: Multiplier (n_treatment_geos * rmse) converting
+      studentized placebo effects to total conversion units.
   """
 
   lift: api.Estimate
@@ -131,6 +136,10 @@ class MethodologyAnalysisResult:
       default_factory=lambda: np.array([])
   )
   counterfactual_spend: np.ndarray | None = None
+  signed_t_placebo_pointwise: np.ndarray = dataclasses.field(
+      default_factory=lambda: np.array([])
+  )
+  t_placebo_scale: float = 0.0
 
 
 def compute_binary_group_mean(
@@ -694,7 +703,7 @@ class CounterfactualMethodology(abc.ABC):
         signed_total_pointwise_effect,
         total_pointwise_lower_cis,
         total_pointwise_upper_cis,
-        _,
+        signed_t_placebo_pointwise,
     ) = _compute_studentized_total_cis(
         geo_avg_effect=y_test - y_pred,
         rmse=rmse,
@@ -822,4 +831,37 @@ class CounterfactualMethodology(abc.ABC):
         ),
         pointwise_difference_with_cis=np.array(pointwise_difference_jax),
         counterfactual_spend=counterfactual_spend,
+        signed_t_placebo_pointwise=np.array(signed_t_placebo_pointwise),
+        t_placebo_scale=float(n_treatment_geos * rmse),
     )
+
+
+def compute_pointwise_covariance(
+    t_placebos: Sequence[jnp.ndarray | np.ndarray],
+    scales: Sequence[float],
+    use_absolute_placebo_statistics: bool = False,
+) -> jnp.ndarray:
+  """Computes the covariance of daily effects across cells and days.
+
+  The studentized placebo pointwise effects of all cells, which share placebo
+  assignments and control geos, are scaled to total conversion units and stacked
+  so that their placebo covariance captures both autocorrelation within a cell
+  and the shared-control correlation across cells. The diagonal equals the
+  squared pointwise standard errors. The matrix is rank-deficient when there are
+  fewer placebos than cells times days.
+
+  Args:
+    t_placebos: Per cell, (J, T) studentized placebo pointwise effects.
+    scales: Per cell, the multiplier to total conversion units.
+    use_absolute_placebo_statistics: If True, placebo effects are not centered,
+      consistent with `compute_se`.
+
+  Returns:
+    (K * T, K * T) Covariance matrix, indexed by cell-major (cell, day) pairs.
+  """
+  effects = jnp.concatenate(
+      [scale * t for t, scale in zip(t_placebos, scales)], axis=1
+  )
+  if not use_absolute_placebo_statistics:
+    effects = effects - jnp.mean(effects, axis=0, keepdims=True)
+  return effects.T @ effects / effects.shape[0]
