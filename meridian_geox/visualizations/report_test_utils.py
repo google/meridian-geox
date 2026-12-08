@@ -23,6 +23,7 @@ import dataclasses
 import datetime
 from typing import cast
 
+import jax.numpy as jnp
 from meridian_geox import api
 import numpy as np
 import pandas as pd
@@ -36,6 +37,15 @@ DMA_CODES = (
     '501', '803', '602', '807', '623', '504', '511', '506', '618', '539',
     '524', '753',
 )
+# Geos and dates of `make_quality_design` that trip the data quality findings.
+GAP_GEO = '200618'
+FLAGGED_GEO = '200539'
+EMPTY_GEO = '200524'
+USER_EXCLUDED_GEO = '200753'
+# The calendar week (starting on Monday) without conversions in `GAP_GEO`.
+GAP_WEEK_START = pd.Timestamp('2020-01-06')
+SPIKE_DATE = pd.Timestamp('2020-02-05')
+USER_EXCLUDED_DATE = pd.Timestamp('2020-02-20')
 
 
 def locations(n_geos: int) -> list[str]:
@@ -481,3 +491,83 @@ def make_analysis_inputs(
       spend_issue_geo=spend_issue_geo,
   )
   return result, data
+
+
+def _make_quality_data() -> pd.DataFrame:
+  """Returns daily pretest data with conversions, spend and quality problems.
+
+  Geo sizes fall with their position in `DMA_CODES` and weekends convert 20%
+  more. `FLAGGED_GEO` has spend but no conversions, `EMPTY_GEO` has neither,
+  `GAP_GEO` has no conversions in the week of `GAP_WEEK_START`, and every geo
+  converts 5 times more on `SPIKE_DATE`.
+  """
+  rng = np.random.default_rng(0)
+  gap_end = GAP_WEEK_START + pd.Timedelta(days=6)
+  rows = []
+  for i, geo in enumerate(locations(len(DMA_CODES))):
+    for date in pd.date_range(PRETEST_START, periods=PRETEST_DAYS):
+      conversions = 1_000.0 / (i + 1) * rng.normal(1.0, 0.05)
+      if date.dayofweek >= 5:
+        conversions *= 1.2
+      if date == SPIKE_DATE:
+        conversions *= 5.0
+      if geo in (FLAGGED_GEO, EMPTY_GEO) or (
+          geo == GAP_GEO and GAP_WEEK_START <= date <= gap_end
+      ):
+        conversions = 0.0
+      spend = 0.01 * conversions
+      if geo == FLAGGED_GEO:
+        spend = 5.0
+      rows.append({
+          api.DATE: date,
+          api.LOCATION: geo,
+          api.CONVERSIONS: conversions,
+          api.SPEND: spend,
+      })
+  return pd.DataFrame(rows)
+
+
+def make_quality_design(*, auto_exclude: bool = True) -> api.Design:
+  """Returns a design whose pretest data trips every data quality finding.
+
+  The data comes from `_make_quality_data`. The data quality checks flagged
+  `FLAGGED_GEO` and `SPIKE_DATE`, and the user excluded `USER_EXCLUDED_GEO`
+  and `USER_EXCLUDED_DATE`. The other geos get strata 1 to 4 in turn.
+
+  Args:
+    auto_exclude: Whether the design excluded the flagged geo and date.
+  """
+  geos = locations(len(DMA_CODES))
+  excluded_geos = {USER_EXCLUDED_GEO}
+  excluded_dates = {USER_EXCLUDED_DATE}
+  if auto_exclude:
+    excluded_geos.add(FLAGGED_GEO)
+    excluded_dates.add(SPIKE_DATE)
+  design = make_design(
+      [geo for geo in geos if geo not in excluded_geos],
+      {'cell_1': geos[:2]},
+      data=_make_quality_data(),
+  )
+  n_kept = len(geos) - len(excluded_geos)
+  return dataclasses.replace(
+      design,
+      excluded_geos=excluded_geos,
+      excluded_dates=excluded_dates,
+      constraints=dataclasses.replace(
+          cast(api.Constraints, design.constraints),
+          excluded_geos={USER_EXCLUDED_GEO},
+          excluded_dates={USER_EXCLUDED_DATE},
+      ),
+      quality_check_result=api.QualityCheckResult(
+          quality_check_config=api.QualityCheckConfig(
+              exclude_geos_no_response=auto_exclude,
+              exclude_outlier_dates=auto_exclude,
+          ),
+          quality_metrics=pd.DataFrame(
+              columns=['metric', 'value', 'message', 'threshold']
+          ),
+          outlier_geos={FLAGGED_GEO},
+          outlier_dates={SPIKE_DATE},
+      ),
+      geo_stratum_labels=jnp.arange(n_kept) % 4,
+  )

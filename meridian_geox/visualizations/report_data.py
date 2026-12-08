@@ -21,6 +21,7 @@ chart is drawn.
 
 from collections.abc import Collection, Mapping, Sequence
 import dataclasses
+import enum
 import math
 import re
 import types
@@ -29,6 +30,7 @@ from typing import Any
 from meridian_geox import api
 from meridian_geox import util
 from meridian_geox.visualizations import report_text
+import numpy as np
 import pandas as pd
 
 # Relative tolerance of the goal checks, so float noise never misses a goal.
@@ -1400,3 +1402,307 @@ def execution_checks(
       )
       for cell, label, experiment_type, planned in cell_specs
   ]
+
+
+# --------------------------------------------------------------------------
+# Pretest data quality.
+# --------------------------------------------------------------------------
+
+
+class GeoStatus(enum.Enum):
+  """Pretest data status of a geo."""
+
+  HAS_DATA = 'has_data'
+  FLAGGED = 'flagged'
+  NO_CONVERSIONS = 'no_conversions'
+  USER_EXCLUDED = 'user_excluded'
+
+
+@dataclasses.dataclass(frozen=True)
+class PretestQuality:
+  """Data quality findings of a design's pretest data.
+
+  The data quality checks run on the data left after the user's exclusions,
+  so flagged geos and dates never overlap user-excluded ones.
+
+  Attributes:
+    geos: Every geo of the pretest data, in location order.
+    flagged_geos: Geos with spend but no conversions, flagged by the data
+      quality checks.
+    empty_geos: Other geos without pretest conversions. The checks don't flag
+      them, so the report suggests excluding them.
+    user_excluded_geos: Geos that the design constraints exclude, as given, so
+      they can fall outside the data; re-running with them keeps the user's
+      settings.
+    flagged_dates: Dates whose total conversions are far from the pretest
+      trend, flagged by the data quality checks.
+    user_excluded_dates: Dates that the design constraints exclude, as given,
+      so they can fall outside the pretest; re-running with them keeps the
+      user's settings.
+    geos_auto_excluded: Whether the design excluded `flagged_geos`.
+    dates_auto_excluded: Whether the design excluded `flagged_dates`.
+  """
+
+  geos: tuple[str, ...]
+  flagged_geos: tuple[str, ...]
+  empty_geos: tuple[str, ...]
+  user_excluded_geos: tuple[str, ...]
+  flagged_dates: tuple[pd.Timestamp, ...]
+  user_excluded_dates: tuple[pd.Timestamp, ...]
+  geos_auto_excluded: bool
+  dates_auto_excluded: bool
+
+  def geo_status(self, location: str) -> GeoStatus:
+    """Returns the data status of a geo; user exclusions come first."""
+    if location in self.user_excluded_geos:
+      return GeoStatus.USER_EXCLUDED
+    if location in self.flagged_geos:
+      return GeoStatus.FLAGGED
+    if location in self.empty_geos:
+      return GeoStatus.NO_CONVERSIONS
+    return GeoStatus.HAS_DATA
+
+  @property
+  def has_suggestions(self) -> bool:
+    """Whether there are new geos or dates to suggest excluding."""
+    return bool(
+        self.empty_geos
+        or (self.flagged_geos and not self.geos_auto_excluded)
+        or (self.flagged_dates and not self.dates_auto_excluded)
+    )
+
+  def suggested_exclusions(
+      self,
+  ) -> tuple[tuple[str, ...], tuple[pd.Timestamp, ...]]:
+    """Geos and dates to exclude when re-running the design.
+
+    Keeps the user's exclusions and adds the empty geos, plus the flagged geos
+    and dates that the design did not exclude automatically.
+
+    Returns:
+      `(geos, dates)`, each sorted.
+    """
+    geos = {*self.user_excluded_geos, *self.empty_geos}
+    if not self.geos_auto_excluded:
+      geos.update(self.flagged_geos)
+    dates = set(self.user_excluded_dates)
+    if not self.dates_auto_excluded:
+      dates.update(self.flagged_dates)
+    return tuple(sorted(geos)), tuple(sorted(dates))
+
+
+def _pretest_source(
+    design: api.Design, data: pd.DataFrame | None
+) -> pd.DataFrame:
+  """Returns `data` or `design.data`; raises ValueError if neither is set."""
+  source = data if data is not None else design.data
+  if source is None:
+    raise ValueError('The design has no pretest data.')
+  return source
+
+
+def _without_geos(data: pd.DataFrame, geos: Collection[str]) -> pd.DataFrame:
+  """Returns the rows of `data` whose location is not in `geos`."""
+  return data[~data[api.LOCATION].astype(str).isin(list(geos))]
+
+
+def pretest_quality(
+    design: api.Design, data: pd.DataFrame | None = None
+) -> PretestQuality | None:
+  """Collects the data quality findings of a design's pretest data.
+
+  Reads the design's constraints and data quality check result; nothing is
+  checked again. Without constraints, the design's exclusions other than the
+  automatically excluded flags count as the user's.
+
+  Args:
+    design: The design.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    The findings, or None if there is no pretest data with dates, locations
+    and conversions.
+  """
+  source = data if data is not None else design.data
+  if (
+      source is None
+      or source.empty
+      or api.DATE not in source.columns
+      or api.LOCATION not in source.columns
+      or api.CONVERSIONS not in source.columns
+  ):
+    return None
+  geos = tuple(sorted(source[api.LOCATION].astype(str).unique()))
+  result = design.quality_check_result
+  config = result.quality_check_config if result is not None else None
+  geos_auto_excluded = config is not None and config.exclude_geos_no_response
+  dates_auto_excluded = config is not None and config.exclude_outlier_dates
+  raw_outlier_geos = {
+      str(geo) for geo in (result.outlier_geos if result else ())
+  }
+  outlier_geos = set(geos) & raw_outlier_geos
+  outlier_dates = {
+      pd.Timestamp(date) for date in (result.outlier_dates if result else ())
+  }
+  constraints = design.constraints
+  if constraints is not None:
+    user_geos = {str(geo) for geo in constraints.excluded_geos}
+    user_dates = {pd.Timestamp(date) for date in constraints.excluded_dates}
+  else:
+    # The design's exclusions that the checks didn't make are the user's.
+    user_geos = {str(geo) for geo in design.excluded_geos}
+    user_dates = {pd.Timestamp(date) for date in design.excluded_dates}
+    if geos_auto_excluded:
+      user_geos -= raw_outlier_geos
+    if dates_auto_excluded:
+      user_dates -= outlier_dates
+  # The checks run on the data left after the user's exclusions.
+  flagged_geos = outlier_geos - user_geos
+  flagged_dates = outlier_dates - user_dates
+  frame = _filter_excluded_dates(source, design.excluded_dates)
+  totals = frame.groupby(frame[api.LOCATION].astype(str))[
+      api.CONVERSIONS
+  ].sum()
+  empty_geos = tuple(
+      geo
+      for geo in geos
+      if totals.get(geo, 0.0) <= 0
+      and geo not in flagged_geos
+      and geo not in user_geos
+  )
+  return PretestQuality(
+      geos=geos,
+      flagged_geos=tuple(sorted(flagged_geos)),
+      empty_geos=empty_geos,
+      user_excluded_geos=tuple(sorted(user_geos)),
+      flagged_dates=tuple(sorted(flagged_dates)),
+      user_excluded_dates=tuple(sorted(user_dates)),
+      geos_auto_excluded=geos_auto_excluded,
+      dates_auto_excluded=dates_auto_excluded,
+  )
+
+
+def pretest_totals(
+    design: api.Design,
+    quality: PretestQuality,
+    data: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+  """Pretest totals per date over the geos that the quality checks saw.
+
+  User-excluded geos are left out, like in the data quality checks, but every
+  date is kept so that flagged and user-excluded dates can be marked.
+
+  Args:
+    design: The design.
+    quality: Findings of `pretest_quality` for the same design and data.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    One row per date, in date order, with `date`, `conversions` and `marked`
+    columns, plus `spend` (summed over the spend columns) if the data has
+    spend.
+
+  Raises:
+    ValueError: If there is no pretest data.
+  """
+  frame = _without_geos(
+      _pretest_source(design, data), quality.user_excluded_geos
+  )
+  spend = list(spend_columns(frame).values())
+  by_date = (
+      frame.groupby(pd.to_datetime(frame[api.DATE]))[[api.CONVERSIONS, *spend]]
+      .sum()
+      .sort_index()
+  )
+  totals = pd.DataFrame({
+      'date': by_date.index,
+      'conversions': by_date[api.CONVERSIONS].to_numpy(),
+  })
+  if spend:
+    totals['spend'] = by_date[spend].sum(axis=1).to_numpy()
+  totals['marked'] = totals['date'].isin(
+      {*quality.flagged_dates, *quality.user_excluded_dates}
+  )
+  return totals
+
+
+def _geo_strata(design: api.Design) -> Mapping[str, int]:
+  """Returns the 1-based stratum of each geo in stratified sampling.
+
+  `run_design` orders `geo_stratum_labels` by location over the geos it places
+  into control or treatment.
+
+  Args:
+    design: The design.
+
+  Returns:
+    `{location: stratum}`, or an empty mapping if the design has no strata or
+    its labels don't match its assigned geos.
+  """
+  if design.geo_stratum_labels is None:
+    return {}
+  assigned = {str(geo) for geo in design.control_geos}
+  for cell in design.designs.values():
+    assigned.update(str(geo) for geo in cell.treatment_geos)
+  geos = sorted(assigned)
+  labels = np.asarray(design.geo_stratum_labels).ravel()
+  if len(labels) != len(geos):
+    return {}
+  return types.MappingProxyType(
+      {geo: int(label) + 1 for geo, label in zip(geos, labels, strict=True)}
+  )
+
+
+def geo_quality_frame(
+    design: api.Design,
+    quality: PretestQuality,
+    data: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+  """Per-geo pretest statistics and data status, for the usable-data map.
+
+  Statistics leave out the dates that the design excluded, so a geo whose
+  rows all fall on those dates has a mean of 0, like its status says.
+
+  Args:
+    design: The design.
+    quality: Findings of `pretest_quality` for the same design and data.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    One row per geo of `quality.geos` with `location`, `status` (a
+    `GeoStatus`), `mean_conversions` (per date), `cv` (coefficient of
+    variation of the per-date conversions, NaN if the mean is 0 or fewer than
+    2 dates are kept) and `stratum` (None if unknown) columns.
+
+  Raises:
+    ValueError: If there is no pretest data.
+  """
+  frame = _filter_excluded_dates(
+      _pretest_source(design, data), design.excluded_dates
+  )
+  per_date = (
+      frame.assign(**{
+          api.DATE: pd.to_datetime(frame[api.DATE]),
+          api.LOCATION: frame[api.LOCATION].astype(str),
+      })
+      .pivot_table(
+          index=api.DATE,
+          columns=api.LOCATION,
+          values=api.CONVERSIONS,
+          aggfunc='sum',
+          fill_value=0.0,
+      )
+      .reindex(columns=list(quality.geos), fill_value=0.0)
+  )
+  # No rows are left when the design excluded every pretest date.
+  mean = per_date.mean().fillna(0.0)
+  strata = _geo_strata(design)
+  return pd.DataFrame({
+      api.LOCATION: list(quality.geos),
+      'status': [quality.geo_status(geo) for geo in quality.geos],
+      'mean_conversions': mean.to_numpy(),
+      'cv': (per_date.std() / mean.where(mean > 0)).to_numpy(),
+      'stratum': pd.Series(
+          [strata.get(geo) for geo in quality.geos], dtype=object
+      ),
+  })

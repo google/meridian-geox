@@ -1464,5 +1464,383 @@ class SpendPacingAndExecutionChecksTest(parameterized.TestCase):
     self.assertTrue(all(c.has_spend for c in upper_checks))
 
 
+_FLAGGED = report_test_utils.FLAGGED_GEO
+_EMPTY = report_test_utils.EMPTY_GEO
+_USER_GEO = report_test_utils.USER_EXCLUDED_GEO
+_GAP = report_test_utils.GAP_GEO
+_SPIKE = report_test_utils.SPIKE_DATE
+_USER_DATE = report_test_utils.USER_EXCLUDED_DATE
+
+
+def _quality(
+    design: api.Design, data: pd.DataFrame | None = None
+) -> report_data.PretestQuality:
+  return cast(
+      report_data.PretestQuality, report_data.pretest_quality(design, data)
+  )
+
+
+# A geo whose only row falls on a date that the design excluded.
+_EXCLUDED_DATE_GEO = '299999'
+
+
+def _with_geo_on_excluded_date(design: api.Design) -> api.Design:
+  """Adds one row of `_EXCLUDED_DATE_GEO` on the user-excluded date."""
+  data = cast(pd.DataFrame, design.data)
+  row = data[data['date'] == _USER_DATE].head(1)
+  return dataclasses.replace(
+      design, data=pd.concat([data, row.assign(location=_EXCLUDED_DATE_GEO)])
+  )
+
+
+class PretestQualityTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.design = report_test_utils.make_quality_design()
+    self.quality = _quality(self.design)
+
+  def test_findings_and_geo_statuses(self):
+    self.assertLen(self.quality.geos, len(report_test_utils.DMA_CODES))
+    self.assertEqual(self.quality.flagged_geos, (_FLAGGED,))
+    self.assertEqual(self.quality.empty_geos, (_EMPTY,))
+    self.assertEqual(self.quality.user_excluded_geos, (_USER_GEO,))
+    self.assertEqual(self.quality.flagged_dates, (_SPIKE,))
+    self.assertEqual(self.quality.user_excluded_dates, (_USER_DATE,))
+    self.assertTrue(self.quality.geos_auto_excluded)
+    self.assertTrue(self.quality.dates_auto_excluded)
+    self.assertEqual(
+        {
+            geo: self.quality.geo_status(geo)
+            for geo in (_FLAGGED, _EMPTY, _USER_GEO)
+        },
+        {
+            _FLAGGED: report_data.GeoStatus.FLAGGED,
+            _EMPTY: report_data.GeoStatus.NO_CONVERSIONS,
+            _USER_GEO: report_data.GeoStatus.USER_EXCLUDED,
+        },
+    )
+    self.assertEqual(
+        self.quality.geo_status(_GAP), report_data.GeoStatus.HAS_DATA
+    )
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='flags_excluded',
+          auto_exclude=True,
+          geos=(_EMPTY, _USER_GEO),
+          dates=(_USER_DATE,),
+      ),
+      dict(
+          testcase_name='flags_kept',
+          auto_exclude=False,
+          geos=(_EMPTY, _FLAGGED, _USER_GEO),
+          dates=(_SPIKE, _USER_DATE),
+      ),
+  )
+  def test_suggested_exclusions(self, auto_exclude, geos, dates):
+    quality = (
+        self.quality
+        if auto_exclude
+        else _quality(report_test_utils.make_quality_design(auto_exclude=False))
+    )
+    self.assertEqual(quality.suggested_exclusions(), (geos, dates))
+
+  def test_has_suggestions(self):
+    self.assertTrue(self.quality.has_suggestions)
+    auto_excluded_only = dataclasses.replace(self.quality, empty_geos=())
+    self.assertFalse(auto_excluded_only.has_suggestions)
+    self.assertTrue(
+        dataclasses.replace(
+            auto_excluded_only, geos_auto_excluded=False
+        ).has_suggestions
+    )
+    self.assertTrue(
+        dataclasses.replace(
+            auto_excluded_only, flagged_geos=(), dates_auto_excluded=False
+        ).has_suggestions
+    )
+
+  def test_without_quality_check_result(self):
+    design = dataclasses.replace(self.design, quality_check_result=None)
+    quality = _quality(design)
+
+    self.assertEmpty(quality.flagged_geos)
+    self.assertEmpty(quality.flagged_dates)
+    self.assertFalse(quality.geos_auto_excluded)
+    # Unflagged, the geo with spend but no conversions is suggested instead.
+    self.assertEqual(quality.empty_geos, (_EMPTY, _FLAGGED))
+
+  def test_flags_that_the_user_also_excluded(self):
+    constraints = cast(api.Constraints, self.design.constraints)
+    design = dataclasses.replace(
+        self.design,
+        constraints=dataclasses.replace(
+            constraints,
+            excluded_geos={*constraints.excluded_geos, _FLAGGED},
+            excluded_dates={*constraints.excluded_dates, _SPIKE},
+        ),
+    )
+    quality = _quality(design)
+
+    # User exclusions come first, so the geo and date count only once.
+    self.assertEmpty(quality.flagged_geos)
+    self.assertEmpty(quality.flagged_dates)
+    self.assertEqual(quality.user_excluded_geos, (_FLAGGED, _USER_GEO))
+    self.assertEqual(quality.user_excluded_dates, (_SPIKE, _USER_DATE))
+
+  @parameterized.named_parameters(
+      dict(testcase_name='with_constraints', use_constraints=True),
+      dict(testcase_name='without_constraints', use_constraints=False),
+  )
+  def test_out_of_data_exclusions(self, use_constraints):
+    extra_user_geo = '299998'
+    extra_outlier_geo = '299997'
+    extra_date = pd.Timestamp('2020-05-01')
+    constraints = cast(api.Constraints, self.design.constraints)
+    qc = cast(api.QualityCheckResult, self.design.quality_check_result)
+    updated_constraints = None
+    if use_constraints:
+      updated_constraints = dataclasses.replace(
+          constraints,
+          excluded_geos={*constraints.excluded_geos, extra_user_geo},
+          excluded_dates={*constraints.excluded_dates, extra_date},
+      )
+    design = dataclasses.replace(
+        self.design,
+        excluded_geos={
+            *self.design.excluded_geos,
+            extra_user_geo,
+            extra_outlier_geo,
+        },
+        excluded_dates={*self.design.excluded_dates, extra_date},
+        constraints=updated_constraints,
+        quality_check_result=dataclasses.replace(
+            qc, outlier_geos={*qc.outlier_geos, extra_outlier_geo}
+        ),
+    )
+    quality = _quality(design)
+
+    # User exclusions outside the data stay in suggested_exclusions(), while
+    # out-of-data outlier geos are omitted from both flagged and user geos.
+    self.assertEqual(quality.user_excluded_geos, (_USER_GEO, extra_user_geo))
+    self.assertEqual(quality.user_excluded_dates, (_USER_DATE, extra_date))
+    self.assertEqual(quality.flagged_geos, (_FLAGGED,))
+    self.assertEqual(
+        quality.suggested_exclusions(),
+        ((_EMPTY, _USER_GEO, extra_user_geo), (_USER_DATE, extra_date)),
+    )
+    totals = report_data.pretest_totals(design, quality)
+    self.assertEqual(
+        list(totals.loc[totals['marked'], 'date']), [_SPIKE, _USER_DATE]
+    )
+
+  @parameterized.named_parameters(
+      dict(testcase_name='flags_excluded', auto_exclude=True),
+      dict(testcase_name='flags_kept', auto_exclude=False),
+  )
+  def test_without_constraints(self, auto_exclude):
+    base = (
+        self.design
+        if auto_exclude
+        else report_test_utils.make_quality_design(auto_exclude=False)
+    )
+    design = dataclasses.replace(base, constraints=None)
+    quality = _quality(design)
+
+    # The design's exclusions that the checks didn't make are the user's.
+    self.assertEqual(quality.user_excluded_geos, (_USER_GEO,))
+    self.assertEqual(quality.user_excluded_dates, (_USER_DATE,))
+    self.assertEqual(quality.flagged_geos, (_FLAGGED,))
+    self.assertEqual(quality.flagged_dates, (_SPIKE,))
+
+  def test_without_pretest_data(self):
+    design = dataclasses.replace(self.design, data=None)
+    self.assertIsNone(report_data.pretest_quality(design))
+    self.assertIsNone(report_data.pretest_quality(design, pd.DataFrame()))
+    data = cast(pd.DataFrame, self.design.data)
+    for column in ('date', 'location', 'conversions'):
+      with self.subTest(missing=column):
+        self.assertIsNone(
+            report_data.pretest_quality(design, data.drop(columns=[column]))
+        )
+    with self.assertRaisesRegex(ValueError, 'no pretest data'):
+      report_data.pretest_totals(design, self.quality)
+    with self.assertRaisesRegex(ValueError, 'no pretest data'):
+      report_data.geo_quality_frame(design, self.quality)
+
+  def test_pretest_totals(self):
+    totals = report_data.pretest_totals(self.design, self.quality)
+
+    self.assertEqual(
+        list(totals.columns), ['date', 'conversions', 'spend', 'marked']
+    )
+    self.assertLen(totals, report_test_utils.PRETEST_DAYS)
+    self.assertEqual(
+        list(totals.loc[totals['marked'], 'date']), [_SPIKE, _USER_DATE]
+    )
+    data = cast(pd.DataFrame, self.design.data)
+    first_day = data[
+        (data['date'] == report_test_utils.PRETEST_START)
+        & (data['location'] != _USER_GEO)
+    ]
+    self.assertAlmostEqual(
+        totals['conversions'].iloc[0], first_day['conversions'].sum()
+    )
+    self.assertAlmostEqual(totals['spend'].iloc[0], first_day['spend'].sum())
+
+  def test_pretest_totals_sum_the_spend_of_every_cell(self):
+    data = cast(pd.DataFrame, self.design.data).rename(
+        columns={'spend': 'spend_cell_1'}
+    )
+    data['spend_cell_2'] = 2.0 * data['spend_cell_1']
+    totals = report_data.pretest_totals(
+        self.design, _quality(self.design, data), data
+    )
+
+    self.assertEqual(
+        list(totals.columns), ['date', 'conversions', 'spend', 'marked']
+    )
+    first_day = data[
+        (data['date'] == report_test_utils.PRETEST_START)
+        & (data['location'] != _USER_GEO)
+    ]
+    self.assertAlmostEqual(
+        totals['spend'].iloc[0], 3.0 * first_day['spend_cell_1'].sum()
+    )
+
+  def test_pretest_totals_without_spend(self):
+    data = cast(pd.DataFrame, self.design.data).drop(columns=['spend'])
+    totals = report_data.pretest_totals(
+        self.design, _quality(self.design, data), data
+    )
+    self.assertEqual(list(totals.columns), ['date', 'conversions', 'marked'])
+
+  def test_geo_quality_frame_strata_follow_assigned_geo_order(self):
+    frame = report_data.geo_quality_frame(self.design, self.quality).set_index(
+        'location'
+    )
+    kept = sorted(set(self.quality.geos) - {_FLAGGED, _USER_GEO})
+    self.assertEqual(
+        [frame.loc[geo, 'stratum'] for geo in kept[:5]], [1, 2, 3, 4, 1]
+    )
+    self.assertIsNone(frame.loc[_FLAGGED, 'stratum'])
+    self.assertIsNone(frame.loc[_USER_GEO, 'stratum'])
+
+    # Strata come from assigned geos, so data overrides still populate them
+    # when design.data is None.
+    no_data = dataclasses.replace(self.design, data=None)
+    override_frame = report_data.geo_quality_frame(
+        no_data, self.quality, data=self.design.data
+    ).set_index('location')
+    self.assertEqual(
+        override_frame['stratum'].tolist(), frame['stratum'].tolist()
+    )
+
+    # A geo whose rows all fall on excluded dates is unassigned and leaves the
+    # other geos' strata in place.
+    with_extra = _with_geo_on_excluded_date(self.design)
+    extra_frame = report_data.geo_quality_frame(
+        with_extra, _quality(with_extra)
+    ).set_index('location')
+    self.assertIsNone(extra_frame.loc[_EXCLUDED_DATE_GEO, 'stratum'])
+    self.assertEqual(
+        [extra_frame.loc[geo, 'stratum'] for geo in kept[:5]], [1, 2, 3, 4, 1]
+    )
+
+    mismatched = dataclasses.replace(
+        self.design, control_geos={*self.design.control_geos, _FLAGGED}
+    )
+    self.assertTrue(
+        report_data.geo_quality_frame(mismatched, self.quality)['stratum']
+        .isna()
+        .all()
+    )
+    unstratified = dataclasses.replace(self.design, geo_stratum_labels=None)
+    self.assertTrue(
+        report_data.geo_quality_frame(unstratified, self.quality)['stratum']
+        .isna()
+        .all()
+    )
+
+  def test_geo_quality_frame(self):
+    frame = report_data.geo_quality_frame(self.design, self.quality).set_index(
+        'location'
+    )
+
+    self.assertEqual(
+        list(frame.columns), ['status', 'mean_conversions', 'cv', 'stratum']
+    )
+    self.assertEqual(
+        frame.loc[_USER_GEO, 'status'], report_data.GeoStatus.USER_EXCLUDED
+    )
+    self.assertEqual(frame.loc[_EMPTY, 'mean_conversions'], 0.0)
+    self.assertTrue(math.isnan(frame.loc[_EMPTY, 'cv']))
+    self.assertIsNone(frame.loc[_FLAGGED, 'stratum'])
+    self.assertEqual(frame.loc['200501', 'stratum'], 1)
+
+    data = cast(pd.DataFrame, self.design.data)
+    kept_series = data.loc[
+        (data['location'] == '200501')
+        & ~data['date'].isin(list(self.design.excluded_dates)),
+        'conversions',
+    ]
+    self.assertAlmostEqual(
+        frame.loc['200501', 'mean_conversions'], kept_series.mean()
+    )
+    self.assertAlmostEqual(
+        frame.loc['200501', 'cv'], kept_series.std() / kept_series.mean()
+    )
+
+  def test_geo_quality_frame_exact_statistics(self):
+    # Date 3 is excluded with a large spike; geo 'b' misses date 2 (zero-fill).
+    dates = pd.to_datetime(['2020-01-01', '2020-01-02', '2020-01-03'])
+    data = pd.DataFrame({
+        'date': [dates[0], dates[1], dates[2], dates[0], dates[2]],
+        'location': ['a', 'a', 'a', 'b', 'b'],
+        'conversions': [10.0, 30.0, 1_000.0, 10.0, 1_000.0],
+    })
+    design = dataclasses.replace(
+        report_test_utils.make_design(['a', 'b'], {'cell_1': ['a']}, data=data),
+        excluded_dates={dates[2]},
+    )
+    frame = report_data.geo_quality_frame(design, _quality(design)).set_index(
+        'location'
+    )
+
+    self.assertAlmostEqual(frame.loc['a', 'mean_conversions'], 20.0)
+    self.assertAlmostEqual(frame.loc['a', 'cv'], math.sqrt(200.0) / 20.0)
+    self.assertAlmostEqual(frame.loc['b', 'mean_conversions'], 5.0)
+    self.assertAlmostEqual(frame.loc['b', 'cv'], math.sqrt(50.0) / 5.0)
+
+    # A single kept date has a defined mean but NaN CV.
+    one_date = dataclasses.replace(design, excluded_dates={dates[1], dates[2]})
+    single_frame = report_data.geo_quality_frame(
+        one_date, _quality(one_date)
+    ).set_index('location')
+    self.assertAlmostEqual(single_frame.loc['a', 'mean_conversions'], 10.0)
+    self.assertTrue(math.isnan(single_frame.loc['a', 'cv']))
+
+  def test_geo_quality_frame_without_rows_on_kept_dates(self):
+    design = _with_geo_on_excluded_date(self.design)
+    frame = report_data.geo_quality_frame(design, _quality(design)).set_index(
+        'location'
+    )
+    self.assertEqual(frame.loc[_EXCLUDED_DATE_GEO, 'mean_conversions'], 0.0)
+    self.assertEqual(
+        frame.loc[_EXCLUDED_DATE_GEO, 'status'],
+        report_data.GeoStatus.NO_CONVERSIONS,
+    )
+
+    data = cast(pd.DataFrame, design.data)
+    all_excluded = dataclasses.replace(
+        design, excluded_dates=set(pd.to_datetime(data['date'].unique()))
+    )
+    frame = report_data.geo_quality_frame(all_excluded, _quality(all_excluded))
+    self.assertEqual(
+        frame['mean_conversions'].tolist(), [0.0] * len(frame)
+    )
+
+
 if __name__ == '__main__':
   absltest.main()
