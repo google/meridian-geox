@@ -23,6 +23,7 @@ from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
+import altair as alt
 from meridian_geox import api
 from meridian_geox.visualizations import charts
 from meridian_geox.visualizations import maps
@@ -311,6 +312,85 @@ class MapConfigFromTableTest(parameterized.TestCase):
       maps.map_config_from_table(_de_df(), highlight_id=' ')
     with self.assertRaisesRegex(TypeError, 'CSV path or DataFrame'):
       maps.map_config_from_table(123)  # type: ignore[arg-type]
+
+
+class ChoroplethTest(parameterized.TestCase):
+
+  def test_custom_encodings_on_us_map(self):
+    cfg, _ = maps.map_config_from_table(_us_df(), region_name='United States')
+    frame = pd.DataFrame({'location': ['501', '803'], 'status': ['A', 'B']})
+    chart = maps.choropleth(
+        frame,
+        cfg,
+        color=alt.Color('status:N', legend=None),
+        tooltip=[alt.Tooltip('status:N', title='Status')],
+        width=300,
+        height=200,
+    )
+    spec = json.loads(charts.to_json(chart))
+
+    self.assertEqual(spec['projection'], {'type': 'albersUsa'})
+    self.assertEqual((spec['width'], spec['height']), (300, 200))
+    self.assertLen(spec['layer'], 3)
+    silhouette, data_layer, states = spec['layer']
+    self.assertEqual(silhouette['mark']['fill'], charts.GREY_100)
+    self.assertEqual(silhouette['data']['url'], cfg.feature_collection_uri)
+    self.assertLen(data_layer['transform'], 1)
+    lookup = data_layer['transform'][0]
+    self.assertEqual(lookup['lookup'], 'location')
+    self.assertEqual(lookup['from']['data']['url'], cfg.feature_collection_uri)
+    self.assertEqual(lookup['from']['key'], 'properties.location')
+    self.assertEqual(data_layer['encoding']['color']['field'], 'status')
+    self.assertEqual(
+        [t['title'] for t in data_layer['encoding']['tooltip']], ['Status']
+    )
+    self.assertEqual(states['data']['url'], maps.US_STATES_URL)
+
+  def test_data_filter_precedes_lookup(self):
+    cfg, _ = maps.map_config_from_table(_de_df(), region_name='Germany')
+    frame = pd.DataFrame({'location': ['Berlin'], 'design_id': ['c1']})
+    chart = maps.choropleth(
+        frame,
+        cfg,
+        color=alt.Color('design_id:N'),
+        data_filter='datum.design_id == "c1"',
+    )
+    spec = json.loads(charts.to_json(chart))
+
+    self.assertLen(spec['layer'], 4)
+    transforms = spec['layer'][3]['transform']
+    self.assertEqual(transforms[0], {'filter': 'datum.design_id == "c1"'})
+    self.assertIn('lookup', transforms[1])
+    self.assertNotIn('tooltip', spec['layer'][3]['encoding'])
+
+  @parameterized.named_parameters(
+      ('zero_width', 0, 200),
+      ('negative_width', -1, 200),
+      ('zero_height', 300, 0),
+      ('bool_height', 300, True),
+  )
+  def test_rejects_non_positive_dimensions(self, width, height):
+    cfg, _ = maps.map_config_from_table(_us_df(), region_name='United States')
+    frame = pd.DataFrame({'location': ['501']})
+    with self.assertRaisesRegex(ValueError, 'must be positive'):
+      maps.choropleth(
+          frame,
+          cfg,
+          color=alt.Color('location:N'),
+          width=width,
+          height=height,
+      )
+
+  @parameterized.named_parameters(
+      ('no_location_column', {'geo': ['501']}, 'location column'),
+      ('numeric_locations', {'location': [501]}, 'must hold strings'),
+  )
+  def test_rejects_frames_without_string_locations(self, columns, message):
+    cfg, _ = maps.map_config_from_table(_us_df(), region_name='United States')
+    with self.assertRaisesRegex(ValueError, message):
+      maps.choropleth(
+          pd.DataFrame(columns), cfg, color=alt.Color('location:N')
+      )
 
 
 class AssignmentHelpersTest(parameterized.TestCase):

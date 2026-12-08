@@ -359,6 +359,126 @@ def _format_geo_names(
   return f"{', '.join(names)}, and {len(ordered) - _MAX_LEGEND_NAMES} more"
 
 
+def choropleth(
+    frame: pd.DataFrame,
+    map_config: MapConfig,
+    *,
+    color: alt.Color,
+    tooltip: Sequence[alt.Tooltip] = (),
+    width: int = DEFAULT_WIDTH,
+    height: int = DEFAULT_HEIGHT,
+    data_filter: str | None = None,
+) -> alt.LayerChart:
+  """Colours the geos of `frame` on the boundary map of `map_config`.
+
+  Rows join the boundary polygons on `location`; boundary geos without a row
+  stay grey. Mercator maps draw world countries underneath (highlighting the
+  configured country) and `albersUsa` maps draw US state borders on top.
+
+  Args:
+    frame: One row per drawn geo (or per geo and design) with a `location`
+      column and the fields that `color` and `tooltip` encode. Locations must
+      be strings that match the `MapConfig` locations, as
+      `map_config_from_table` writes them: the join compares values exactly,
+      so `501` doesn't match `'501'`.
+    map_config: Boundary polygons and projection of the map.
+    color: Colour encoding of the geo polygons.
+    tooltip: Optional tooltip fields of the geo polygons.
+    width: Chart width in pixels.
+    height: Chart height in pixels.
+    data_filter: Optional Vega expression selecting the `frame` rows to draw,
+      for example the rows of the selected design.
+
+  Returns:
+    The layered map chart.
+
+  Raises:
+    ValueError: If `width` or `height` isn't positive, or if `frame` has no
+      `location` column of strings.
+  """
+  for dim, val in (('width', width), ('height', height)):
+    if not _is_finite_number(val) or val <= 0:
+      raise ValueError(f'{dim} must be positive, got {val!r}.')
+  if 'location' not in frame.columns:
+    raise ValueError('frame needs a location column.')
+  if not all(isinstance(location, str) for location in frame['location']):
+    raise ValueError(
+        "frame['location'] must hold strings that match the MapConfig"
+        ' locations.'
+    )
+  geojson_data = alt.UrlData(
+      url=map_config.feature_collection_uri,
+      format=alt.JsonDataFormat(type='json', property='features'),
+  )
+  layers: list[alt.Chart] = []
+  if map_config.projection == 'mercator':
+    countries = alt.topo_feature(WORLD_COUNTRIES_URL, 'countries')
+    layers.append(
+        alt.Chart(countries).mark_geoshape(
+            clip=True, fill='#F8F9FA', stroke=charts.GREY_300, strokeWidth=0.5
+        )
+    )
+    if map_config.highlight_id is not None:
+      highlight_expr = f'datum.id == {json.dumps(map_config.highlight_id)}'
+    elif map_config.highlight_name is not None:
+      highlight_expr = (
+          f'datum.properties.name == {json.dumps(map_config.highlight_name)}'
+      )
+    else:
+      highlight_expr = None
+    if highlight_expr is not None:
+      layers.append(
+          alt.Chart(countries)
+          .transform_filter(highlight_expr)
+          .mark_geoshape(
+              clip=True, fill='#E8EAED', stroke=charts.GREY_500, strokeWidth=0.7
+          )
+      )
+
+  # Silhouette underneath keeps unassigned boundary geos visible.
+  layers.append(
+      alt.Chart(geojson_data).mark_geoshape(
+          clip=True,
+          fill=charts.GREY_100,
+          stroke=charts.GREY_300,
+          strokeWidth=0.5,
+      )
+  )
+
+  data_layer = alt.Chart(frame)
+  if data_filter is not None:
+    data_layer = data_layer.transform_filter(data_filter)
+  data_layer = (
+      data_layer.transform_lookup(
+          lookup='location',
+          from_=alt.LookupData(data=geojson_data, key='properties.location'),
+          as_='geo',
+      )
+      .mark_geoshape(clip=True, stroke='white', strokeWidth=0.65)
+      .encode(shape=alt.Shape('geo:G'), color=color)
+  )
+  if tooltip:
+    data_layer = data_layer.encode(tooltip=list(tooltip))
+  layers.append(data_layer)
+
+  if map_config.projection == 'albersUsa':
+    layers.append(
+        alt.Chart(alt.topo_feature(US_STATES_URL, 'states')).mark_geoshape(
+            clip=True,
+            fill=None,
+            stroke=charts.GREY_900,
+            strokeOpacity=0.22,
+            strokeWidth=0.7,
+        )
+    )
+
+  return alt.layer(*layers).properties(
+      width=width,
+      height=height,
+      projection=_projection_spec(map_config, width, height),
+  )
+
+
 def assignment_map(
     designs: api.Design | Mapping[str, api.Design],
     map_config: MapConfig,
@@ -370,9 +490,6 @@ def assignment_map(
     height: int = DEFAULT_HEIGHT,
 ) -> alt.LayerChart:
   """Builds a GeoJSON geo-assignment map for a design or candidate mapping."""
-  for dim, val in (('width', width), ('height', height)):
-    if not _is_finite_number(val) or val <= 0:
-      raise ValueError(f'{dim} must be positive, got {val!r}.')
   if isinstance(designs, api.Design):
     if selected_design_id is not None:
       raise ValueError(
@@ -437,79 +554,18 @@ def assignment_map(
   }
   scale = alt.Scale(domain=list(colors), range=list(colors.values()))
 
-  geojson_data = alt.UrlData(
-      url=map_config.feature_collection_uri,
-      format=alt.JsonDataFormat(type='json', property='features'),
-  )
-  layers: list[alt.Chart] = []
-  if map_config.projection == 'mercator':
-    countries = alt.topo_feature(WORLD_COUNTRIES_URL, 'countries')
-    layers.append(
-        alt.Chart(countries).mark_geoshape(
-            clip=True, fill='#F8F9FA', stroke=charts.GREY_300, strokeWidth=0.5
-        )
-    )
-    if map_config.highlight_id is not None:
-      highlight_expr = f'datum.id == {json.dumps(map_config.highlight_id)}'
-    elif map_config.highlight_name is not None:
-      highlight_expr = (
-          f'datum.properties.name == {json.dumps(map_config.highlight_name)}'
-      )
-    else:
-      highlight_expr = None
-    if highlight_expr is not None:
-      layers.append(
-          alt.Chart(countries)
-          .transform_filter(highlight_expr)
-          .mark_geoshape(
-              clip=True, fill='#E8EAED', stroke=charts.GREY_500, strokeWidth=0.7
-          )
-      )
-
-  # Silhouette underneath keeps unassigned boundary geos visible.
-  layers.append(
-      alt.Chart(geojson_data).mark_geoshape(
-          clip=True,
-          fill=charts.GREY_100,
-          stroke=charts.GREY_300,
-          strokeWidth=0.5,
-      )
-  )
-
-  data_layer = alt.Chart(df)
-  if active_design_id is not None:
-    data_layer = data_layer.transform_filter(
-        f'datum["design_id"] == {charts.DESIGN_SELECTION}'
-    )
-  layers.append(
-      data_layer.transform_lookup(
-          lookup='location',
-          from_=alt.LookupData(data=geojson_data, key='properties.location'),
-          as_='geo',
-      )
-      .mark_geoshape(clip=True, stroke='white', strokeWidth=0.65)
-      .encode(
-          shape=alt.Shape('geo:G'),
-          color=alt.Color('group_label:N', scale=scale, legend=None),
-          tooltip=tooltips,
-      )
-  )
-
-  if map_config.projection == 'albersUsa':
-    layers.append(
-        alt.Chart(alt.topo_feature(US_STATES_URL, 'states')).mark_geoshape(
-            clip=True,
-            fill=None,
-            stroke=charts.GREY_900,
-            strokeOpacity=0.22,
-            strokeWidth=0.7,
-        )
-    )
-
-  chart = alt.layer(*layers).properties(
+  chart = choropleth(
+      df,
+      map_config,
+      color=alt.Color('group_label:N', scale=scale, legend=None),
+      tooltip=tooltips,
       width=width,
       height=height,
-      projection=_projection_spec(map_config, width, height),
+      data_filter=(
+          f'datum["design_id"] == {charts.DESIGN_SELECTION}'
+          if active_design_id is not None
+          else None
+      ),
   )
   if active_design_id is not None:
     chart = chart.add_params(charts.design_selection_param(active_design_id))
