@@ -116,6 +116,39 @@ class HelperTest(parameterized.TestCase):
   def test_chance_text(self, chance, expected):
     self.assertEqual(report_text.chance_text(chance), expected)
 
+  @parameterized.named_parameters(
+      ('one', 1, '1 geo'),
+      ('none', 0, '0 geos'),
+      ('thousands', 1_200, '1,200 geos'),
+  )
+  def test_plural(self, count, expected):
+    self.assertEqual(report_text.plural(count, 'geo'), expected)
+
+  @parameterized.named_parameters(
+      ('empty', [], 3, ''),
+      ('under_the_limit', ['A', 'B'], 3, 'A, B'),
+      ('at_the_limit', ['A', 'B', 'C'], 3, 'A, B, C'),
+      ('over_the_limit', ['A', 'B', 'C', 'D', 'E'], 3, 'A, B, C and 2 more'),
+      ('limit_of_one', ['A', 'B'], 1, 'A and 1 more'),
+  )
+  def test_name_list(self, names, limit, expected):
+    self.assertEqual(report_text.name_list(names, limit), expected)
+
+  def test_name_list_rejects_a_limit_below_one(self):
+    with self.assertRaisesRegex(ValueError, 'limit must be >= 1'):
+      report_text.name_list(['A'], 0)
+
+  @parameterized.named_parameters(
+      (
+          'dates',
+          [datetime.date(2024, 1, 1), datetime.date(2024, 1, 8)],
+          '2024-01-01, 2024-01-08',
+      ),
+      ('empty', [], 'none'),
+  )
+  def test_date_list(self, dates, expected):
+    self.assertEqual(report_text.date_list(dates, 'none'), expected)
+
 
 class SpendTermsTest(parameterized.TestCase):
 
@@ -1226,6 +1259,272 @@ class AnalysisTextTest(parameterized.TestCase):
     self.assertIn('conversion value per unit spend (iROAS)', no_target)
     self.assertNotIn('dashed horizontal line', no_target)
     self.assertNotIn('cooldown', no_target.lower())
+
+
+class DataQualityCopyTest(parameterized.TestCase):
+
+  def test_wording_follows_data_cadence(self):
+    self.assertEqual(
+        report_text.unusual_periods_title(is_weekly=False),
+        'Were there unusual days in the pretest?',
+    )
+    self.assertEqual(
+        report_text.unusual_periods_title(is_weekly=True),
+        'Were there unusual weeks in the pretest?',
+    )
+    self.assertStartsWith(report_text.totals_guide(is_weekly=False), 'Daily')
+    self.assertStartsWith(report_text.totals_guide(is_weekly=True), 'Weekly')
+    self.assertEndsWith(
+        report_text.flagged_date_finding(is_weekly=False), 'of all days).'
+    )
+    self.assertEndsWith(
+        report_text.flagged_date_finding(is_weekly=True), 'of all weeks).'
+    )
+
+  @parameterized.named_parameters(
+      ('all_usable', (206, 0, 0, 0), 'All 206 geos have usable pretest data.'),
+      (
+          'mixed',
+          (206, 2, 1, 1),
+          (
+              '202 of 206 geos have usable data; 2 flagged by the quality'
+              ' checks, 1 without conversions, 1 excluded by you.'
+          ),
+      ),
+      (
+          'one_usable',
+          (3, 0, 2, 0),
+          '1 of 3 geos has usable data; 2 without conversions.',
+      ),
+      (
+          'thousands',
+          (1500, 0, 0, 266),
+          '1,234 of 1,500 geos have usable data; 266 excluded by you.',
+      ),
+  )
+  def test_usable_geos_takeaway(self, counts, expected):
+    self.assertEqual(report_text.usable_geos_takeaway(*counts), expected)
+
+  @parameterized.named_parameters(
+      (
+          'daily',
+          (
+              datetime.date(2020, 1, 11),
+              datetime.date(2020, 1, 21),
+              datetime.date(2020, 2, 5),
+          ),
+          False,
+          (
+              '3 pretest days flagged or excluded (Jan 11, Jan 21, Feb 5);'
+              ' leaving them out keeps the model from learning one-off spikes'
+              ' or drops.'
+          ),
+      ),
+      (
+          'one_week',
+          (datetime.date(2020, 1, 11),),
+          True,
+          (
+              '1 pretest week flagged or excluded (Jan 11); leaving it out'
+              ' keeps the model from learning one-off spikes or drops.'
+          ),
+      ),
+      (
+          'multi_year',
+          (datetime.date(2024, 12, 25), datetime.date(2025, 1, 1)),
+          False,
+          (
+              '2 pretest days flagged or excluded (Dec 25, 2024, Jan 1, 2025);'
+              ' leaving them out keeps the model from learning one-off spikes'
+              ' or drops.'
+          ),
+      ),
+      ('none', (), False, 'No pretest days were flagged or excluded.'),
+  )
+  def test_unusual_periods_takeaway(self, dates, is_weekly, expected):
+    self.assertEqual(
+        report_text.unusual_periods_takeaway(dates, is_weekly),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      ('none', (), 0, 'Every geo has conversions in every pretest week.'),
+      (
+          'some_excluded',
+          ('A', 'B', 'C', 'D', 'E', 'F', 'G'),
+          2,
+          (
+              '7 geos have weeks without any conversion (A, B, C, D and 3'
+              ' more), often a tracking gap; 2 already excluded, check the'
+              ' other 5 before the test.'
+          ),
+      ),
+      (
+          'none_excluded',
+          ('A',),
+          0,
+          (
+              '1 geo has weeks without any conversion (A), often a tracking'
+              ' gap; check it before the test.'
+          ),
+      ),
+      (
+          'none_of_several_excluded',
+          ('A', 'B'),
+          0,
+          (
+              '2 geos have weeks without any conversion (A, B), often a'
+              ' tracking gap; check them before the test.'
+          ),
+      ),
+      (
+          'one_excluded',
+          ('A',),
+          1,
+          (
+              '1 geo has weeks without any conversion (A), often a tracking'
+              ' gap; already excluded.'
+          ),
+      ),
+      (
+          'one_left',
+          ('A', 'B'),
+          1,
+          (
+              '2 geos have weeks without any conversion (A, B), often a'
+              ' tracking gap; 1 already excluded, check the other one before'
+              ' the test.'
+          ),
+      ),
+      (
+          'all_excluded',
+          ('A', 'B'),
+          2,
+          (
+              '2 geos have weeks without any conversion (A, B), often a'
+              ' tracking gap; all already excluded.'
+          ),
+      ),
+  )
+  def test_tracking_gaps_takeaway(self, names, n_excluded, expected):
+    self.assertEqual(
+        report_text.tracking_gaps_takeaway(names, n_excluded), expected
+    )
+
+  @parameterized.named_parameters(
+      (
+          'none',
+          0,
+          (),
+          (
+              'No geo-week deviates strongly (|z| > 3) from what its geo and'
+              ' week predict.'
+          ),
+      ),
+      ('one_no_names', 1, (), '1 geo-week deviates strongly (|z| > 3).'),
+      ('many_no_names', 3, (), '3 geo-weeks deviate strongly (|z| > 3).'),
+      (
+          'one_geo_one_week',
+          1,
+          ('A',),
+          '1 geo-week deviates strongly (|z| > 3), in A.',
+      ),
+      (
+          'one_geo_many_weeks',
+          3,
+          ('A',),
+          '3 geo-weeks deviate strongly (|z| > 3), all in A.',
+      ),
+      (
+          'two_geos',
+          4,
+          ('A', 'B'),
+          '4 geo-weeks deviate strongly (|z| > 3), in A, B.',
+      ),
+      (
+          'three_geos',
+          6,
+          ('A', 'B', 'C'),
+          '6 geo-weeks deviate strongly (|z| > 3), in A, B, C.',
+      ),
+      (
+          'more_than_three_geos',
+          12,
+          ('A', 'B', 'C', 'D', 'E'),
+          '12 geo-weeks deviate strongly (|z| > 3), most often in A, B, C.',
+      ),
+  )
+  def test_unusual_weeks_takeaway(self, n_weeks, names, expected):
+    self.assertEqual(
+        report_text.unusual_weeks_takeaway(n_weeks, names), expected
+    )
+
+  @parameterized.named_parameters(
+      (
+          'geos_and_dates',
+          ('650', "O'Hare", 'Osnabrück'),
+          (datetime.date(2020, 2, 5),),
+          None,
+          (
+              'geox.Constraints(excluded_geos={\'650\', "O\'Hare",'
+              " 'Osnabrück'}, excluded_dates={pd.Timestamp('2020-02-05')})"
+          ),
+      ),
+      (
+          'geos_only',
+          ('725',),
+          (),
+          None,
+          "geox.Constraints(excluded_geos={'725'})",
+      ),
+      (
+          'dates_only',
+          (),
+          (datetime.date(2020, 2, 5),),
+          None,
+          "geox.Constraints(excluded_dates={pd.Timestamp('2020-02-05')})",
+      ),
+      ('empty', (), (), None, 'geox.Constraints()'),
+      (
+          'preserves_existing_settings',
+          ('725',),
+          (),
+          api.Constraints(
+              included_control_geos={'501', '803'},
+              budget_constraint={'cell_1': api.Budget(budget=50_000.0)},
+              max_conversions_percent=0.4,
+          ),
+          (
+              "geox.Constraints(excluded_geos={'725'},"
+              " included_control_geos={'501', '803'},"
+              " budget_constraint={'cell_1': geox.Budget(budget=50000.0)},"
+              ' max_conversions_percent=0.4)'
+          ),
+      ),
+      (
+          'preserves_scalar_budget_pct',
+          ('725',),
+          (),
+          api.Constraints(budget_constraint=api.Budget(budget_pct=-1.0)),
+          (
+              "geox.Constraints(excluded_geos={'725'},"
+              ' budget_constraint=geox.Budget(budget_pct=-1.0))'
+          ),
+      ),
+      (
+          'omits_default_existing_fields',
+          ('725',),
+          (),
+          api.Constraints(budget_constraint={}, max_conversions_percent=0.3),
+          "geox.Constraints(excluded_geos={'725'})",
+      ),
+  )
+  def test_constraints_snippet_is_valid_python(
+      self, geos, dates, existing, expected
+  ):
+    snippet = report_text.constraints_snippet(geos, dates, existing=existing)
+    self.assertEqual(snippet, expected)
+    compile(snippet, '<snippet>', 'eval')
 
 
 if __name__ == '__main__':

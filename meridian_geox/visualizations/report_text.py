@@ -90,6 +90,7 @@ def spend_terms(experiment_type: Optional[api.ExperimentType]) -> SpendTerms:
 _DOCS = 'https://developers.google.com/meridian/geox'
 DOCS_INTRO_TO_DESIGN = f'{_DOCS}/intro-to-design'
 DOCS_EXPERIMENT_TYPES = f'{_DOCS}/types-of-experiments'
+DOCS_DATA_QUALITY = f'{_DOCS}/data-validation-and-quality-checks'
 
 CHANCE_LEGEND = 'High ≥ 80% · Medium 50–80% · Low < 50%'
 
@@ -297,6 +298,28 @@ def aa_detail(p_value: float, alpha: float) -> str:
 def short_label(label: str) -> str:
   """'Treatment 1 · ads paused' -> 'Treatment 1'."""
   return label.split(' · ')[0]
+
+
+def plural(count: int, noun: str) -> str:
+  """Returns `'1 geo'` / `'3 geos'`."""
+  word = noun if count == 1 else noun + 's'
+  return f'{count:,} {word}'
+
+
+def name_list(names: Sequence[str], limit: int = 3) -> str:
+  """Returns `'A, B, C and 4 more'`."""
+  if limit < 1:
+    raise ValueError(f'limit must be >= 1, got {limit}.')
+  if not names:
+    return ''
+  shown = ', '.join(names[:limit])
+  rest = len(names) - limit
+  return f'{shown} and {rest} more' if rest > 0 else shown
+
+
+def date_list(dates: Sequence[datetime.date], empty: str = '') -> str:
+  """'2024-01-01, 2024-01-08' (or `empty`)."""
+  return ', '.join(f'{d:%Y-%m-%d}' for d in dates) or empty
 
 
 class SpendTile(NamedTuple):
@@ -1411,3 +1434,242 @@ class AnalysisText:
       )
       return f'{metric} is {value}{unit} (implied iCPA: {icpa}).'
     return f'{metric} is {value}{unit}.'
+
+
+# --------------------------------------------------------------------------
+# Pretest data quality card.
+# --------------------------------------------------------------------------
+
+QUALITY_TITLE = 'Pretest data quality'
+USABLE_GEOS_TITLE = 'Which geos have usable data?'
+TRACKING_GAPS_TITLE = 'Are there tracking gaps?'
+UNUSUAL_WEEKS_TITLE = 'Which geo-weeks behave unusually?'
+FLAGGED_TABLE_TITLE = 'Flagged geos and dates'
+FLAGGED_TABLE_HEADERS = ('Type', 'Geo or date', 'Finding', 'Status')
+GEO_ROW_TYPE = 'Geo'
+DATE_ROW_TYPE = 'Date'
+
+# Legend labels of the geo statuses on the usable-data map.
+HAS_DATA_LABEL = 'Has data'
+FLAGGED_LABEL = 'Flagged by quality checks'
+NO_CONVERSIONS_LABEL = 'No conversions'
+USER_EXCLUDED_LABEL = 'Excluded by you'
+
+FLAGGED_GEOS_NOTE = 'Geos flagged by data quality checks: {}'
+FLAGGED_DATES_NOTE = 'Outlier dates flagged by data quality checks: {}'
+USER_EXCLUDED_GEOS_NOTE = 'User-excluded geos: {}'
+EXCLUDED_DATES_NOTE = 'Dates excluded from the design: {}'
+
+FLAGGED_GEO_FINDING = (
+    'Spend but no conversions in the pretest, so the geo cannot inform the'
+    ' counterfactual.'
+)
+EMPTY_GEO_FINDING = 'No conversions at all in the pretest.'
+AUTO_EXCLUDED_STATUS = 'Excluded automatically'
+NOT_EXCLUDED_STATUS = 'Flagged, not excluded'
+SUGGESTED_STATUS = 'Suggested'
+QUALITY_TABLE_NOTE = (
+    'The data quality checks run before the design search and, by default,'
+    ' exclude what they flag.'
+)
+SUGGESTION_LEAD = (
+    'To exclude the suggested items, keep your other settings and use'
+)
+COPY_CONSTRAINTS_LABEL = 'Copy geox.Constraints()'
+
+USABLE_GEOS_GUIDE = (
+    'Blue: geos with pretest data. Amber: flagged by the data quality checks'
+    ' (spend without conversions). Red: no conversions at all. Grey: excluded'
+    ' by you. Any flagged geos or geos without conversions are listed in a'
+    ' table below.'
+)
+TRACKING_GAPS_GUIDE = (
+    'Weekly conversions of the largest geos and of the geos with empty or'
+    ' unusual weeks. Pink cells marked 0 are weeks without any conversion,'
+    ' often a tracking gap. Such geos make the model unstable and are'
+    ' candidates for exclusion.'
+)
+UNUSUAL_WEEKS_GUIDE = (
+    "Each cell compares a geo's weekly conversions with what its typical level"
+    " and the weekly pattern across geos predict, in units of the geo's usual"
+    ' deviation (a robust z-score). Dark red or blue cells (|z| > 3) are'
+    ' unusual weeks worth checking or excluding.'
+)
+
+
+def _period_unit(is_weekly: bool) -> str:
+  """'week' for weekly data, else 'day'."""
+  return 'week' if is_weekly else 'day'
+
+
+def unusual_periods_title(is_weekly: bool) -> str:
+  """'Were there unusual days in the pretest?' (or weeks for weekly data)."""
+  return f'Were there unusual {_period_unit(is_weekly)}s in the pretest?'
+
+
+def totals_guide(is_weekly: bool) -> str:
+  """Reading guide of the pretest totals chart."""
+  cadence = 'Weekly' if is_weekly else 'Daily'
+  return (
+      f'{cadence} totals over the geos that the data quality checks see. Red'
+      ' dots: dates flagged as outliers by the data quality checks or excluded'
+      ' from the design.'
+  )
+
+
+def flagged_date_finding(is_weekly: bool) -> str:
+  """Finding of a flagged date in the flagged geos and dates table."""
+  return (
+      'Total conversions far from the pretest trend (leave-one-out gap above'
+      f' Q3 + 3 × IQR of all {_period_unit(is_weekly)}s).'
+  )
+
+
+def usable_geos_takeaway(
+    n_geos: int, n_flagged: int, n_empty: int, n_user_excluded: int
+) -> str:
+  """How many geos have usable data, and why the others don't."""
+  n_usable = n_geos - n_flagged - n_empty - n_user_excluded
+  if n_usable == n_geos:
+    return f'All {n_geos:,} geos have usable pretest data.'
+  issues = ', '.join(
+      f'{count:,} {issue}'
+      for count, issue in (
+          (n_flagged, 'flagged by the quality checks'),
+          (n_empty, 'without conversions'),
+          (n_user_excluded, 'excluded by you'),
+      )
+      if count
+  )
+  verb = 'has' if n_usable == 1 else 'have'
+  return f'{n_usable:,} of {n_geos:,} geos {verb} usable data; {issues}.'
+
+
+def unusual_periods_takeaway(
+    dates: Sequence[datetime.date], is_weekly: bool
+) -> str:
+  """How many pretest dates were flagged or excluded, and why that helps."""
+  unit = _period_unit(is_weekly)
+  if not dates:
+    return f'No pretest {unit}s were flagged or excluded.'
+  pronoun = 'it' if len(dates) == 1 else 'them'
+  if len({date.year for date in dates}) > 1:
+    labels = [f'{date:%b} {date.day}, {date.year}' for date in dates]
+  else:
+    labels = [f'{date:%b} {date.day}' for date in dates]
+  shown = name_list(labels)
+  return (
+      f'{plural(len(dates), f"pretest {unit}")} flagged or excluded ({shown});'
+      f' leaving {pronoun} out keeps the model from learning one-off spikes or'
+      ' drops.'
+  )
+
+
+def tracking_gaps_takeaway(names: Sequence[str], n_excluded: int) -> str:
+  """How many geos miss whole weeks of conversions, and what to do."""
+  if not names:
+    return 'Every geo has conversions in every pretest week.'
+  n_geos = len(names)
+  subject = f"{plural(n_geos, 'geo')} {'has' if n_geos == 1 else 'have'}"
+  if n_excluded <= 0:
+    pronoun = 'it' if n_geos == 1 else 'them'
+    advice = f'check {pronoun} before the test'
+  elif n_excluded < n_geos:
+    remaining = n_geos - n_excluded
+    others = 'the other one' if remaining == 1 else f'the other {remaining:,}'
+    advice = f'{n_excluded:,} already excluded, check {others} before the test'
+  else:
+    advice = 'already excluded' if n_geos == 1 else 'all already excluded'
+  return (
+      f'{subject} weeks without any conversion ({name_list(list(names), 4)}),'
+      f' often a tracking gap; {advice}.'
+  )
+
+
+_MAX_UNUSUAL_GEO_NAMES = 3
+_DEFAULT_MAX_CONVERSIONS_PERCENT = 0.3
+
+
+def unusual_weeks_takeaway(n_weeks: int, names: Sequence[str]) -> str:
+  """How many geo-weeks are unusual, and in which geos most often."""
+  if n_weeks <= 0:
+    return (
+        'No geo-week deviates strongly (|z| > 3) from what its geo and week'
+        ' predict.'
+    )
+  if not names:
+    verb = 'deviates' if n_weeks == 1 else 'deviate'
+    return f"{plural(n_weeks, 'geo-week')} {verb} strongly (|z| > 3)."
+  if n_weeks == 1:
+    return f'1 geo-week deviates strongly (|z| > 3), in {names[0]}.'
+  if len(names) == 1:
+    return (
+        f"{plural(n_weeks, 'geo-week')} deviate strongly (|z| > 3), all in"
+        f' {names[0]}.'
+    )
+  if len(names) <= _MAX_UNUSUAL_GEO_NAMES:
+    shown = ', '.join(names)
+    return (
+        f"{plural(n_weeks, 'geo-week')} deviate strongly (|z| > 3), in"
+        f' {shown}.'
+    )
+  shown = ', '.join(names[:_MAX_UNUSUAL_GEO_NAMES])
+  return (
+      f"{plural(n_weeks, 'geo-week')} deviate strongly (|z| > 3), most often"
+      f' in {shown}.'
+  )
+
+
+def _format_budget(budget: api.Budget) -> str:
+  """Python code for a `geox.Budget(...)` value."""
+  if budget.budget is not None:
+    return f'geox.Budget(budget={budget.budget!r})'
+  return f'geox.Budget(budget_pct={budget.budget_pct!r})'
+
+
+def constraints_snippet(
+    geos: Sequence[str],
+    dates: Sequence[datetime.date],
+    existing: api.Constraints | None = None,
+) -> str:
+  """Python code for `geox.Constraints` that excludes `geos` and `dates`.
+
+  Geo IDs are written with `repr`, so the code is valid for any ID. When
+  `existing` is provided, its non-default `included_control_geos`,
+  `budget_constraint`, and `max_conversions_percent` are preserved.
+
+  Args:
+    geos: Geos to exclude.
+    dates: Dates to exclude.
+    existing: Optional existing constraints whose other settings to preserve.
+
+  Returns:
+    The code, e.g. `geox.Constraints(excluded_geos={'650'})`.
+  """
+  args = []
+  if geos:
+    geo_set = ', '.join(repr(geo) for geo in geos)
+    args.append(f'excluded_geos={{{geo_set}}}')
+  if dates:
+    date_set = ', '.join(f"pd.Timestamp('{date:%Y-%m-%d}')" for date in dates)
+    args.append(f'excluded_dates={{{date_set}}}')
+  if existing is not None:
+    if existing.included_control_geos:
+      control_set = ', '.join(
+          repr(geo) for geo in sorted(existing.included_control_geos)
+      )
+      args.append(f'included_control_geos={{{control_set}}}')
+    bc = existing.budget_constraint
+    if isinstance(bc, api.Budget):
+      args.append(f'budget_constraint={_format_budget(bc)}')
+    elif bc:
+      items = ', '.join(
+          f'{cell!r}: {_format_budget(budget)}'
+          for cell, budget in sorted(bc.items())
+      )
+      args.append(f'budget_constraint={{{items}}}')
+    if existing.max_conversions_percent != _DEFAULT_MAX_CONVERSIONS_PERCENT:
+      args.append(
+          f'max_conversions_percent={existing.max_conversions_percent!r}'
+      )
+  return f"geox.Constraints({', '.join(args)})"
