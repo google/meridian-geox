@@ -17,9 +17,10 @@
 import base64
 import dataclasses
 import json
+import math
 import pathlib
 import tempfile
-from typing import Any
+from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -623,6 +624,80 @@ class AssignmentHelpersTest(parameterized.TestCase):
     for bad_w, bad_h in ((0, 100), (-1, 100), (100, 0), (100, -5), (True, 10)):
       with self.assertRaisesRegex(ValueError, 'positive'):
         maps.assignment_map(design, cfg, width=bad_w, height=bad_h)
+
+  @parameterized.named_parameters(
+      ('default_conversions', False, 'Pretest conversions', 'conversions'),
+      ('value_mode', True, 'Pretest conversion value', 'conversion value'),
+  )
+  def test_assignment_map_and_legend_value_mode(
+      self, response_is_value: bool, expected_tooltip: str, expected_label: str
+  ):
+    cfg, meta = maps.map_config_from_table(
+        _us_df(), region_name='United States'
+    )
+    design, _ = _design()
+    spec = json.loads(
+        charts.to_json(
+            maps.assignment_map(
+                design, cfg, meta, response_is_value=response_is_value
+            )
+        )
+    )
+    self.assertEqual(
+        [t['title'] for t in spec['layer'][1]['encoding']['tooltip']],
+        ['Geo', 'Location', 'Group', expected_tooltip],
+    )
+    legend = maps.assignment_legend(
+        design, meta, response_is_value=response_is_value
+    )
+    self.assertEqual(legend.share_label, expected_label)
+
+  def test_assignment_map_and_legend_coercion_uppercase_and_negative_shares(
+      self,
+  ):
+    cfg, meta = maps.map_config_from_table(
+        _us_df(), region_name='United States'
+    )
+    base = report_test_utils.make_design(
+        ['501', '803', '602'], {'cell_1': ['501']}
+    )
+    design = dataclasses.replace(
+        base,
+        excluded_dates=cast(
+            set[pd.Timestamp], {pd.Timestamp('2020-01-02'), pd.NaT}
+        ),
+    )
+    coerced_df = pd.DataFrame({
+        'Date': [
+            '2020-01-01',
+            '2020-01-01',
+            '2020-01-01',
+            '2020-01-02',
+        ],
+        'Location': ['501', '803', '602', '501'],
+        'Conversions': pd.Series(
+            ['150.0', 'bad', math.inf, '99999.0'], dtype=object
+        ),
+    })
+    legend = maps.assignment_legend(design, meta, data=coerced_df)
+    self.assertEqual([item.share for item in legend.items], ['100%', '0%'])
+    spec = json.loads(
+        charts.to_json(maps.assignment_map(design, cfg, meta, data=coerced_df))
+    )
+    rows = next(
+        v
+        for v in spec['datasets'].values()
+        if v and isinstance(v[0], dict) and 'location' in v[0]
+    )
+    totals_by_loc = {r['location']: r['total_conversions'] for r in rows}
+    self.assertEqual(totals_by_loc, {'501': 150.0, '803': 0.0, '602': 0.0})
+
+    negative_df = pd.DataFrame({
+        'location': ['501', '803', '602'],
+        'conversions': [200.0, -50.0, 0.0],
+    })
+    neg_legend = maps.assignment_legend(design, meta, data=negative_df)
+    self.assertEqual([item.share for item in neg_legend.items], ['n/a', 'n/a'])
 
 
 if __name__ == '__main__':

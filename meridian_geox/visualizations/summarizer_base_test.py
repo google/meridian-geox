@@ -17,8 +17,10 @@
 import base64
 import dataclasses
 import json
+from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import altair as alt
 from meridian_geox import api
 from meridian_geox.visualizations import charts
@@ -48,7 +50,7 @@ def _map_config() -> tuple[maps.MapConfig, dict[str, str]]:
   return map_config, dict(geo_metadata)
 
 
-class SummarizerBaseTest(absltest.TestCase):
+class SummarizerBaseTest(parameterized.TestCase):
 
   def _render(
       self,
@@ -277,6 +279,247 @@ class SummarizerBaseTest(absltest.TestCase):
     )
     self.assertRegex(without_map, note_pattern)
     self.assertEqual(without_map.count('Excluded geos:'), 1)
+
+  def _pretest_data(self) -> pd.DataFrame:
+    return pd.DataFrame({
+        'date': '2020-01-01',
+        'location': ['501', '803'],
+        'conversions': [100.0, 200.0],
+    })
+
+  def _unpack_map_row(
+      self, blocks: Any
+  ) -> tuple[formatter.ChartSpec, formatter.LegendSpec]:
+    self.assertLen(blocks, 1)
+    row = blocks[0]
+    self.assertIsInstance(row, formatter.RowSpec)
+    assert isinstance(row, formatter.RowSpec)
+    self.assertLen(row.specs, 2)
+    map_spec, legend = row.specs
+    assert isinstance(map_spec, formatter.ChartSpec)
+    assert isinstance(legend, formatter.LegendSpec)
+    return map_spec, legend
+
+  @parameterized.named_parameters(
+      ('via_wrapper', True),
+      ('via_base_summarizer', False),
+  )
+  def test_geo_assignment_blocks_stacks_messages_and_value_mode(
+      self, via_wrapper: bool
+  ):
+    map_config, geo_metadata = _map_config()
+    design = dataclasses.replace(
+        report_test_utils.make_design(
+            ['501', '803', '999'], {'cell_1': ['501']}
+        ),
+        excluded_geos={'602'},
+    )
+    kwargs: dict[str, Any] = dict(
+        chart_id='geo-map',
+        framing=charts.Framing('Where?', takeaway='Split looks balanced.'),
+        data=self._pretest_data(),
+        report_view='full_only',
+        response_is_value=True,
+        extra_warnings=['', '   ', 'Low pretest volume.'],
+        extra_infos=['', '\t\n', 'Data covers 90 days.'],
+    )
+    if via_wrapper:
+      blocks = summarizer_base.geo_assignment_blocks(
+          design, geo_metadata=geo_metadata, map_config=map_config, **kwargs
+      )
+    else:
+      blocks = summarizer_base.BaseSummarizer(
+          geo_metadata=geo_metadata, map_config=map_config
+      )._geo_assignment_blocks(design, **kwargs)
+    map_spec, legend = self._unpack_map_row(blocks)
+    self.assertEqual(map_spec.report_view, 'full_only')
+    self.assertEqual(
+        list(map_spec.warnings or ()),
+        [
+            (
+                '1 geo has no matching boundary polygon and will be omitted'
+                ' from the map: 999.'
+            ),
+            'Low pretest volume.',
+        ],
+    )
+    self.assertEqual(
+        list(map_spec.infos or ()),
+        ['Excluded geos: Chicago, IL', 'Data covers 90 days.'],
+    )
+    chart_json = json.loads(map_spec.chart_json)
+    self.assertIn(
+        'Pretest conversion value',
+        [t['title'] for t in chart_json['layer'][1]['encoding']['tooltip']],
+    )
+    self.assertEqual(legend.report_view, 'full_only')
+    self.assertEqual(legend.share_label, 'conversion value')
+
+  @parameterized.named_parameters(
+      (
+          'single_design',
+          'single',
+          [
+              ('Excluded geos: Chicago', None),
+              ('90-day pretest window.', None),
+          ],
+          [None],
+          [
+              formatter.TextSpec(
+                  'Split is balanced.',
+                  takeaway=True,
+                  candidate=None,
+                  report_view='full_only',
+              ),
+          ],
+      ),
+      (
+          'single_entry_mapping',
+          'single_mapping',
+          [
+              ('Excluded geos: Chicago', None),
+              ('90-day pretest window.', None),
+          ],
+          ['cand-1'],
+          [
+              formatter.TextSpec(
+                  'Split is balanced.',
+                  takeaway=True,
+                  candidate='cand-1',
+                  report_view='full_only',
+              ),
+          ],
+      ),
+      (
+          'multi_design_differing_excluded',
+          'multi',
+          [
+              ('90-day pretest window.', None),
+              ('Excluded geos: Chicago', 'cand-1'),
+          ],
+          ['cand-1', 'cand-2'],
+          [],
+      ),
+  )
+  def test_geo_assignment_blocks_no_map_fallback(
+      self,
+      mode: str,
+      expected_details: list[tuple[str, str | None]],
+      expected_candidates: list[str | None],
+      expected_takeaways: list[formatter.TextSpec],
+  ):
+    if mode == 'single':
+      designs: api.Design | dict[str, api.Design] = self._design(
+          excluded={'602'}
+      )
+    elif mode == 'single_mapping':
+      designs = {'cand-1': self._design(excluded={'602'})}
+    else:
+      designs = {
+          'cand-1': self._design(excluded={'602'}),
+          'cand-2': self._design(),
+      }
+    blocks = summarizer_base.geo_assignment_blocks(
+        designs,
+        chart_id='geo-map',
+        framing=charts.Framing('Where?', takeaway='Split is balanced.'),
+        geo_metadata={'501': 'NYC', '602': 'Chicago', '803': 'LA'},
+        map_config=None,
+        report_view='full_only',
+        response_is_value=True,
+        extra_warnings=['', '   ', 'Check overlap.'],
+        extra_infos=['', '\t', '90-day pretest window.'],
+    )
+    self.assertEqual(
+        blocks[:2],
+        [
+            formatter.CalloutSpec(
+                title='Map boundaries not configured',
+                text=(
+                    'Pass `map_config` and `geo_metadata` from'
+                    ' `map_config_from_table(...)` to render the region'
+                    ' boundary map.'
+                ),
+                report_view='full_only',
+            ),
+            formatter.CalloutSpec(
+                'Check overlap.', tone='warning', report_view='full_only'
+            ),
+        ],
+    )
+    expected_texts = [
+        formatter.TextSpec(
+            txt, detail=True, candidate=cand, report_view='full_only'
+        )
+        for txt, cand in expected_details
+    ]
+    self.assertEqual(
+        [b for b in blocks if isinstance(b, formatter.TextSpec)],
+        [*expected_texts, *expected_takeaways],
+    )
+    legends = [b for b in blocks if isinstance(b, formatter.LegendSpec)]
+    self.assertEqual([leg.candidate for leg in legends], expected_candidates)
+    self.assertEqual(legends[0].share_label, 'conversion value')
+
+  @parameterized.named_parameters(
+      ('warnings_str', 'extra_warnings', 'warn'),
+      ('warnings_bytes', 'extra_warnings', b'warn'),
+      ('warnings_mapping', 'extra_warnings', {'msg': 'warn'}),
+      ('infos_str', 'extra_infos', 'warn'),
+      ('infos_bytes', 'extra_infos', b'warn'),
+      ('infos_mapping', 'extra_infos', {'msg': 'warn'}),
+  )
+  def test_geo_assignment_blocks_rejects_invalid_message_containers(
+      self, param_name: str, bad_value: Any
+  ):
+    with self.assertRaisesRegex(TypeError, param_name):
+      summarizer_base.geo_assignment_blocks(
+          self._design(),
+          chart_id='geo-map',
+          framing=charts.Framing('Map'),
+          **{param_name: bad_value},
+      )
+
+  def test_geo_assignment_blocks_dataframe_metadata(self):
+    map_config, _ = _map_config()
+    metadata_df = pd.DataFrame({
+        'location': ['501', '803', '602'],
+        'geo_name': ['New York, NY', 'Los Angeles, CA', 'Chicago, IL'],
+    })
+    blocks = summarizer_base.geo_assignment_blocks(
+        self._design(excluded={'602'}),
+        chart_id='geo-map',
+        framing=charts.Framing('Where?'),
+        geo_metadata=metadata_df,
+        map_config=map_config,
+    )
+    map_spec, legend = self._unpack_map_row(blocks)
+    self.assertEqual(list(map_spec.infos or ()), ['Excluded geos: Chicago, IL'])
+    self.assertIn('New York, NY', legend.items[0].names)
+
+  @parameterized.named_parameters(
+      ('single_design_no_map', False, False, 'selected_design_id'),
+      ('single_design_with_map', False, True, 'selected_design_id'),
+      ('missing_id_no_map', True, False, 'missing-id'),
+      ('missing_id_with_map', True, True, 'missing-id'),
+  )
+  def test_geo_assignment_blocks_invalid_selected_design_id(
+      self, use_mapping: bool, with_map: bool, err_regex: str
+  ):
+    map_config, _ = _map_config()
+    designs = (
+        {'cand-1': self._design(), 'cand-2': self._design()}
+        if use_mapping
+        else self._design()
+    )
+    with self.assertRaisesRegex(ValueError, err_regex):
+      summarizer_base.geo_assignment_blocks(
+          designs,
+          chart_id='geo-map',
+          framing=charts.Framing('Where?'),
+          map_config=map_config if with_map else None,
+          selected_design_id='missing-id' if use_mapping else 'cand-1',
+      )
 
 
 if __name__ == '__main__':

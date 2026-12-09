@@ -315,14 +315,19 @@ class TextSpec(_Scoped):
   Attributes:
     text: Paragraph text.
     detail: Renders as a smaller, muted note instead of body text.
+    takeaway: Renders as a takeaway line (`→ ...`) styled like chart
+      descriptions.
     links: (label, url) documentation links shown after the text.
   """
 
   text: str
   detail: bool = False
+  takeaway: bool = False
   links: Sequence[tuple[str, str]] = ()
 
   def __post_init__(self):
+    if self.detail and self.takeaway:
+      raise ValueError('TextSpec cannot set both detail and takeaway.')
     object.__setattr__(self, 'links', _validate_http_links(self.links, 'Text'))
 
 
@@ -517,14 +522,21 @@ class LegendSpec(_Scoped):
 
   Attributes:
     items: Legend entries to render.
+    share_label: Noun describing what `item.share` is a share of.
   """
 
   items: Sequence[LegendItem]
+  share_label: str = 'conversions'
 
   def __post_init__(self):
     object.__setattr__(
         self, 'items', _typed_tuple(self.items, LegendItem, 'LegendSpec')
     )
+    if not isinstance(self.share_label, str) or not self.share_label.strip():
+      raise ValueError(
+          'LegendSpec share_label must be a non-empty string, got '
+          f'{self.share_label!r}.'
+      )
 
 
 @dataclasses.dataclass(frozen=True)

@@ -19,7 +19,7 @@ limitations under the License.
 <div {{ scope(report_view, candidate) }}>
   <ul class="geox-legend">
     {% for item in items %}
-    <li><span class="geox-dot"{% if item.color is hex_color %} style="background:{{ item.color }}"{% endif %} aria-hidden="true"></span><span><strong>{{ item.title }}</strong>: {{ item.count }} {{ 'geo' if item.count == 1 else 'geos' }}, {{ item.share }} of conversions{% if item.names %}<br><span class="geox-detail">{{ item.names }}</span>{% endif %}</span></li>
+    <li><span class="geox-dot"{% if item.color is hex_color %} style="background:{{ item.color }}"{% endif %} aria-hidden="true"></span><span><strong>{{ item.title }}</strong>: {{ item.count }} {{ 'geo' if item.count == 1 else 'geos' }}, {{ item.share }} of {{ share_label|default('conversions') }}{% if item.names %}<br><span class="geox-detail">{{ item.names }}</span>{% endif %}</span></li>
     {% endfor %}
   </ul>
 </div>

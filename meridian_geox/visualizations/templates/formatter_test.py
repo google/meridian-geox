@@ -23,6 +23,7 @@ import types
 from typing import Any, cast
 
 from absl.testing import absltest
+from absl.testing import parameterized
 import jinja2
 import markupsafe
 from meridian_geox.visualizations.templates import formatter
@@ -863,7 +864,7 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     self.assertNotRegex(html, r'chart-embed\s*\{[^}]*overflow:\s*hidden')
 
 
-class SpecValidationTest(absltest.TestCase):
+class SpecValidationTest(parameterized.TestCase):
 
   def test_callout_links_are_stored_as_tuple(self):
     links = [('Docs', 'https://example.com')]
@@ -901,6 +902,32 @@ class SpecValidationTest(absltest.TestCase):
       formatter.RowSpec(cast(Any, [formatter.Button('x', 'y')]))
     with self.assertRaisesRegex(TypeError, 'Spec instances or None'):
       formatter.RowSpec(cast(Any, [formatter.StatsSpec('T', '1')]))
+
+  def test_legend_custom_share_label_and_xss(self):
+    items = [formatter.LegendItem('#1A73E8', 'Treatment', 5, '50%', 'NYC')]
+    html = _render([
+        formatter.LegendSpec(items, share_label='conversion value'),
+    ])
+    self.assertIn('5 geos, 50% of conversion value', html)
+
+    xss_html = _render([
+        formatter.LegendSpec(items, share_label='<script>alert(1)</script>'),
+    ])
+    self.assertIn(
+        '5 geos, 50% of &lt;script&gt;alert(1)&lt;/script&gt;', xss_html
+    )
+    self.assertNotIn('<script>alert(1)</script>', xss_html)
+
+  @parameterized.named_parameters(
+      ('empty', ''),
+      ('whitespace', '   '),
+      ('int', 123),
+      ('none', None),
+  )
+  def test_legend_rejects_invalid_share_label(self, bad_label: Any):
+    items = [formatter.LegendItem('#1A73E8', 'Treatment', 5, '50%', 'NYC')]
+    with self.assertRaisesRegex(ValueError, 'share_label'):
+      formatter.LegendSpec(items, share_label=bad_label)
 
   def test_template_params_reject_reserved_keys(self):
     for key in ('report_view', 'candidate'):
@@ -1001,6 +1028,17 @@ class TextAndSectionTest(absltest.TestCase):
         formatter.TextSpec(
             'Note.', detail=True, links=(('Docs', 'https://example.com/d'),)
         ),
+        formatter.TextSpec(
+            'Split <A & B>.',
+            takeaway=True,
+            candidate='c1',
+            report_view='full_only',
+        ),
+        formatter.TextSpec(
+            'Linked takeaway.',
+            takeaway=True,
+            links=(('Why', 'https://example.com/w'),),
+        ),
         formatter.CalloutSpec(
             'Careful',
             title='Note',
@@ -1032,6 +1070,18 @@ class TextAndSectionTest(absltest.TestCase):
     self.assertIn(
         '<p class="geox-detail">Note. <a href="https://example.com/d"', html
     )
+    self.assertIn(
+        '<p class="geox-takeaway" data-report-view="full_only"'
+        ' data-candidate="c1">→ Split &lt;A &amp; B&gt;.</p>',
+        html,
+    )
+    self.assertIn(
+        '<p class="geox-takeaway">→ Linked takeaway.'
+        ' <a href="https://example.com/w"',
+        html,
+    )
+    with self.assertRaisesRegex(ValueError, 'detail and takeaway'):
+      formatter.TextSpec('Bad.', detail=True, takeaway=True)
     self.assertIn('geox-callout geox-tone-warning', html)
     self.assertIn('One</a> · <a href="https://example.com/2"', html)
     self.assertIn('Fit OK', html)

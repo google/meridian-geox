@@ -17,8 +17,8 @@ limitations under the License.
 {% from "macros.html.jinja" import scope, doc_link %}
 {% if detail or links %}
 <div {{ scope(report_view, candidate) }}>
-  <p{% if detail %} class="geox-detail"{% endif %}>{{ text }}{% for label, url in links %} {{ doc_link(label, url) }}{% endfor %}</p>
+  <p{% if detail %} class="geox-detail"{% elif takeaway %} class="geox-takeaway"{% endif %}>{% if takeaway %}→ {% endif %}{{ text }}{% for label, url in links %} {{ doc_link(label, url) }}{% endfor %}</p>
 </div>
 {%- else %}
-<p {{ scope(report_view, candidate) }}>{{ text }}</p>
+<p{% if takeaway %} class="geox-takeaway"{% endif %} {{ scope(report_view, candidate) }}>{% if takeaway %}→ {% endif %}{{ text }}</p>
 {%- endif %}

@@ -121,6 +121,198 @@ def chart_spec(
   )
 
 
+def _clean_messages(messages: Sequence[str], name: str) -> tuple[str, ...]:
+  if isinstance(messages, (str, bytes, Mapping)):
+    raise TypeError(
+        f'{name} must be a sequence of strings, not {type(messages).__name__}.'
+    )
+  return tuple(msg for msg in messages if msg.strip())
+
+
+def _geo_name(geo_metadata: Mapping[str, str], location: str) -> str:
+  location_key = str(location)
+  return geo_metadata.get(location_key, location_key)
+
+
+def _format_geo_list(
+    locations: Iterable[str],
+    geo_metadata: Mapping[str, str],
+    *,
+    include_ids: bool = False,
+    max_items: int | None = None,
+) -> str:
+  """Formats sorted, deduplicated geo display names as a comma list."""
+  unique_locations = sorted(
+      {str(location) for location in locations},
+      key=lambda loc: (_geo_name(geo_metadata, loc), loc),
+  )
+  shown = unique_locations[:max_items]
+  formatted_geos = []
+  for location in shown:
+    name = _geo_name(geo_metadata, location)
+    formatted_geos.append(
+        f'{name} ({location})' if include_ids and name != location else name
+    )
+  if len(unique_locations) > len(shown):
+    formatted_geos.append(f'and {len(unique_locations) - len(shown)} more')
+  return ', '.join(formatted_geos)
+
+
+def geo_assignment_blocks(
+    designs: api.Design | Mapping[str, api.Design],
+    *,
+    chart_id: str,
+    framing: charts.Framing,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+    map_config: maps.MapConfig | None = None,
+    data: pd.DataFrame | None = None,
+    selected_design_id: str | None = None,
+    report_view: formatter.ReportView = 'all_views',
+    response_is_value: bool = False,
+    extra_warnings: Sequence[str] = (),
+    extra_infos: Sequence[str] = (),
+) -> Sequence[formatter.Spec]:
+  """Builds geo-assignment map (or setup note) and legend blocks."""
+  normalized_metadata = report_data.normalize_geo_metadata(geo_metadata)
+  clean_warnings = _clean_messages(extra_warnings, 'extra_warnings')
+  clean_infos = _clean_messages(extra_infos, 'extra_infos')
+  if isinstance(designs, api.Design):
+    if selected_design_id is not None:
+      raise ValueError(
+          'selected_design_id applies only when `designs` is a mapping.'
+      )
+    design_items: list[tuple[str | None, api.Design]] = [(None, designs)]
+  else:
+    if not designs:
+      raise ValueError('designs mapping cannot be empty.')
+    if selected_design_id is not None and selected_design_id not in designs:
+      raise ValueError(
+          f'selected_design_id {selected_design_id!r} not found in designs.'
+      )
+    design_items = list(designs.items())
+
+  excluded_by_candidate: list[tuple[str | None, str | None]] = []
+  legends = []
+  for candidate_id, design in design_items:
+    note = None
+    if design.excluded_geos:
+      geos = _format_geo_list(design.excluded_geos, normalized_metadata)
+      note = f'Excluded geos: {geos}'
+    excluded_by_candidate.append((candidate_id, note))
+    legends.append(
+        maps.assignment_legend(
+            design,
+            normalized_metadata,
+            data=data,
+            candidate=candidate_id,
+            report_view=report_view,
+            response_is_value=response_is_value,
+        )
+    )
+
+  unique_notes = {note for _, note in excluded_by_candidate}
+  if len(unique_notes) == 1:
+    excluded_note = next(iter(unique_notes))
+    candidate_notes: list[formatter.Spec] = []
+  else:
+    excluded_note = None
+    candidate_notes = [
+        formatter.TextSpec(
+            note,
+            detail=True,
+            candidate=candidate_id,
+            report_view=report_view,
+        )
+        for candidate_id, note in excluded_by_candidate
+        if note is not None
+    ]
+
+  if map_config is None:
+    blocks: list[formatter.Spec] = [
+        formatter.CalloutSpec(
+            title='Map boundaries not configured',
+            text=(
+                'Pass `map_config` and `geo_metadata` from'
+                ' `map_config_from_table(...)` to render the region boundary'
+                ' map.'
+            ),
+            report_view=report_view,
+        ),
+    ]
+    for warning in clean_warnings:
+      blocks.append(
+          formatter.CalloutSpec(
+              warning, tone='warning', report_view=report_view
+          )
+      )
+    if excluded_note is not None:
+      blocks.append(
+          formatter.TextSpec(
+              excluded_note, detail=True, report_view=report_view
+          )
+      )
+    for info in clean_infos:
+      blocks.append(
+          formatter.TextSpec(info, detail=True, report_view=report_view)
+      )
+    blocks.extend(candidate_notes)
+    blocks.extend(legends)
+    if framing.takeaway and len(design_items) == 1:
+      blocks.append(
+          formatter.TextSpec(
+              framing.takeaway,
+              takeaway=True,
+              candidate=design_items[0][0],
+              report_view=report_view,
+          )
+      )
+    return blocks
+
+  map_chart = maps.assignment_map(
+      designs,
+      map_config,
+      normalized_metadata,
+      data=data,
+      selected_design_id=selected_design_id,
+      response_is_value=response_is_value,
+  )
+  all_locations: set[str] = set()
+  for _, design in design_items:
+    all_locations.update(_design_locations(design))
+  coverage = boundary_coverage(all_locations, map_config)
+  warnings: list[str] = []
+  if coverage.missing:
+    noun = 'geo has' if len(coverage.missing) == 1 else 'geos have'
+    missing_geos = _format_geo_list(
+        coverage.missing,
+        normalized_metadata,
+        include_ids=True,
+        max_items=_MAX_MISSING_GEOS,
+    )
+    warnings.append(
+        f'{len(coverage.missing)} {noun} no matching boundary polygon and'
+        f' will be omitted from the map: {missing_geos}.'
+    )
+  warnings.extend(clean_warnings)
+  infos = (
+      [excluded_note, *clean_infos]
+      if excluded_note is not None
+      else list(clean_infos)
+  )
+  map_spec = chart_spec(
+      chart_id,
+      map_chart,
+      framing,
+      warnings=warnings or None,
+      infos=infos or None,
+      report_view=report_view,
+  )
+  return [
+      formatter.RowSpec([map_spec, *legends], report_view=report_view),
+      *candidate_notes,
+  ]
+
+
 class BaseSummarizer:
   """Shared foundation for the GeoX design and analysis HTML summarizers."""
 
@@ -160,33 +352,6 @@ class BaseSummarizer:
         chips=chips,
         default_candidate=default_candidate,
     )
-
-  def _geo_name(self, location: str) -> str:
-    location_key = str(location)
-    return self._geo_metadata.get(location_key, location_key)
-
-  def _format_geo_list(
-      self,
-      locations: Iterable[str],
-      *,
-      include_ids: bool = False,
-      max_items: int | None = None,
-  ) -> str:
-    """Formats sorted, deduplicated geo display names as a comma list."""
-    unique_locations = sorted(
-        {str(location) for location in locations},
-        key=lambda loc: (self._geo_name(loc), loc),
-    )
-    shown = unique_locations[:max_items]
-    formatted_geos = []
-    for location in shown:
-      name = self._geo_name(location)
-      formatted_geos.append(
-          f'{name} ({location})' if include_ids and name != location else name
-      )
-    if len(unique_locations) > len(shown):
-      formatted_geos.append(f'and {len(unique_locations) - len(shown)} more')
-    return ', '.join(formatted_geos)
 
   def _chart_spec(
       self,
@@ -241,103 +406,21 @@ class BaseSummarizer:
       data: pd.DataFrame | None = None,
       selected_design_id: str | None = None,
       report_view: formatter.ReportView = 'all_views',
+      response_is_value: bool = False,
+      extra_warnings: Sequence[str] = (),
+      extra_infos: Sequence[str] = (),
   ) -> Sequence[formatter.Spec]:
     """Builds the geo-assignment map (or setup note) and legend blocks."""
-    design_items: list[tuple[str | None, api.Design]] = (
-        [(None, designs)]
-        if isinstance(designs, api.Design)
-        else list(designs.items())
-    )
-    if not design_items:
-      raise ValueError('designs mapping cannot be empty.')
-
-    excluded_by_candidate: list[tuple[str | None, str | None]] = []
-    legends = []
-    for candidate_id, design in design_items:
-      excluded_by_candidate.append((
-          candidate_id,
-          f'Excluded geos: {self._format_geo_list(design.excluded_geos)}'
-          if design.excluded_geos
-          else None,
-      ))
-      legends.append(
-          maps.assignment_legend(
-              design,
-              self._geo_metadata,
-              data=data,
-              candidate=candidate_id,
-              report_view=report_view,
-          )
-      )
-
-    unique_notes = {note for _, note in excluded_by_candidate}
-    if len(unique_notes) == 1:
-      excluded_note = next(iter(unique_notes))
-      candidate_notes: list[formatter.Spec] = []
-    else:
-      excluded_note = None
-      candidate_notes = [
-          formatter.TextSpec(
-              note,
-              detail=True,
-              candidate=candidate_id,
-              report_view=report_view,
-          )
-          for candidate_id, note in excluded_by_candidate
-          if note is not None
-      ]
-
-    if self._map_config is None:
-      blocks: list[formatter.Spec] = [
-          formatter.CalloutSpec(
-              title='Map boundaries not configured',
-              text=(
-                  'Pass `map_config` and `geo_metadata` from'
-                  ' `map_config_from_table(...)` to render the region boundary'
-                  ' map.'
-              ),
-              report_view=report_view,
-          ),
-      ]
-      if excluded_note is not None:
-        blocks.append(
-            formatter.TextSpec(
-                excluded_note, detail=True, report_view=report_view
-            )
-        )
-      blocks.extend(candidate_notes)
-      return blocks + legends
-
-    map_chart = maps.assignment_map(
+    return geo_assignment_blocks(
         designs,
-        self._map_config,
-        self._geo_metadata,
+        chart_id=chart_id,
+        framing=framing,
+        geo_metadata=self._geo_metadata,
+        map_config=self._map_config,
         data=data,
         selected_design_id=selected_design_id,
-    )
-    all_locations: set[str] = set()
-    for _, design in design_items:
-      all_locations.update(_design_locations(design))
-    coverage = boundary_coverage(all_locations, self._map_config)
-    warnings = None
-    if coverage.missing:
-      noun = 'geo has' if len(coverage.missing) == 1 else 'geos have'
-      missing_geos = self._format_geo_list(
-          coverage.missing, include_ids=True, max_items=_MAX_MISSING_GEOS
-      )
-      warnings = [
-          f'{len(coverage.missing)} {noun} no matching boundary polygon and'
-          f' will be omitted from the map: {missing_geos}.'
-      ]
-    map_spec = self._chart_spec(
-        chart_id,
-        map_chart,
-        framing,
-        warnings=warnings,
-        infos=[excluded_note] if excluded_note else None,
         report_view=report_view,
+        response_is_value=response_is_value,
+        extra_warnings=extra_warnings,
+        extra_infos=extra_infos,
     )
-    return [
-        formatter.RowSpec([map_spec, *legends], report_view=report_view),
-        *candidate_notes,
-    ]

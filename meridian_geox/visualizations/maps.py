@@ -15,7 +15,7 @@
 """Shared GeoJSON map and geo-assignment legend helpers for GeoX reports."""
 
 import base64
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import json
 import math
@@ -301,27 +301,6 @@ def _projection_spec(
   )
 
 
-def _pretest_conversion_totals(
-    data: pd.DataFrame | None, excluded_dates: Collection[Any]
-) -> dict[str, float]:
-  """Returns `{location: total_conversions}` excluding `excluded_dates`."""
-  if (
-      data is None
-      or data.empty
-      or api.LOCATION not in data.columns
-      or api.CONVERSIONS not in data.columns
-  ):
-    return {}
-  frame = data
-  if excluded_dates and api.DATE in data.columns:
-    dates = pd.to_datetime(data[api.DATE])
-    frame = data[~dates.isin(pd.to_datetime(list(excluded_dates)))]
-  grouped = (
-      frame.groupby(frame[api.LOCATION].astype(str))[api.CONVERSIONS].sum()
-  )
-  return {str(loc): float(val) for loc, val in grouped.items()}
-
-
 def _design_groups(
     design: api.Design,
 ) -> list[tuple[int | None, str, list[str]]]:
@@ -489,6 +468,7 @@ def assignment_map(
     selected_design_id: str | None = None,
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
+    response_is_value: bool = False,
 ) -> alt.LayerChart:
   """Builds a GeoJSON geo-assignment map for a design or candidate mapping."""
   if isinstance(designs, api.Design):
@@ -516,7 +496,9 @@ def assignment_map(
   all_rows: list[dict[str, Any]] = []
   for design_id, design in design_items:
     source_data = data if data is not None else design.data
-    totals = _pretest_conversion_totals(source_data, design.excluded_dates)
+    totals = report_data.conversion_totals_by_geo(
+        source_data, design.excluded_dates
+    )
     for cell_index, group_label, locs in _design_groups(design):
       if cell_index is not None:
         treatment_indices.setdefault(group_label, cell_index)
@@ -538,10 +520,13 @@ def assignment_map(
       alt.Tooltip('group_label:N', title='Group'),
   ]
   if any(pd.notna(row['total_conversions']) for row in all_rows):
+    metric_title = (
+        'Pretest conversion value'
+        if response_is_value
+        else 'Pretest conversions'
+    )
     tooltips.append(
-        alt.Tooltip(
-            'total_conversions:Q', title='Pretest conversions', format=',.0f'
-        )
+        alt.Tooltip('total_conversions:Q', title=metric_title, format=',.0f')
     )
 
   colors = {
@@ -580,19 +565,22 @@ def assignment_legend(
     data: pd.DataFrame | None = None,
     candidate: str | None = None,
     report_view: formatter.ReportView = 'all_views',
+    response_is_value: bool = False,
 ) -> formatter.LegendSpec:
   """Builds a `formatter.LegendSpec` summarizing geo counts and shares."""
   source_data = data if data is not None else design.data
-  geo_totals = _pretest_conversion_totals(source_data, design.excluded_dates)
+  geo_totals = report_data.conversion_totals_by_geo(
+      source_data, design.excluded_dates
+  )
   groups = _design_groups(design)
   color_map = charts.group_color_map(
       [label for cell_idx, label, _ in groups if cell_idx is not None]
   )
   group_totals = [
-      (label, locs, sum(geo_totals.get(loc, 0.0) for loc in locs))
+      (label, locs, math.fsum(geo_totals.get(loc, 0.0) for loc in locs))
       for _, label, locs in groups
   ]
-  total_conversions = sum(group_sum for _, _, group_sum in group_totals)
+  total_conversions = math.fsum(group_sum for _, _, group_sum in group_totals)
 
   items = [
       formatter.LegendItem(
@@ -600,7 +588,7 @@ def assignment_legend(
           title=group_label,
           count=len(locs),
           share=report_text.format_percent(
-              group_sum / total_conversions if total_conversions > 0 else None,
+              report_data.conversion_share(group_sum, total_conversions),
               digits=0,
           ),
           names=_format_geo_names(locs, geo_metadata, geo_totals),
@@ -608,5 +596,8 @@ def assignment_legend(
       for group_label, locs, group_sum in group_totals
   ]
   return formatter.LegendSpec(
-      items=items, report_view=report_view, candidate=candidate
+      items=items,
+      share_label='conversion value' if response_is_value else 'conversions',
+      report_view=report_view,
+      candidate=candidate,
   )
