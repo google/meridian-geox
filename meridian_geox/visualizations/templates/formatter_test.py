@@ -891,6 +891,14 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     self.assertIn('/^https:\\/\\//.test(url)', html)
     self.assertIn("SELECTION_SIGNAL = 'geox_selected_design'", html)
     self.assertIn('.vega-bindings', html)
+    self.assertIn('(spec.usermeta || {}).geoxControls', html)
+    self.assertIn("output.className = 'geox-control-value'", html)
+    # The label points at the slider only; outputs and buttons go beside it.
+    self.assertIn('label.htmlFor = input.id', html)
+    self.assertIn('output.htmlFor = input.id', html)
+    self.assertIn("'geox-control-' + chartId + '-' + input.name", html)
+    self.assertIn('bind.appendChild(output)', html)
+    self.assertIn('input.focus({preventScroll: true})', html)
     self.assertNotIn('innerHTML', html)
 
   def test_table_reading_guide(self):

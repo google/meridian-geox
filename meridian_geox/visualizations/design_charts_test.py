@@ -14,7 +14,7 @@
 
 """Tests for GeoX design report charts."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
 import itertools
@@ -25,14 +25,19 @@ from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from meridian_geox import api
 from meridian_geox.visualizations import charts
 from meridian_geox.visualizations import design_charts
 from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
 from meridian_geox.visualizations import report_text
+import pandas as pd
 
 _SELECTED = f'datum.design_id == {charts.DESIGN_SELECTION}'
+# `charts.DATE_X`: Vega-Lite picks the tick format, so years show at year
+# boundaries.
+_DATE_X = {'field': 'date', 'type': 'temporal', 'title': None}
 
 
 _finite_spec = report_test_utils.finite_spec
@@ -43,6 +48,11 @@ _layer = report_test_utils.spec_layer
 def _params(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
   """Returns the top-level parameters of the spec by name."""
   return {param['name']: param for param in spec['params']}
+
+
+def _tooltip_titles(layer: dict[str, Any]) -> list[str]:
+  """Returns the tooltip titles of a chart or layer."""
+  return [tooltip['title'] for tooltip in layer['encoding']['tooltip']]
 
 
 def _candidate(
@@ -1017,6 +1027,1043 @@ class TradeoffChartTest(parameterized.TestCase):
             selected_design_id='cand1',
         )
     )
+
+
+class LargestGeosChartTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    # Geos 2 and 3 share a display name; rows are intentionally unsorted so the
+    # y sort is exercised (test_ties_sort_by_location covers equal shares).
+    cls.names = {'1': 'Alpha', '2': 'Beta', '3': 'Beta'}
+    cls.geos = {
+        'cand1': pd.DataFrame({
+            'location': ['3', '2', '1'],
+            'group': ['Excluded', 'Treatment', 'Control'],
+            'conversion_share': [0.125, 0.5, 0.25],
+            'spend_share': [0.5, 0.25, 0.25],
+            'spend_ratio': [4.0, 0.5, 1.0],
+            'spend_gap': [True, True, False],
+        }),
+        'cand2': pd.DataFrame({
+            'location': ['2', '1'],
+            'group': ['Control', 'Treatment'],
+            'conversion_share': [0.5, 0.25],
+            'spend_share': [0.5, 0.25],
+            'spend_ratio': [1.0, 1.0],
+            'spend_gap': [False, False],
+        }),
+    }
+
+  def _spec(
+      self, geos: Mapping[str, pd.DataFrame], has_spend: bool = True
+  ) -> dict[str, Any]:
+    return _finite_spec(
+        design_charts.largest_geos_chart(
+            geos,
+            self.names,
+            treatment_labels=[['Treatment'], ['Treatment']],
+            selected_design_id='cand2',
+            has_spend=has_spend,
+        )
+    )
+
+  def test_bars_by_share_coloured_by_group(self):
+    spec = self._spec(self.geos)
+    bars = _layer(spec, 'bar')
+    self.assertEqual(bars['transform'], [{'filter': _SELECTED}])
+    self.assertEqual(
+        bars['encoding']['y']['sort'], ['Beta (2)', 'Alpha', 'Beta (3)']
+    )
+    self.assertIsNone(bars['encoding']['color']['legend'])
+    self.assertEqual(
+        bars['encoding']['color']['scale'],
+        {
+            'domain': ['Treatment', 'Control', 'Excluded'],
+            'range': [charts.BLUE, charts.CONTROL_COLOR, charts.EXCLUDED_COLOR],
+        },
+    )
+    self.assertEqual(bars['encoding']['x']['scale'], {'domain': [0.0, 0.65]})
+    # Tick-aware precision, so 0.5% steps don't repeat labels.
+    self.assertEqual(bars['encoding']['x']['axis'], {'format': '~%'})
+    self.assertEqual(spec['height'], 3 * 18)
+    self.assertEqual(_params(spec)[charts.DESIGN_SELECTION]['value'], 'cand2')
+
+  def test_ties_sort_by_location(self):
+    # Equal shares in reverse location order: the location breaks the tie.
+    geos = {
+        'cand1': pd.DataFrame({
+            'location': ['5', '4'],
+            'group': ['Control', 'Control'],
+            'conversion_share': [0.2, 0.2],
+            'spend_share': [0.2, 0.2],
+            'spend_ratio': [1.0, 1.0],
+            'spend_gap': [False, False],
+        }),
+    }
+    spec = _finite_spec(
+        design_charts.largest_geos_chart(
+            geos,
+            {'4': 'Delta', '5': 'Echo'},
+            treatment_labels=[['Treatment']],
+            selected_design_id='cand1',
+        )
+    )
+    self.assertEqual(
+        _layer(spec, 'bar')['encoding']['y']['sort'], ['Delta', 'Echo']
+    )
+
+  def test_labels_mark_spend_gaps(self):
+    rows = [
+        row for row in _rows(self._spec(self.geos), 'label')
+        if row['design_id'] == 'cand1'
+    ]
+    self.assertEqual(
+        [(row['geo_name'], row['label'], row['label_x']) for row in rows],
+        [
+            ('Beta (3)', '12.5% ⚠', 0.5),
+            ('Beta (2)', '50.0% ⚠', 0.5),
+            ('Alpha', '25.0%', 0.25),
+        ],
+    )
+
+  def test_diamonds_mark_spend_shares(self):
+    spec = self._spec(self.geos)
+    self.assertEqual(
+        _layer(spec, 'point')['encoding']['x']['field'], 'spend_share'
+    )
+    self.assertIn('Share of spend', _tooltip_titles(_layer(spec, 'bar')))
+
+  @parameterized.named_parameters(
+      ('no_spend_data', True),
+      # No ⚠ and no room for a ◆, though the frames have spend shares.
+      ('spend_hidden', False),
+  )
+  def test_without_spend_marks(self, clear_spend):
+    if clear_spend:
+      geos = {
+          design_id: rows.assign(
+              spend_share=math.nan, spend_ratio=math.nan, spend_gap=False
+          )
+          for design_id, rows in self.geos.items()
+      }
+    else:
+      geos = self.geos
+    spec = self._spec(geos, has_spend=False)
+    self.assertEqual(
+        [layer['mark']['type'] for layer in spec['layer']], ['bar', 'text']
+    )
+    self.assertNotIn('Share of spend', _tooltip_titles(_layer(spec, 'bar')))
+    self.assertEqual(
+        [(row['label'], row['label_x']) for row in _rows(spec, 'label')],
+        [
+            ('12.5%', 0.125),
+            ('50.0%', 0.5),
+            ('25.0%', 0.25),
+            ('50.0%', 0.5),
+            ('25.0%', 0.25),
+        ],
+    )
+
+  def test_colours_follow_each_candidates_cells(self):
+    geos = {
+        'cand1': self.geos['cand1'],
+        'cand2': self.geos['cand2'].assign(
+            group=['Control', 'Treatment 1 · ads paused']
+        ),
+    }
+    spec = _finite_spec(
+        design_charts.largest_geos_chart(
+            geos,
+            self.names,
+            treatment_labels=[
+                ['Treatment'],
+                ['Treatment 1 · ads paused', 'Treatment 2 · spend increased'],
+            ],
+            selected_design_id='cand2',
+        )
+    )
+    scale = _layer(spec, 'bar')['encoding']['color']['scale']
+    # Like the assignment map, the first cell of each candidate is blue.
+    self.assertEqual(
+        dict(zip(scale['domain'], scale['range'])),
+        {
+            'Treatment': charts.treatment_color(0),
+            'Treatment 1 · ads paused': charts.treatment_color(0),
+            'Treatment 2 · spend increased': charts.treatment_color(1),
+            'Control': charts.CONTROL_COLOR,
+            'Excluded': charts.EXCLUDED_COLOR,
+        },
+    )
+
+
+def _with_series(
+    design_set: api.DesignSet, drift: float = 0.0
+) -> dict[str, api.Design]:
+  """Each candidate of `design_set` with counterfactual series."""
+  return {
+      design_id: report_test_utils.with_counterfactuals(design, drift)
+      for design_id, design in design_set.designs.items()
+  }
+
+
+class PretestChartsTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    sets = {
+        cells: report_test_utils.make_design_set(n_candidates=2, cells=cells)
+        for cells in (1, 2)
+    }
+    cls.designs = {
+        (1, 10.0): _with_series(sets[1], drift=10.0),
+        (1, -10.0): _with_series(sets[1], drift=-10.0),
+        (2, 10.0): _with_series(sets[2], drift=10.0),
+    }
+
+  def _aa_drifts(
+      self, cells: int, drift: float
+  ) -> dict[str, Sequence[report_data.AaDrift]]:
+    return {
+        design_id: report_data.aa_drift(design)
+        for design_id, design in self.designs[(cells, drift)].items()
+    }
+
+  @parameterized.named_parameters(('single_cell', 1), ('multi_cell', 2))
+  def test_pretest_fit_chart(self, cells):
+    fits = {
+        design_id: report_data.pretest_fit(design)
+        for design_id, design in self.designs[(cells, 10.0)].items()
+    }
+    multi_cell = cells > 1
+    spec = _finite_spec(
+        design_charts.pretest_fit_chart(
+            fits, selected_design_id=next(iter(fits)), multi_cell=multi_cell
+        )
+    )
+
+    self.assertEqual((spec['width'], spec['height']), (400, 200))
+    self.assertEqual(spec['transform'], [{'filter': _SELECTED}])
+    self.assertEqual(spec['mark']['point'], 'transparent')
+    self.assertEqual(spec['encoding']['x'], _DATE_X)
+    self.assertEqual(spec['encoding']['y']['scale'], {'zero': False})
+    self.assertEqual(
+        spec['encoding']['color']['legend'], {'symbolType': 'stroke'}
+    )
+    self.assertEqual(
+        spec['encoding']['color']['scale'],
+        {
+            'domain': ['Observed', 'Counterfactual'],
+            'range': [charts.OBSERVED_COLOR, charts.GREEN],
+        },
+    )
+    self.assertEqual('strokeDash' in spec['encoding'], multi_cell)
+    if multi_cell:
+      self.assertEqual(
+          spec['encoding']['strokeDash'],
+          {
+              'field': 'cell',
+              'legend': None,
+              'scale': {
+                  'domain': ['Treatment 1', 'Treatment 2'],
+                  'range': [[1, 0], [5, 3]],
+              },
+              'type': 'nominal',
+          },
+      )
+      self.assertEqual(
+          spec['encoding']['detail'], {'field': 'cell', 'type': 'nominal'}
+      )
+    self.assertEqual('Cell' in _tooltip_titles(spec), multi_cell)
+    self.assertCountEqual(
+        {row['design_id'] for row in _rows(spec, 'series')}, fits
+    )
+
+  def test_pretest_fit_chart_stroke_dash_keeps_only_first_cell_solid(self):
+    # Mix a single-cell candidate with a 3-cell candidate whose cells aren't in
+    # alphabetical or cell order: only 'Treatment' and 'Treatment 1' stay solid.
+    date = pd.Timestamp('2020-01-01')
+    fits = {
+        'cand1': pd.DataFrame({
+            'cell': ['Treatment', 'Treatment'],
+            'date': [date, date],
+            'series': ['Observed', 'Counterfactual'],
+            'conversions': [100.0, 99.0],
+        }),
+        'cand2': pd.DataFrame({
+            'cell': ['Treatment 2', 'Treatment 1', 'Treatment 3'],
+            'date': [date, date, date],
+            'series': ['Observed', 'Observed', 'Observed'],
+            'conversions': [50.0, 80.0, 60.0],
+        }),
+    }
+    spec = _finite_spec(
+        design_charts.pretest_fit_chart(
+            fits, selected_design_id='cand2', multi_cell=True
+        )
+    )
+    self.assertEqual(
+        spec['encoding']['strokeDash']['scale'],
+        {
+            'domain': [
+                'Treatment',
+                'Treatment 2',
+                'Treatment 1',
+                'Treatment 3',
+            ],
+            'range': [[1, 0], [5, 3], [1, 0], [5, 3]],
+        },
+    )
+
+  @parameterized.named_parameters(
+      ('rising', 1, 10.0, ['+300 (67% of MDE)', '+300 (50% of MDE)']),
+      ('falling', 1, -10.0, ['-300 (-67% of MDE)', '-300 (-50% of MDE)']),
+      (
+          'multi_cell',
+          2,
+          10.0,
+          [
+              'Treatment 1: +300 (67% of MDE)',
+              'Treatment 2: +300 (61% of MDE)',
+              'Treatment 1: +300 (50% of MDE)',
+              'Treatment 2: +300 (45% of MDE)',
+          ],
+      ),
+  )
+  def test_aa_drift_end_labels(self, cells, drift, expected):
+    drifts = self._aa_drifts(cells, drift)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts)), multi_cell=cells > 1
+        )
+    )
+    labelled = [row for row in _rows(spec, 'label') if row['label']]
+    self.assertEqual([row['label'] for row in labelled], expected)
+    self.assertEqual(
+        {row['date'] for row in labelled}, {'2020-03-30T00:00:00'}
+    )
+    (drift_line,) = [
+        layer
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+        and layer['encoding']['y']['field'] == 'drift'
+    ]
+    self.assertEqual('Cell' in _tooltip_titles(drift_line), cells > 1)
+    # Multi-cell lines and bands must stay split by cell.
+    detail = {'field': 'cell', 'type': 'nominal'}
+    self.assertEqual(drift_line['encoding']['detail'], detail)
+    self.assertEqual(_layer(spec, 'area')['encoding']['detail'], detail)
+
+  def test_aa_drift_chart(self):
+    drifts = self._aa_drifts(1, 10.0)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts))
+        )
+    )
+
+    self.assertEqual((spec['width'], spec['height']), (400, 200))
+    band = _layer(spec, 'area')
+    self.assertEqual(
+        band['transform'],
+        [
+            {'filter': _SELECTED},
+            {
+                'calculate': (
+                    'isValid(datum.mde_effect) ? -datum.mde_effect : null'
+                ),
+                'as': 'lower',
+            },
+        ],
+    )
+    self.assertEqual(
+        (band['encoding']['y']['field'], band['encoding']['y2']['field']),
+        ('lower', 'mde_effect'),
+    )
+    self.assertEqual(_layer(spec, 'rule')['encoding']['y']['field'], 'zero')
+    lines = {
+        layer['encoding']['y']['field']: layer['mark']
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+    }
+    self.assertEqual(lines['drift']['color'], charts.PURPLE)
+    self.assertEqual(lines['drift']['point'], 'transparent')
+    self.assertEqual(_layer(spec, 'area')['encoding']['x'], _DATE_X)
+    for edge in ('mde_effect', 'lower'):
+      self.assertEqual(lines[edge]['strokeDash'], [5, 4])
+    self.assertEqual(
+        [
+            layer['transform'][-1]['filter']
+            for layer in spec['layer']
+            if layer['mark']['type'] == 'text'
+        ],
+        [
+            "datum.label != '' && datum.drift >= 0",
+            "datum.label != '' && datum.drift < 0",
+        ],
+    )
+    rows = _rows(spec, 'drift_text')
+    self.assertEqual(rows[-1]['drift_text'], '+300')
+    self.assertEqual(rows[-1]['mde_effect_text'], '600')
+
+  def test_aa_drift_colours_and_stacks_cells(self):
+    drifts = self._aa_drifts(2, 10.0)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts)), multi_cell=True
+        )
+    )
+    (drift_line,) = [
+        layer
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+        and layer['encoding']['y']['field'] == 'drift'
+    ]
+    # Each candidate's first cell is blue, like the assignment map.
+    colors = {
+        'domain': ['Treatment 1', 'Treatment 2'],
+        'range': [charts.treatment_color(0), charts.treatment_color(1)],
+    }
+    self.assertEqual(drift_line['encoding']['color']['scale'], colors)
+    self.assertEqual(
+        _layer(spec, 'area')['encoding']['color']['scale'], colors
+    )
+    # Both cells end at +300, so their labels sit one row apart, each in its
+    # cell's colour.
+    rising = [
+        layer['mark']
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'text'
+        and layer['mark']['baseline'] == 'bottom'
+    ]
+    self.assertEqual(
+        [(mark['dy'], mark['color']) for mark in rising],
+        [(-6, colors['range'][0]), (-20, colors['range'][1])],
+    )
+
+  def test_aa_drift_chart_without_an_mde(self):
+    drifts = {
+        design_id: [
+            dataclasses.replace(
+                cell, frame=cell.frame.assign(mde_effect=math.nan)
+            )
+            for cell in cells
+        ]
+        for design_id, cells in self._aa_drifts(1, 10.0).items()
+    }
+    # Fails on NaN tokens, so the missing MDE serializes as null.
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts))
+        )
+    )
+    rows = _rows(spec, 'drift_text')
+    self.assertEqual(rows[-1]['mde_effect_text'], 'n/a')
+    # The end label leaves out the share of the MDE.
+    self.assertEqual(
+        [row['label'] for row in _rows(spec, 'label') if row['label']],
+        ['+300', '+300'],
+    )
+
+  def test_aa_drift_chart_needs_a_cell(self):
+    with self.assertRaisesRegex(ValueError, 'at least one cell'):
+      design_charts.aa_drift_chart({'cand1': []}, selected_design_id='cand1')
+
+
+def _collect_calcs(node: Any) -> dict[str, set[str]]:
+  """Collects `{field: {calculate_expr, ...}}` across a compiled spec."""
+  calcs: dict[str, set[str]] = {}
+  if isinstance(node, dict):
+    if 'calculate' in node and 'as' in node:
+      calcs.setdefault(node['as'], set()).add(node['calculate'])
+    for value in node.values():
+      for key, exprs in _collect_calcs(value).items():
+        calcs.setdefault(key, set()).update(exprs)
+  elif isinstance(node, list):
+    for item in node:
+      for key, exprs in _collect_calcs(item).items():
+        calcs.setdefault(key, set()).update(exprs)
+  return calcs
+
+
+class PowerSimulatorChartTest(parameterized.TestCase):
+
+  def _make_simulator(
+      self,
+      *,
+      spend_mode: report_data.SimulatorSpendMode = 'currency',
+      planning_cpic: float = 1.0,
+      cpic_is_user_goal: bool = True,
+      has_heavy_up: bool = False,
+      shared_type: api.ExperimentType | None = api.ExperimentType.HOLDBACK,
+      multi_cell: bool = False,
+      treatment_conversions: float | None = 500_000.0,
+      alpha_options: tuple[float, ...] = (0.05, 0.1, 0.2),
+      initial_alpha: float = 0.1,
+      initial_test_type: api.TestType = api.TestType.TWO_SIDED,
+  ) -> report_data.PowerSimulator:
+    bau = 40_000.0 if spend_mode == 'bau_pct' else None
+    max_pct = 100.0 if shared_type == api.ExperimentType.GO_DARK else None
+    cells = [
+        report_data.SimulatorCell(
+            design_id='d1',
+            cell='cell_1',
+            se_abs=3_500.0,
+            treatment_conversions=treatment_conversions,
+            bau_spend=bau,
+            max_bau_pct=100.0 if multi_cell else max_pct,
+        ),
+        report_data.SimulatorCell(
+            design_id='d2',
+            cell='cell_1',
+            se_abs=4_000.0,
+            treatment_conversions=treatment_conversions,
+            bau_spend=bau,
+            max_bau_pct=100.0 if multi_cell else max_pct,
+        ),
+    ]
+    cell_options: tuple[tuple[str, str], ...] = ()
+    if multi_cell:
+      cells.extend([
+          report_data.SimulatorCell(
+              design_id='d1',
+              cell='cell_2',
+              se_abs=3_800.0,
+              treatment_conversions=treatment_conversions,
+              bau_spend=bau,
+              max_bau_pct=None,
+          ),
+          report_data.SimulatorCell(
+              design_id='d2',
+              cell='cell_2',
+              se_abs=4_100.0,
+              treatment_conversions=treatment_conversions,
+              bau_spend=bau,
+              max_bau_pct=None,
+          ),
+      ])
+      cell_options = (
+          ('cell_1', 'Treatment 1 · ads paused'),
+          ('cell_2', 'Treatment 2 · spend increased'),
+      )
+    if spend_mode == 'bau_pct':
+      spend_slider = report_data.SliderRange(
+          minimum=5.0, maximum=300.0, step=1.0, initial=100.0
+      )
+    else:
+      spend_slider = report_data.SliderRange(
+          minimum=2_400.0, maximum=36_000.0, step=120.0, initial=12_000.0
+      )
+    cpic_slider = report_data.SliderRange(
+        minimum=0.2 * planning_cpic,
+        maximum=3.0 * planning_cpic,
+        step=0.02 * planning_cpic,
+        initial=planning_cpic,
+    )
+    return report_data.PowerSimulator(
+        cells=tuple(cells),
+        cell_options=cell_options,
+        selected_design_id='d1',
+        spend_mode=spend_mode,
+        spend_slider=spend_slider,
+        cpic_slider=cpic_slider,
+        planning_cpic=planning_cpic,
+        cpic_is_user_goal=cpic_is_user_goal,
+        initial_test_type=initial_test_type,
+        initial_alpha=initial_alpha,
+        alpha_options=alpha_options,
+        has_heavy_up=has_heavy_up,
+        shared_experiment_type=shared_type,
+        bell_x_domain=(-14_000.0, 35_000.0),
+    )
+
+  def test_single_cell_holdback_spec_structure_and_params(self):
+    sim = self._make_simulator(
+        alpha_options=(0.025, 0.05, 0.1, 0.2),
+        initial_alpha=0.025,
+        initial_test_type=api.TestType.ONE_SIDED,
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='$')
+    )
+
+    params = _params(spec)
+    self.assertCountEqual(
+        params,
+        ['sim_spend', 'sim_cpic', 'sim_sided', 'sim_alpha',
+         charts.DESIGN_SELECTION],
+    )
+    self.assertEqual(params['sim_spend']['value'], 12_000.0)
+    self.assertEqual(
+        params['sim_spend']['bind'],
+        {
+            'input': 'range',
+            'min': 2_400.0,
+            'max': 36_000.0,
+            'step': 120.0,
+            'name': 'Campaign spend ($): ',
+        },
+    )
+    self.assertEqual(params['sim_cpic']['value'], 1.0)
+    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target iCPA ($): ')
+    self.assertEqual(params['sim_sided']['value'], 'ONE_SIDED')
+    self.assertEqual(params['sim_alpha']['value'], 0.025)
+    self.assertEqual(
+        params['sim_alpha']['bind']['labels'],
+        ['0.025 (97.5%)', '0.05 (95%)', '0.10 (90%)', '0.20 (80%)'],
+    )
+    self.assertEqual(params[charts.DESIGN_SELECTION]['value'], 'd1')
+    self.assertEqual(
+        spec['resolve']['scale'],
+        {'x': 'independent', 'y': 'independent', 'color': 'independent'},
+    )
+
+    # Top-level vconcat: scorecard, hconcat(bell, icpa), takeaway.
+    self.assertLen(spec['vconcat'], 3)
+    scorecard, panels, takeaway = spec['vconcat']
+    self.assertEqual(scorecard['width'], 940)
+    self.assertEqual(scorecard['height'], 64)
+    bell, icpa = panels['hconcat']
+    self.assertEqual(panels['spacing'], 48)
+    self.assertEqual(bell['width'], 440)
+    self.assertEqual(bell['height'], 190)
+    self.assertEqual(
+        bell['title']['text'], 'Would the expected lift stand out from noise?'
+    )
+    self.assertEqual(
+        bell['layer'][0]['encoding']['x']['scale'],
+        {'domain': [-14_000.0, 35_000.0], 'nice': False},
+    )
+    self.assertTrue(all(layer['mark']['clip'] for layer in bell['layer']))
+
+    self.assertEqual(icpa['width'], 400)
+    self.assertEqual(icpa['height'], 190)
+    self.assertEqual(
+        icpa['title']['text'], 'How fast does the chance drop as iCPA rises?'
+    )
+    # Curve uses transparent points so hover tooltips work along the line.
+    self.assertEqual(icpa['layer'][0]['mark']['point'], 'transparent')
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['title'], 'Target iCPA ($)'
+    )
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['y']['scale'], {'domain': [0, 1]}
+    )
+    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Planning iCPA')
+    self.assertEqual(takeaway['width'], 940)
+    self.assertEqual(takeaway['height'], 59)
+
+    calcs = _collect_calcs(spec)
+    self.assertEqual(calcs['effective_spend'], {'sim_spend'})
+    self.assertIn(
+        "abs(round(datum.ci90_lo)) === 0 ? '0'",
+        next(iter(calcs['kpi_worst'])),
+    )
+    self.assertEqual(
+        calcs['worst_icpa'],
+        {'datum.ci90_lo >= 0.5 ? datum.spend / datum.ci90_lo : -1'},
+    )
+    self.assertEqual(
+        calcs['kpi_lift'],
+        {"(abs(round(datum.mu)) === 0 ? '0' : format(datum.mu, '+,.0f'))"},
+    )
+    (z_ci90,) = calcs['z_ci90']
+    self.assertRegex(
+        z_ci90, r"ONE_SIDED' \? 1\.28155156554\d* : 1\.64485362695"
+    )
+    (mde80,) = calcs['mde80']
+    self.assertRegex(mde80, r'\+ 0\.84162123357\d*\) \* datum\.se_abs')
+    kpi_power = next(iter(calcs['kpi_power']))
+    self.assertIn('0.799999999', kpi_power)
+    self.assertIn('min(datum.power, 0.7999)', kpi_power)
+    self.assertIn('min(datum.power, 0.4999)', kpi_power)
+    self.assertIn('0.799999999', next(iter(calcs['kpi_power_sub'])))
+    self.assertIn('<0.01%', next(iter(calcs['kpi_lift_sub'])))
+    (kpi_icpa,) = calcs['kpi_icpa']
+    self.assertIn(',.3f', kpi_icpa)
+    self.assertIn(',.4f', kpi_icpa)
+    (spend80_sub,) = calcs['kpi_spend80_sub']
+    # BAU share first, then the MDE at 80% power, else nothing.
+    self.assertIn('isValid(datum.bau_spend)', spend80_sub)
+    self.assertIn('" of treatment BAU"', spend80_sub)
+    self.assertIn('"MDE "', spend80_sub)
+    self.assertTrue(spend80_sub.endswith(": '')"))
+    # Substituted ternary in line1b must be parenthesized so `+` cannot bind
+    # tighter than `? :` in Vega expressions.
+    line1b = next(iter(calcs['line1b']))
+    self.assertStartsWith(
+        line1b, '"the chance of a conclusive result is " + (('
+    )
+    self.assertIn(')) + "; an 80% chance needs "', line1b)
+    (line2,) = calcs['line2']
+    self.assertIn('your $1.00 plan', line2)
+    # Guardrail cutoffs for planning iCPA 1.00 and starting spend 12,000, in
+    # the order the takeaway checks them.
+    cutoffs = [
+        'sim_cpic < 0.4999999995 ?',
+        'sim_cpic < 0.94999999905 ?',
+        'sim_cpic > 2.000000002 ?',
+        'datum.effective_spend > 24000.000024 ?',
+        'datum.effective_spend < 5999.999994 ?',
+        'sim_cpic > 1.05000000105',
+    ]
+    positions = [line2.index(cutoff) for cutoff in cutoffs]
+    self.assertEqual(positions, sorted(positions))
+    # Currency mode drops the `% of BAU` clause from the first line.
+    (line1,) = calcs['line1']
+    self.assertStartsWith(line1, '"\\u2192 With " + ("$" + format(datum.spend')
+    self.assertIn('("campaign spend")', line1)
+    self.assertNotIn('of BAU', line1)
+    # Red below 0.5x the plan, orange for the other warnings, grey otherwise.
+    (line2_color,) = calcs['line2_color']
+    self.assertStartsWith(
+        line2_color, f'sim_cpic < 0.4999999995 ? "{charts.RED}" : (('
+    )
+    self.assertIn(
+        'sim_cpic < 0.94999999905 || sim_cpic > 2.000000002'
+        ' || datum.effective_spend > 24000.000024'
+        ' || datum.effective_spend < 5999.999994',
+        line2_color,
+    )
+    self.assertTrue(
+        line2_color.endswith(f'"{charts.ORANGE}" : "{charts.GREY_700}")')
+    )
+    self.assertEqual(
+        takeaway['layer'][2]['encoding']['color'],
+        {'field': 'line2_color', 'scale': None, 'type': 'nominal'},
+    )
+
+  def test_multicell_bau_pct_adds_cell_pills_and_caps_go_dark(self):
+    sim = self._make_simulator(
+        spend_mode='bau_pct',
+        planning_cpic=6.5,
+        cpic_is_user_goal=False,
+        has_heavy_up=True,
+        shared_type=None,
+        multi_cell=True,
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='€')
+    )
+
+    params = _params(spec)
+    self.assertIn('sim_cell', params)
+    self.assertEqual(params['sim_cell']['value'], [{'cell': 'cell_1'}])
+    self.assertEqual(
+        params['sim_cell']['select'],
+        {
+            'type': 'point',
+            'fields': ['cell'],
+            'clear': False,
+            'toggle': False,
+            'on': (
+                'click[event.item && event.item.datum && event.item.datum.cell]'
+            ),
+        },
+    )
+    self.assertEqual(
+        params['sim_spend']['bind']['name'],
+        'Spend changed (% of treatment-geo BAU): ',
+    )
+    # Pills sit above the scorecard, scoped by cand_id (omitting design_id so
+    # pill clicks never trigger the report's candidate-selection handler).
+    top_vconcat = spec['vconcat'][0]['vconcat']
+    self.assertLen(top_vconcat, 2)
+    pill_rows = _rows(spec, 'x0')
+    d1_pills = [r for r in pill_rows if r['cand_id'] == 'd1']
+    self.assertEqual(
+        [r['label'] for r in d1_pills],
+        ['Treatment 1 · ads paused', 'Treatment 2 · spend increased'],
+    )
+    self.assertTrue(all('design_id' not in r for r in pill_rows))
+
+    # Non-user iCPA uses "Design iCPA" label and heavy-up diminishing returns.
+    icpa = spec['vconcat'][1]['hconcat'][1]
+    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Design iCPA')
+
+    calcs = _collect_calcs(spec)
+    self.assertIn(
+        'isValid(datum.max_bau_pct) ? min(sim_spend, datum.max_bau_pct)'
+        ' : sim_spend',
+        calcs['effective_spend'],
+    )
+    self.assertIn('changed spend', next(iter(calcs['line1'])))
+    self.assertIn('% of BAU)', next(iter(calcs['line1'])))
+    self.assertIn('diminishing returns', next(iter(calcs['line2'])))
+    self.assertIn('the \\u20ac6.50 design iCPA', next(iter(calcs['line2'])))
+
+  def test_mixed_single_and_multicell_candidates_scope_pills_and_fallback(self):
+    slider = report_data.SliderRange(
+        minimum=2_400.0, maximum=36_000.0, step=120.0, initial=12_000.0
+    )
+    cpic_slider = report_data.SliderRange(
+        minimum=0.2, maximum=3.0, step=0.02, initial=1.0
+    )
+    sim = report_data.PowerSimulator(
+        cells=(
+            report_data.SimulatorCell(
+                design_id='d1',
+                cell='cell_1',
+                se_abs=3_500.0,
+                treatment_conversions=500_000.0,
+                bau_spend=None,
+                max_bau_pct=None,
+            ),
+            report_data.SimulatorCell(
+                design_id='d2',
+                cell='cell_1',
+                se_abs=3_800.0,
+                treatment_conversions=500_000.0,
+                bau_spend=None,
+                max_bau_pct=None,
+            ),
+            report_data.SimulatorCell(
+                design_id='d2',
+                cell='cell_2',
+                se_abs=4_000.0,
+                treatment_conversions=500_000.0,
+                bau_spend=None,
+                max_bau_pct=None,
+            ),
+        ),
+        cell_options=(
+            ('cell_1', 'Treatment 1'),
+            ('cell_2', 'Treatment 2 · spend increased'),
+        ),
+        selected_design_id='d1',
+        spend_mode='currency',
+        spend_slider=slider,
+        cpic_slider=cpic_slider,
+        planning_cpic=1.0,
+        cpic_is_user_goal=True,
+        initial_test_type=api.TestType.TWO_SIDED,
+        initial_alpha=0.1,
+        alpha_options=(0.05, 0.1, 0.2),
+        has_heavy_up=True,
+        shared_experiment_type=None,
+        bell_x_domain=(-14_000.0, 35_000.0),
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='{USD}')
+    )
+    # Only multi-cell candidate d2 renders pills; single-cell d1 has none and
+    # rows carry default_cell/cand_cells so switching back from cell_2 falls
+    # back cleanly to d1's cell_1.
+    pill_rows = _rows(spec, 'x0')
+    self.assertEqual({r['cand_id'] for r in pill_rows}, {'d2'})
+    cell_rows = _rows(spec, 'trt_vol')
+    d1_row = next(r for r in cell_rows if r['design_id'] == 'd1')
+    self.assertEqual(d1_row['default_cell'], 'cell_1')
+    self.assertEqual(d1_row['cand_cells'], ['cell_1'])
+    # The bell and iCPA panel grids carry the same fallback fields.
+    for grid_field in ('z', 'c'):
+      grid_rows = next(
+          rows
+          for rows in spec['datasets'].values()
+          if rows and grid_field in rows[0] and 'se_abs' in rows[0]
+      )
+      self.assertTrue(
+          all('default_cell' in r and 'cand_cells' in r for r in grid_rows)
+      )
+    calcs = _collect_calcs(spec)
+    self.assertIn('{USD}1.00', next(iter(calcs['line2'])))
+
+  def test_single_cell_candidates_on_different_cells_have_no_pills(self):
+    cells = (
+        report_data.SimulatorCell(
+            design_id='d1',
+            cell='cell_1',
+            se_abs=3_500.0,
+            treatment_conversions=500_000.0,
+            bau_spend=None,
+            max_bau_pct=None,
+        ),
+        report_data.SimulatorCell(
+            design_id='d2',
+            cell='cell_2',
+            se_abs=3_800.0,
+            treatment_conversions=500_000.0,
+            bau_spend=None,
+            max_bau_pct=None,
+        ),
+    )
+    sim = dataclasses.replace(
+        self._make_simulator(),
+        cells=cells,
+        cell_options=(('cell_1', 'Treatment 1'), ('cell_2', 'Treatment 2')),
+    )
+    spec = _finite_spec(design_charts.power_simulator_chart(sim))
+    # Two cell names overall, but no candidate has more than one, so there
+    # is nothing to pick between: no pills and no cell filter.
+    self.assertNotIn('sim_cell', _params(spec))
+    cell_rows = _rows(spec, 'trt_vol')
+    self.assertTrue(all('default_cell' not in row for row in cell_rows))
+
+  @parameterized.named_parameters(
+      ('no_fields', 'Plain text', {}, '"Plain text"'),
+      ('empty_template', '', {'x': 'datum.x'}, "''"),
+      ('unused_field', 'Only text', {'x': 'datum.x'}, '"Only text"'),
+      (
+          'unknown_token_stays_literal',
+          'A {y} B',
+          {'x': 'datum.x'},
+          '"A {y} B"',
+      ),
+      (
+          'parenthesized_ternary',
+          'Is {v}!',
+          {'v': "a ? 'x' : 'y'"},
+          '"Is " + (a ? \'x\' : \'y\') + "!"',
+      ),
+      ('field_only', '{v}', {'v': 'datum.v'}, '(datum.v)'),
+  )
+  def test_vega_format(
+      self, template: str, exprs: dict[str, str], expected: str
+  ):
+    self.assertEqual(design_charts._vega_format(template, **exprs), expected)
+
+  @parameterized.named_parameters(
+      ('whole_step', 120.0, 0),
+      ('half_step', 0.5, 1),
+      ('quarter_step', 0.25, 2),
+      ('tiny_step_caps_at_four', 0.00002, 4),
+  )
+  def test_currency_spend_readout_decimals_follow_step(
+      self, step: float, want_decimals: int
+  ):
+    sim = dataclasses.replace(
+        self._make_simulator(),
+        spend_slider=report_data.SliderRange(
+            minimum=step, maximum=step * 300, step=step, initial=step * 100
+        ),
+    )
+    spec = _finite_spec(design_charts.power_simulator_chart(sim))
+    controls = spec['usermeta']['geoxControls']
+    self.assertEqual(controls['sim_spend']['decimals'], want_decimals)
+
+  @parameterized.named_parameters(
+      ('currency', 'currency', True, '$', '', 12_000.0, 'Planning iCPA'),
+      ('bau_pct', 'bau_pct', False, '', '%', 100.0, 'Design iCPA'),
+  )
+  def test_control_formats_in_usermeta(
+      self,
+      spend_mode: report_data.SimulatorSpendMode,
+      cpic_is_user_goal: bool,
+      want_prefix: str,
+      want_suffix: str,
+      want_plan: float,
+      want_cpic_label: str,
+  ):
+    sim = self._make_simulator(
+        spend_mode=spend_mode,
+        planning_cpic=0.005,
+        cpic_is_user_goal=cpic_is_user_goal,
+        shared_type=(
+            api.ExperimentType.HOLDBACK
+            if spend_mode == 'currency'
+            else api.ExperimentType.GO_DARK
+        ),
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='$')
+    )
+    self.assertEqual(
+        spec['usermeta']['geoxControls'],
+        {
+            'sim_spend': {
+                'prefix': want_prefix,
+                'suffix': want_suffix,
+                'decimals': 0,
+                'plan': want_plan,
+                'planLabel': 'Planned spend',
+                'resetLabel': 'Reset',
+            },
+            'sim_cpic': {
+                'prefix': '$',
+                'suffix': '',
+                # The readout follows the 0.0001 slider step.
+                'decimals': 4,
+                'plan': 0.005,
+                'planLabel': want_cpic_label,
+                'resetLabel': 'Reset',
+            },
+        },
+    )
+
+  @parameterized.named_parameters(
+      (
+          'empty_currency_standard_cpic',
+          '',
+          1.0,
+          ',.2f',
+          ',.2f',
+          'Target iCPA',
+      ),
+      (
+          'two_cent_cpic_keeps_ticks_distinct',
+          '$',
+          0.02,
+          ',.3f',
+          ',.4f',
+          'Target iCPA ($)',
+      ),
+      (
+          'sub_cent_cpic_adds_digits',
+          '$',
+          0.005,
+          ',.3f',
+          ',.4f',
+          'Target iCPA ($)',
+      ),
+  )
+  def test_currency_and_precision_formatting(
+      self,
+      currency_symbol: str,
+      planning_cpic: float,
+      want_fmt: str,
+      want_hover_fmt: str,
+      want_axis: str,
+  ):
+    sim = self._make_simulator(
+        planning_cpic=planning_cpic, treatment_conversions=None
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(
+            sim, currency_symbol=currency_symbol
+        )
+    )
+    params = _params(spec)
+    self.assertEqual(params['sim_cpic']['bind']['name'], f'{want_axis}: ')
+    icpa = spec['vconcat'][1]['hconcat'][1]
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['axis']['format'], want_fmt
+    )
+    self.assertEqual(icpa['layer'][0]['encoding']['x']['title'], want_axis)
+    # The axis spans exactly the slider range, without Vega's nice padding.
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['scale'],
+        {
+            'domain': [sim.cpic_slider.minimum, sim.cpic_slider.maximum],
+            'nice': False,
+        },
+    )
+    hover_labels = _collect_calcs(spec)['cpic_label']
+    self.assertLen(hover_labels, 2)
+    self.assertTrue(all(want_hover_fmt in label for label in hover_labels))
+    # The takeaway shows the live iCPA at the slider step's precision too, so
+    # it never reads the same as the plan it is compared with.
+    sim_cpic_text = f'format(sim_cpic, "{want_hover_fmt}")'
+    takeaway_calcs = _collect_calcs(spec)
+    self.assertIn(sim_cpic_text, next(iter(takeaway_calcs['line1'])))
+    self.assertIn(sim_cpic_text, next(iter(takeaway_calcs['line2'])))
+    # Missing treatment_conversions serializes cleanly as null (no NaN) and
+    # guards the lift division.
+    calcs = _collect_calcs(spec)
+    self.assertIn('isValid(datum.trt_vol)', next(iter(calcs['lift_pct'])))
+    if not currency_symbol:
+      self.assertNotIn('"" +', next(iter(calcs['kpi_spend80'])))
 
 
 if __name__ == '__main__':

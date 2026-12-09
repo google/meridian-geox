@@ -94,6 +94,10 @@ DOCS_INTRO_TO_DESIGN = f'{_DOCS}/intro-to-design'
 DOCS_EXPERIMENT_TYPES = f'{_DOCS}/types-of-experiments'
 DOCS_DATA_QUALITY = f'{_DOCS}/data-validation-and-quality-checks'
 DOCS_INTRO_TO_ANALYSIS = f'{_DOCS}/analysis-outputs'
+DOCS_TROUBLESHOOTING = f'{_DOCS}/troubleshooting'
+DOCS_GLOSSARY_CPIC = (
+    f'{_DOCS}/glossary#cost_per_incremental_conversion_cpic'
+)
 
 CHANCE_LEGEND = 'High ≥ 80% · Medium 50–80% · Low < 50%'
 
@@ -739,14 +743,20 @@ TARGETING_CSV_LABEL = 'Targeting CSV'
 DESIGN_REPORT_TITLE = 'GeoX experiment design'
 CHANCE_TILE_TITLE = 'Feasibility'
 CALENDAR_TITLE = 'When does the test run?'
+_ICPA_ANCHOR_GUIDANCE = (
+    'Anchor the target iCPA (cost per incremental conversion) to evidence:'
+    ' your historical iCPA, prior lift tests (GeoX or Conversion Lift) or a'
+    ' marketing mix model (MMM), not an aspirational goal. A lower iCPA makes'
+    ' the same spend look more powerful on paper only.'
+)
+_DIMINISHING_RETURNS_NOTE = (
+    'Extra spend usually converts less efficiently than average spend'
+    ' (diminishing returns), so plan for an iCPA above your historical average.'
+)
 CHANCE_HELP = (
     'Chance that the test returns a statistically significant result if your'
     ' goals hold, i.e. its power at the effect your goals imply. Assumes'
-    ' conversions respond linearly to spend. Anchor the target iCPA (cost per'
-    ' incremental conversion) to evidence: your historical iCPA, prior lift'
-    ' tests (GeoX or Conversion Lift) or a marketing mix model (MMM), not an'
-    ' aspirational goal. A lower iCPA makes the same spend look more powerful'
-    ' on paper only.'
+    f' conversions respond linearly to spend. {_ICPA_ANCHOR_GUIDANCE}'
 )
 MDE_HELP = (
     'Smallest relative change in treatment-geo conversions that the design'
@@ -3477,3 +3487,255 @@ def constraints_snippet(
           f'max_conversions_percent={existing.max_conversions_percent!r}'
       )
   return f"geox.Constraints({', '.join(args)})"
+
+
+# --------------------------------------------------------------------------
+# Interactive power simulator.
+# --------------------------------------------------------------------------
+
+SIMULATOR_TITLE = 'What if the spend or target iCPA changes?'
+SIMULATOR_GUIDE = (
+    'Adjust the controls above the scorecard. The noise level is fixed by the'
+    ' geo split; spend and iCPA set the expected lift (spend ÷ iCPA'
+    ' incremental conversions). Left: grey is what noise alone produces, blue'
+    ' is the expected lift, and the shaded part right of the red line is the'
+    ' chance of a statistically significant lift (for 1-sided and 2-sided'
+    ' tests alike). Right: how that chance falls as the iCPA rises. Worst'
+    ' case: the lower end of the 90% confidence interval, whichever alpha you'
+    ' pick, and the iCPA it implies. Max detectable iCPA: the highest iCPA'
+    ' at which this spend still has an 80% chance; it should be at or above'
+    f' the iCPA you expect. {_ICPA_ANCHOR_GUIDANCE}'
+)
+SIMULATOR_TIP_TITLE = 'Setting the target iCPA.'
+SIMULATOR_CHOOSE_LINK_LABEL = 'How to choose it'
+SIMULATOR_GLOSSARY_LINK_LABEL = 'Glossary: iCPA'
+
+SIMULATOR_CELL_PROMPT = 'Cell:'
+SIMULATOR_TEST_CONTROL_LABEL = 'Test: '
+SIMULATOR_TEST_OPTIONS = (
+    ('ONE_SIDED', '1-sided (lift only)'),
+    ('TWO_SIDED', '2-sided'),
+)
+SIMULATOR_ALPHA_CONTROL_LABEL = 'Alpha (confidence): '
+SIMULATOR_PLANNED_SPEND_LABEL = 'Planned spend'
+SIMULATOR_RESET_LABEL = 'Reset'
+SIMULATOR_UNAVAILABLE_NOTE = (
+    "The simulator can't show this candidate because its MDE could not be"
+    ' evaluated for every cell. Select another candidate to try other spends'
+    ' and target iCPAs.'
+)
+
+SIMULATOR_KPI_TITLES = (
+    'CONCLUSIVE-RESULT CHANCE',
+    'EXPECTED EXTRA CONVERSIONS',
+    'WORST CASE (90% CONF.)',
+    'SPEND FOR AN 80% CHANCE',
+    'MAX DETECTABLE iCPA',
+)
+SIMULATOR_KPI_CHANCE_TIERS = (
+    'High (≥ 80%)',
+    'Medium (50–80%)',
+    'Low (< 50%)',
+)
+SIMULATOR_LIFT_PREFIX = 'Lift: '
+SIMULATOR_LIFT_TINY = '<0.01%'
+SIMULATOR_WORST_ICPA_PREFIX = 'iCPA up to '
+SIMULATOR_WORST_NEGATIVE = 'could be zero or negative'
+SIMULATOR_OF_BAU_SUFFIX = ' of treatment BAU'
+SIMULATOR_MDE_PREFIX = 'MDE '
+SIMULATOR_ICPA_MEETS_TARGET = '≥ target iCPA ✓'
+SIMULATOR_ICPA_BELOW_TARGET = 'below target iCPA ⚠'
+
+SIMULATOR_BELL_TITLE = 'Would the expected lift stand out from noise?'
+SIMULATOR_BELL_X_TITLE = 'Incremental conversions over the test'
+SIMULATOR_ICPA_TITLE = 'How fast does the chance drop as iCPA rises?'
+SIMULATOR_ICPA_Y_TITLE = 'Chance of a conclusive result'
+SIMULATOR_TOOLTIP_ICPA = 'iCPA'
+SIMULATOR_TOOLTIP_CHANCE = 'Chance'
+SIMULATOR_TAKEAWAY_LINE1 = (
+    '→ With {spend} of {phrase}{bau_pct} at a {cpic} iCPA:'
+)
+SIMULATOR_TAKEAWAY_BAU_PCT = ' ({pct}% of BAU)'
+SIMULATOR_TAKEAWAY_LINE1B = (
+    'the chance of a conclusive result is {power}; an 80% chance needs'
+    ' {spend80}.'
+)
+
+
+def simulator_icpa_tip(*, has_heavy_up: bool) -> str:
+  """Returns the target-iCPA guidance callout text under the simulator."""
+  if has_heavy_up:
+    return f'{_ICPA_ANCHOR_GUIDANCE} {_DIMINISHING_RETURNS_NOTE}'
+  return _ICPA_ANCHOR_GUIDANCE
+
+
+def _validate_spend_mode(spend_mode: str) -> None:
+  if spend_mode not in ('currency', 'bau_pct'):
+    raise ValueError(
+        f"spend_mode must be 'currency' or 'bau_pct', got {spend_mode!r}."
+    )
+
+
+def simulator_spend_control_label(
+    experiment_type: api.ExperimentType | None,
+    *,
+    spend_mode: Literal['currency', 'bau_pct'],
+    currency_symbol: str = '',
+) -> str:
+  """Returns the range-slider label for the simulator's spend control."""
+  _validate_spend_mode(spend_mode)
+  if spend_mode == 'bau_pct':
+    if experiment_type == api.ExperimentType.GO_DARK:
+      subject = 'Spend paused'
+    elif experiment_type == api.ExperimentType.HEAVY_UP:
+      subject = 'Extra spend'
+    else:
+      subject = 'Spend changed'
+    return f'{subject} (% of treatment-geo BAU): '
+  label = spend_terms(experiment_type).label
+  unit = f' ({currency_symbol})' if currency_symbol else ''
+  return f'{label}{unit}: '
+
+
+def simulator_spend_phrase(
+    experiment_type: api.ExperimentType | None,
+    *,
+    spend_mode: Literal['currency', 'bau_pct'],
+) -> str:
+  """Returns the lowercase spend noun used in the simulator takeaway."""
+  _validate_spend_mode(spend_mode)
+  if spend_mode == 'bau_pct':
+    if experiment_type == api.ExperimentType.GO_DARK:
+      return 'paused spend'
+    if experiment_type == api.ExperimentType.HEAVY_UP:
+      return 'extra spend'
+    return 'changed spend'
+  return spend_terms(experiment_type).label.lower()
+
+
+def simulator_cpic_axis_title(currency_symbol: str = '') -> str:
+  """Returns the iCPA axis title (`'Target iCPA ($)'` or `'Target iCPA'`)."""
+  if currency_symbol:
+    return f'Target iCPA ({currency_symbol})'
+  return 'Target iCPA'
+
+
+def simulator_cpic_rule_label(*, cpic_is_user_goal: bool) -> str:
+  """Returns the vertical reference-rule label on the iCPA power curve."""
+  return 'Planning iCPA' if cpic_is_user_goal else 'Design iCPA'
+
+
+def simulator_alpha_label(alpha: float) -> str:
+  """Formats an alpha radio option, e.g. `'0.10 (90%)'` or `'0.025 (97.5%)'`."""
+  if not 0 < alpha < 1:
+    raise ValueError(f'alpha must be in (0, 1), got {alpha}.')
+  rounded_alpha = round(alpha, 2)
+  alpha_text = (
+      f'{alpha:.2f}'
+      if rounded_alpha > 0 and math.isclose(alpha, rounded_alpha, abs_tol=1e-9)
+      else f'{alpha:g}'
+  )
+  confidence = (1.0 - alpha) * 100.0
+  rounded_conf = round(confidence)
+  if rounded_conf < 100 and math.isclose(
+      confidence, rounded_conf, abs_tol=1e-9
+  ):
+    conf_text = f'{confidence:.0f}%'
+  elif float(f'{confidence:g}') >= 100.0:
+    conf_text = '>99.9999%'
+  else:
+    conf_text = f'{confidence:g}%'
+  return f'{alpha_text} ({conf_text})'
+
+
+@dataclasses.dataclass(frozen=True)
+class SimulatorGuardrails:
+  """Guardrail messages shown on the bottom line of the power simulator.
+
+  The four iCPA-comparison fields contain a single `{cpic}` placeholder where
+  the chart substitutes the live formatted slider value.
+
+  Attributes:
+    unrealistic_cpic: Warning when simulated iCPA is below `0.5×` the plan.
+    optimistic_cpic: Warning when simulated iCPA is below `0.95×` the plan.
+    very_conservative_cpic: Warning when simulated iCPA exceeds `2×` the plan.
+    spend_high: Warning when simulated spend exceeds `2×` the starting plan.
+    spend_low: Warning when simulated spend is below `0.5×` the starting plan.
+    conservative_cpic: Note when simulated iCPA exceeds `1.05×` the plan.
+    aligned: Default message when spend and iCPA align with the starting plan.
+  """
+
+  unrealistic_cpic: str
+  optimistic_cpic: str
+  very_conservative_cpic: str
+  spend_high: str
+  spend_low: str
+  conservative_cpic: str
+  aligned: str
+
+  def __post_init__(self):
+    for field_name in (
+        'unrealistic_cpic',
+        'optimistic_cpic',
+        'very_conservative_cpic',
+        'conservative_cpic',
+    ):
+      text = getattr(self, field_name)
+      if text.count('{cpic}') != 1:
+        raise ValueError(
+            f'{field_name} must contain {{cpic}} once, got {text!r}.'
+        )
+
+
+def simulator_guardrails(
+    *,
+    planning_cpic: float,
+    cpic_is_user_goal: bool,
+    has_heavy_up: bool,
+    currency_symbol: str = '',
+) -> SimulatorGuardrails:
+  """Builds the seven guardrail messages anchored on `planning_cpic`."""
+  if not 0 < planning_cpic < math.inf:
+    raise ValueError(
+        f'planning_cpic must be finite and positive, got {planning_cpic}.'
+    )
+  digits = icpd_digits(planning_cpic, min_digits=2)
+  plan_money = format_money(planning_cpic, currency_symbol, digits)
+  plan_ref = (
+      f'your {plan_money} plan'
+      if cpic_is_user_goal
+      else f'the {plan_money} design iCPA'
+  )
+  if has_heavy_up:
+    aligned = f'ℹ {_DIMINISHING_RETURNS_NOTE}'
+  elif cpic_is_user_goal:
+    aligned = f'✓ Target iCPA aligns with your planning iCPA ({plan_money}).'
+  else:
+    aligned = f'✓ Target iCPA aligns with the design iCPA ({plan_money}).'
+  return SimulatorGuardrails(
+      unrealistic_cpic=(
+          f'⚠ Unrealistic iCPA ({{cpic}}, <0.5× {plan_ref}): overstates power'
+          ' unless backed by MMM or prior lift tests.'
+      ),
+      optimistic_cpic=(
+          f'⚠ Target iCPA ({{cpic}}) is below {plan_ref}: optimistic unless'
+          ' backed by MMM or prior lift tests.'
+      ),
+      very_conservative_cpic=(
+          f'⚠ Target iCPA ({{cpic}}, >2× {plan_ref}): very conservative —'
+          ' requires much more spend for 80% power.'
+      ),
+      spend_high=(
+          '⚠ Simulated spend is >2× the starting plan: check whether treatment'
+          ' geos can deliver this volume.'
+      ),
+      spend_low=(
+          '⚠ Simulated spend is <0.5× the starting plan: check whether the'
+          ' test reaches enough power.'
+      ),
+      conservative_cpic=(
+          f'ℹ Target iCPA ({{cpic}}) is above {plan_ref} (conservative'
+          ' assumption).'
+      ),
+      aligned=aligned,
+  )

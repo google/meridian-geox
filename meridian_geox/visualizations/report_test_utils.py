@@ -221,6 +221,8 @@ def make_design_set(
     budgets: Mapping[str, float] | None = None,
     cpics: Mapping[str, float] | None = None,
     include_metrics: bool = False,
+    time_granularity: api.TimeGranularity = api.TimeGranularity.DAILY,
+    drift: float | None = None,
 ) -> api.DesignSet:
   """Returns a design set with candidates of increasing MDE and budget.
 
@@ -234,6 +236,9 @@ def make_design_set(
     cpics: iCPA per cell; overrides the default iCPAs.
     include_metrics: Whether the shared pretest data has spend and
       conversions columns (see `make_data`).
+    time_granularity: Granularity of the pretest data and the designs.
+    drift: If set, every design gets counterfactual series drifting by this
+      much (see `with_counterfactuals`).
 
   Returns:
     The design set, with design metrics for every cell.
@@ -245,7 +250,12 @@ def make_design_set(
   if n_geos <= cells * 2:
     raise ValueError(f'n_geos must be > 2 x cells = {cells * 2}, got {n_geos}.')
   geos = locations(n_geos)
-  data = make_data(geos, include_metrics=include_metrics)
+  data = make_data(
+      geos,
+      cells=cells,
+      include_metrics=include_metrics,
+      time_granularity=time_granularity,
+  )
   designs = {}
   metrics = []
   for k in range(n_candidates):
@@ -265,6 +275,7 @@ def make_design_set(
         budget=budget,
         data=data,
         target_budget=target_budget,
+        time_granularity=time_granularity,
     )
     if budgets is not None:
       design = dataclasses.replace(design, constraints=api.Constraints(
@@ -277,6 +288,8 @@ def make_design_set(
           cast(api.DesignConfig, design.design_config),
           cost_per_incremental_conversion=dict(cpics),
       ))
+    if drift is not None:
+      design = with_counterfactuals(design, drift=drift)
     designs[design_id] = design
     for cell, per_cell in design.designs.items():
       metrics.append({

@@ -96,6 +96,11 @@ class DesignSummarizerTest(absltest.TestCase):
 
     specs = _extract_chart_specs(html)
     self.assertIn('calendar-chart', specs)
+    self.assertIn('comparison-map', specs)
+    self.assertLess(
+        html.index('<card id="scenario"'),
+        html.index('<card id="comparison" data-report-view="full_only">'),
+    )
 
   def test_summarize_multicell_weekly_without_test_start(self):
     design_set = report_test_utils.make_design_set(
@@ -127,9 +132,15 @@ class DesignSummarizerTest(absltest.TestCase):
     )
     self.assertIn('Incremental spend', html)
     self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target iCPA €6.50', html)
-    self.assertEqual(
-        list(_extract_chart_specs(html)),
-        ['exec-sensitivity-1', 'exec-sensitivity-2'],
+    # No calendar without a start date, nor map without a map config.
+    self.assertCountEqual(
+        _extract_chart_specs(html),
+        [
+            'exec-sensitivity-1',
+            'exec-sensitivity-2',
+            'tradeoff-chart',
+            'power-simulator',
+        ],
     )
 
   def test_summarize_default_goals_and_unscored_leading_design(self):
@@ -231,6 +242,31 @@ class DesignSummarizerTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
         summarizer.summarize(empty_set)
 
+  def test_summarize_adds_the_comparison_diagnostics(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    geos = report_test_utils.locations(12)
+    data = report_test_utils.make_data(geos, include_metrics=True)
+    for design_id, design in design_set.designs.items():
+      design_set.designs[design_id] = report_test_utils.with_counterfactuals(
+          dataclasses.replace(design, data=data)
+      )
+    # The geo with the most conversions.
+    summarizer = design_summarizer.DesignSummarizer(
+        geo_metadata={geos[-1]: 'Springfield'}
+    )
+
+    specs = _extract_chart_specs(summarizer.summarize(design_set))
+
+    self.assertContainsSubset(
+        ['largest-geos', 'pretest-fit', 'aa-drift'], specs
+    )
+    rows = next(
+        rows
+        for rows in specs['largest-geos']['datasets'].values()
+        if rows and 'geo_name' in rows[0]
+    )
+    self.assertIn('Springfield', {row['geo_name'] for row in rows})
+
   def test_summarize_adds_the_data_quality_card(self):
     design_id = 'cand0000-0000-0000-0000-000000000000'
     design_set = api.DesignSet(
@@ -247,6 +283,9 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn('<card id="quality" data-report-view="full_only">', html)
     self.assertIn('Pretest data quality', html)
     self.assertIn('quality-totals', _extract_chart_specs(html))
+    self.assertLess(
+        html.index('<card id="comparison"'), html.index('<card id="quality"')
+    )
 
   def test_summarize_omits_the_data_quality_card_without_conversions(self):
     design_set = report_test_utils.make_design_set(n_candidates=1)

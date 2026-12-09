@@ -14,11 +14,12 @@
 
 """Tests for GeoX design HTML card builders."""
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import datetime
 import html as html_lib
 import json
+import math
 from typing import Any, cast
 
 from absl.testing import absltest
@@ -1732,6 +1733,877 @@ class DataQualityCardTest(parameterized.TestCase):
   def test_without_pretest_data(self):
     design = dataclasses.replace(self.design, data=None)
     self.assertIsNone(design_cards.data_quality_card(design, names={}))
+
+
+def _comparison_set(
+    cells: int = 1,
+    time_granularity: api.TimeGranularity = api.TimeGranularity.DAILY,
+) -> api.DesignSet:
+  """Three candidates with pretest conversions, spend and counterfactuals."""
+  return report_test_utils.make_design_set(
+      n_candidates=3,
+      cells=cells,
+      include_metrics=True,
+      time_granularity=time_granularity,
+      drift=10.0,
+  )
+
+
+def _default_goals(
+    design_set: api.DesignSet, **goals: Any
+) -> report_data.DesignGoals:
+  """`goals`, with the budget and iCPA goals defaulted from the design."""
+  _, design = report_test_utils.first_design(design_set)
+  return report_data.default_goals(design, report_data.DesignGoals(**goals))
+
+
+def _comparison_card(
+    design_set: api.DesignSet,
+    goals: report_data.DesignGoals,
+    names: Mapping[str, str] | None = None,
+    **kwargs: Any,
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+  return design_cards.candidate_comparison_card(
+      design_set,
+      goals=goals,
+      summaries=report_data.design_summaries(design_set, goals),
+      names=names or {},
+      currency_symbol='$',
+      **kwargs,
+  )
+
+
+def _map_designs(
+    design_set: api.DesignSet, fn: Callable[[str, api.Design], api.Design]
+) -> api.DesignSet:
+  """Copy of `design_set` with `fn(design_id, design)` for each design."""
+  return dataclasses.replace(
+      design_set,
+      designs={
+          design_id: fn(design_id, design)
+          for design_id, design in design_set.designs.items()
+      },
+  )
+
+
+def _with_cell_1(design: api.Design, **changes: Any) -> api.Design:
+  """Copy of `design` with `changes` to its `cell_1` design."""
+  return dataclasses.replace(
+      design,
+      designs={
+          'cell_1': dataclasses.replace(design.designs['cell_1'], **changes)
+      },
+  )
+
+
+def _mixed_single_cell_set() -> api.DesignSet:
+  """A holdback candidate and a go-dark candidate in one design set."""
+  holdback = report_test_utils.make_design_set(n_candidates=1)
+  go_dark = report_test_utils.make_design_set(
+      n_candidates=1, types=[api.ExperimentType.GO_DARK]
+  )
+  _, go_dark_design = report_test_utils.first_design(go_dark)
+  go_dark_id = 'cand0001-0000-0000-0000-000000000000'
+  return api.DesignSet(
+      designs={**holdback.designs, go_dark_id: go_dark_design},
+      design_metrics=pd.concat(
+          [
+              cast(pd.DataFrame, holdback.design_metrics),
+              cast(pd.DataFrame, go_dark.design_metrics).assign(
+                  design_id=go_dark_id
+              ),
+          ],
+          ignore_index=True,
+      ),
+  )
+
+
+def _layout(blocks: Sequence[formatter.Spec | None]) -> list[Any]:
+  """IDs (or type names) of the blocks, as nested lists for rows."""
+  return [
+      _layout(block.specs)
+      if isinstance(block, formatter.RowSpec)
+      else getattr(block, 'id', '') or type(block).__name__
+      for block in blocks
+      if block is not None
+  ]
+
+
+def _specs_by_id(blocks: Sequence[formatter.Spec]) -> dict[str, Any]:
+  """Charts and tables among the blocks and their rows, by ID."""
+  specs = {}
+  for block in blocks:
+    children = block.specs if isinstance(block, formatter.RowSpec) else [block]
+    for spec in children:
+      if isinstance(spec, (formatter.ChartSpec, formatter.TableSpec)):
+        specs[spec.id] = spec
+  return specs
+
+
+class CandidateComparisonCardTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    cls.design_set = _comparison_set()
+    cls.card_spec, cls.blocks = _comparison_card(
+        cls.design_set, _default_goals(cls.design_set)
+    )
+    cls.specs = _specs_by_id(cls.blocks)
+    # The fixture's candidates rank in design order.
+    cls.design_ids = list(cls.design_set.designs)
+
+  def test_guide_notes_candidates_without_an_icpa(self):
+    metrics = cast(pd.DataFrame, self.design_set.design_metrics).copy()
+    first = metrics['design_id'] == self.design_ids[0]
+    metrics.loc[first, 'mde_abs'] = math.nan
+    design_set = dataclasses.replace(self.design_set, design_metrics=metrics)
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    guide = _specs_by_id(blocks)['tradeoff-chart'].reading_guide
+    self.assertIn(
+        'Candidates without a max detectable iCPA are left out', guide
+    )
+    # Every candidate in the unchanged fixture has an iCPA, so no note.
+    self.assertNotIn('left out', self.specs['tradeoff-chart'].reading_guide)
+
+  def test_card_lays_out_the_comparison(self):
+    self.assertEqual(
+        self.card_spec,
+        formatter.CardSpec(
+            id='comparison',
+            title=report_text.COMPARISON_TITLE,
+            report_view='full_only',
+            cue=report_text.COMPARISON_CUE,
+        ),
+    )
+    self.assertEqual(
+        _layout(self.blocks),
+        [
+            ['candidate-table', 'tradeoff-chart'],
+            ['largest-geos'],
+            ['pretest-fit', 'aa-drift'],
+            'SectionSpec',
+            'power-simulator',
+            'CalloutSpec',
+        ],
+    )
+
+  def test_single_candidate_skips_the_comparison_but_keeps_the_simulator(
+      self,
+  ):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    card_spec, blocks = _comparison_card(
+        design_set,
+        _default_goals(design_set),
+        map_blocks=[formatter.TextSpec('Map'), formatter.TextSpec('Legend')],
+    )
+    self.assertIsNone(card_spec.cue)
+    # The map row and the pretest-series note stay, followed by the power
+    # simulator; the ranked table and tradeoff chart go.
+    self.assertEqual(
+        _layout(blocks),
+        [
+            [['TextSpec', 'TextSpec']],
+            'TextSpec',
+            'SectionSpec',
+            'power-simulator',
+            'CalloutSpec',
+        ],
+    )
+
+  def test_design_icpa_alone_is_not_named_as_a_goal(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=3, target_budget=None
+    )
+    # A design iCPA too high for any candidate to detect.
+    goals = report_data.DesignGoals(target_cpic=100.0, cpic_from_design=True)
+    summaries = report_data.design_summaries(design_set, goals)
+    self.assertFalse(any(s.feasible for s in summaries))
+    _, blocks = _comparison_card(design_set, goals)
+    takeaways = _specs_by_id(blocks)['tradeoff-chart'].candidate_descriptions
+    for summary in summaries:
+      self.assertEqual(
+          takeaways[summary.design_id],
+          report_text.tradeoff_takeaway(
+              summary.rank,
+              mde=summary.max_mde,
+              spend=summary.total_spend,
+              spend_label='Campaign spend',
+              meets_goals=None,
+              currency_symbol='$',
+          ),
+      )
+
+  def test_design_icpa_miss_does_not_fail_the_users_mde_goal(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=3, target_budget=None
+    )
+    # Every candidate meets the user's MDE goal but misses an iCPA that was
+    # filled in from the design.
+    goals = report_data.DesignGoals(
+        target_mde=0.05, target_cpic=100.0, cpic_from_design=True
+    )
+    summaries = report_data.design_summaries(design_set, goals)
+    self.assertTrue(all(s.meets_mde for s in summaries))
+    self.assertFalse(any(s.feasible for s in summaries))
+    _, blocks = _comparison_card(design_set, goals)
+    takeaways = _specs_by_id(blocks)['tradeoff-chart'].candidate_descriptions
+    for summary in summaries:
+      self.assertEqual(
+          takeaways[summary.design_id],
+          report_text.tradeoff_takeaway(
+              summary.rank,
+              mde=summary.max_mde,
+              spend=summary.total_spend,
+              spend_label='Campaign spend',
+              meets_goals=True,
+              currency_symbol='$',
+          ),
+      )
+
+  def test_map_blocks_stack_beside_the_largest_geos(self):
+    _, blocks = _comparison_card(
+        self.design_set,
+        _default_goals(self.design_set),
+        map_blocks=[formatter.TextSpec('Map'), formatter.TextSpec('Legend')],
+    )
+    self.assertEqual(
+        _layout(blocks)[1], [['TextSpec', 'TextSpec'], 'largest-geos']
+    )
+
+  def test_ranked_table(self):
+    # Reverse design_metrics so ranking (feasible cand1, cand0, then infeasible
+    # cand2) differs from design order, and vary p_value + r2 across rows.
+    design_set = report_test_utils.with_metric(
+        self.design_set, 'cell_1', 'r2', 0.799
+    )
+    p_values = dict(zip(self.design_ids, (0.01, 0.5, float('nan'))))
+    design_set = _map_designs(
+        dataclasses.replace(
+            design_set,
+            design_metrics=cast(
+                pd.DataFrame, design_set.design_metrics
+            ).iloc[::-1],
+        ),
+        lambda design_id, design: _with_cell_1(
+            design, p_value=p_values[design_id]
+        ),
+    )
+    cand0, cand1, cand2 = self.design_ids
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    table = _specs_by_id(blocks)['candidate-table']
+
+    self.assertEqual(
+        table.column_headers,
+        (
+            'Option',
+            'Chance',
+            'MDE',
+            'Campaign spend',
+            'Max iCPA',
+            'Share',
+            'Fit R²',
+            'AA',
+        ),
+    )
+    self.assertEqual(table.row_ids, (cand1, cand0, cand2))
+    self.assertEqual(
+        table.row_values,
+        (
+            (
+                '★ Option 1',
+                'High · 88%',
+                '2.0%',
+                '$10.5k',
+                '$1.14',
+                '12%',
+                '0.799',
+                '✓',
+            ),
+            (
+                'Option 2',
+                'High · 98%',
+                '1.5%',
+                '$8.0k',
+                '$1.50',
+                '11%',
+                '0.799',
+                '✗',
+            ),
+            (
+                'Option 3',
+                'Medium · 74%',
+                '2.5%',
+                '$13.0k',
+                '$0.92',
+                '13%',
+                '0.799',
+                'n/a',
+            ),
+        ),
+    )
+    self.assertEqual(table.row_tones, ('success', 'error', 'neutral'))
+    self.assertTrue(table.selectable)
+    self.assertIsNone(table.description)
+    self.assertEqual(
+        table.reading_guide,
+        report_text.ranked_table_guide(
+            with_chance=True, has_budget=True, has_target_cpic=False
+        ),
+    )
+    self.assertEqual(list(table.candidate_descriptions), [cand1, cand0, cand2])
+
+  def test_ranked_table_drops_the_chance_without_an_icpa_goal(self):
+    _, blocks = _comparison_card(
+        self.design_set, report_data.DesignGoals(target_mde=0.05)
+    )
+    table = _specs_by_id(blocks)['candidate-table']
+    self.assertNotIn('Chance', table.column_headers)
+    self.assertEqual(
+        table.reading_guide, report_text.ranked_table_guide(with_chance=False)
+    )
+
+  def test_design_default_icpa_uses_planned_spend_and_no_goal_verdict(self):
+    # No budget goal and no explicit user goals: only the design's iCPA.
+    design_set = report_test_utils.make_design_set(
+        n_candidates=3, target_budget=None
+    )
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    specs = _specs_by_id(blocks)
+    first_id = next(iter(design_set.designs))
+    self.assertEqual(
+        specs['candidate-table'].reading_guide,
+        report_text.ranked_table_guide(
+            with_chance=True, has_budget=False, has_target_cpic=False
+        ),
+    )
+    self.assertEndsWith(
+        specs['candidate-table'].candidate_descriptions[first_id],
+        'of a conclusive result at the planned spend.',
+    )
+    self.assertEqual(
+        specs['tradeoff-chart'].candidate_descriptions[first_id],
+        report_text.tradeoff_takeaway(
+            1,
+            mde=0.015,
+            spend=8_000.0,
+            spend_label='Campaign spend',
+            meets_goals=None,
+            currency_symbol='$',
+        ),
+    )
+
+  def test_tradeoff_chart(self):
+    chart = self.specs['tradeoff-chart']
+    # The view pills stack above the plot.
+    self.assertIn('vconcat', json.loads(chart.chart_json))
+    self.assertEqual(
+        chart.reading_guide,
+        report_text.tradeoff_guide(
+            *report_text.spend_definition(api.ExperimentType.HOLDBACK),
+            cpic_view=True,
+            mde_zone=False,
+            cpic_zone=False,
+        ),
+    )
+    takeaways = chart.candidate_descriptions
+    self.assertEqual(list(takeaways), self.design_ids)
+    # Option 3 spends more than the budget goal.
+    self.assertEqual(
+        takeaways[self.design_ids[0]],
+        report_text.tradeoff_takeaway(
+            1,
+            mde=0.015,
+            spend=8_000.0,
+            spend_label='Campaign spend',
+            meets_goals=True,
+            currency_symbol='$',
+        ),
+    )
+    self.assertEqual(
+        takeaways[self.design_ids[2]],
+        report_text.tradeoff_takeaway(
+            3,
+            mde=0.025,
+            spend=13_000.0,
+            spend_label='Campaign spend',
+            meets_goals=False,
+            currency_symbol='$',
+        ),
+    )
+
+  def test_omits_tradeoff_chart_when_no_candidate_can_be_plotted(self):
+    design_set = _map_designs(
+        self.design_set,
+        lambda _, design: _with_cell_1(
+            design, minimum_detectable_effect=float('nan')
+        ),
+    )
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    self.assertEqual(_layout(blocks)[0], ['candidate-table'])
+
+  @parameterized.named_parameters(
+      ('mde_goal', dict(target_mde=0.05), ['mde']),
+      ('icpa_goal', dict(target_cpic=1.2), ['cpic']),
+      # The iCPA defaulted from the design isn't a goal of the user's.
+      ('no_goal', {}, []),
+      # Goals off the plotted axes shade nothing, and the guide says so.
+      ('mde_goal_below_every_mde', dict(target_mde=0.001), []),
+      ('icpa_goal_above_every_icpa', dict(target_cpic=5.0), []),
+  )
+  def test_ideal_zone_shows_the_users_goals(self, goals, views):
+    _, blocks = _comparison_card(
+        self.design_set, _default_goals(self.design_set, **goals)
+    )
+    chart = _specs_by_id(blocks)['tradeoff-chart']
+    datasets = json.loads(chart.chart_json)['datasets'].values()
+    zones = next(
+        (rows for rows in datasets if rows and 'y_end' in rows[0]), []
+    )
+    self.assertEqual([zone['view'] for zone in zones], views)
+    self.assertEqual(
+        chart.reading_guide,
+        report_text.tradeoff_guide(
+            *report_text.spend_definition(api.ExperimentType.HOLDBACK),
+            cpic_view=True,
+            mde_zone='mde' in views,
+            cpic_zone='cpic' in views,
+        ),
+    )
+
+  @parameterized.named_parameters(
+      (
+          'go_dark',
+          lambda: report_test_utils.make_design_set(
+              n_candidates=2, types=[api.ExperimentType.GO_DARK]
+          ),
+          api.ExperimentType.GO_DARK,
+      ),
+      (
+          'multi_cell',
+          lambda: report_test_utils.make_design_set(n_candidates=2, cells=2),
+          None,
+      ),
+      # Different single-cell types share no spend definition either.
+      ('mixed_single_cell_types', _mixed_single_cell_set, None),
+  )
+  def test_spend_follows_the_experiment_type(self, make_set, shared_type):
+    design_set = make_set()
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    specs = _specs_by_id(blocks)
+    spend_label, spend_help = report_text.spend_definition(shared_type)
+    self.assertIn(spend_label, specs['candidate-table'].column_headers)
+    self.assertEqual(
+        specs['tradeoff-chart'].reading_guide,
+        report_text.tradeoff_guide(
+            spend_label,
+            spend_help,
+            cpic_view=True,
+            mde_zone=False,
+            cpic_zone=False,
+        ),
+    )
+
+  @parameterized.named_parameters(('with_spend', True), ('no_spend', False))
+  def test_largest_geos_chart(self, has_spend):
+    if has_spend:
+      chart = self.specs['largest-geos']
+    else:
+      design_set = _map_designs(
+          _comparison_set(),
+          lambda _, design: dataclasses.replace(
+              design,
+              data=cast(pd.DataFrame, design.data).drop(columns=['spend']),
+          ),
+      )
+      _, blocks = _comparison_card(design_set, _default_goals(design_set))
+      chart = _specs_by_id(blocks)['largest-geos']
+
+    self.assertEqual(
+        json.loads(chart.chart_json)['title']['text'],
+        report_text.largest_geos_title(has_spend),
+    )
+    self.assertEqual(
+        chart.reading_guide,
+        report_text.largest_geos_guide(
+            12, has_spend, report_data.SPEND_GAP_RATIO
+        ),
+    )
+    # Where the fixture has spend, it tracks conversions in every geo.
+    gaps = [] if has_spend else None
+    self.assertEqual(
+        chart.candidate_descriptions[self.design_ids[0]],
+        report_text.largest_geos_takeaway(
+            1, n_treatment=2, n_geos=12, gaps=gaps
+        ),
+    )
+    self.assertLen(chart.candidate_descriptions, 3)
+
+  def test_largest_geos_takeaway_names_geos_like_the_chart(self):
+    geos = report_test_utils.locations(12)
+
+    def without_spend_in_largest_geo(_, design):
+      data = cast(pd.DataFrame, design.data).copy()
+      # The largest geo has no spend, so its two shares disagree.
+      data.loc[data['location'] == geos[-1], 'spend'] = 0.0
+      return dataclasses.replace(design, data=data)
+
+    design_set = _map_designs(_comparison_set(), without_spend_in_largest_geo)
+
+    _, blocks = _comparison_card(
+        design_set,
+        _default_goals(design_set),
+        names={geos[-1]: 'Springfield', geos[-2]: 'Springfield'},
+    )
+
+    takeaway = _specs_by_id(blocks)['largest-geos'].candidate_descriptions[
+        self.design_ids[0]
+    ]
+    # Told apart by location, as on the chart's y axis.
+    self.assertIn(f'Springfield ({geos[-1]}) (no spend)', takeaway)
+
+  def test_largest_geos_takeaway_checks_spend_per_candidate(self):
+    second_id = self.design_ids[1]
+
+    def without_spend_in_second(design_id, design):
+      if design_id != second_id:
+        return design
+      data = cast(pd.DataFrame, design.data).drop(columns=['spend'])
+      return dataclasses.replace(design, data=data)
+
+    design_set = _map_designs(_comparison_set(), without_spend_in_second)
+
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    takeaways = _specs_by_id(blocks)['largest-geos'].candidate_descriptions
+
+    self.assertEqual(
+        takeaways[self.design_ids[0]],
+        report_text.largest_geos_takeaway(
+            1, n_treatment=2, n_geos=12, gaps=[]
+        ),
+    )
+    self.assertEqual(
+        takeaways[second_id],
+        report_text.largest_geos_takeaway(
+            2, n_treatment=2, n_geos=12, gaps=None
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ('single_cell', 1, api.TimeGranularity.DAILY, '30 days'),
+      ('multi_cell', 2, api.TimeGranularity.DAILY, '30 days'),
+      ('weekly', 1, api.TimeGranularity.WEEKLY, '4 weeks'),
+  )
+  def test_pretest_checks(self, cells, time_granularity, duration):
+    design_set = report_test_utils.with_metric(
+        _comparison_set(cells, time_granularity), 'cell_1', 'r2', 0.85
+    )
+    if cells > 1:
+      design_set = report_test_utils.with_metric(
+          design_set, 'cell_2', 'r2', 0.85
+      )
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    specs = _specs_by_id(blocks)
+    first_id, first = report_test_utils.first_design(design_set)
+    fit = specs['pretest-fit']
+    self.assertEqual(fit.reading_guide, report_text.fit_chart_guide(cells > 1))
+    self.assertEqual(
+        'strokeDash' in json.loads(fit.chart_json)['encoding'], cells > 1
+    )
+    self.assertEqual(
+        fit.candidate_descriptions[first_id],
+        report_text.fit_takeaway(1, r2=0.85, min_r2=0.8, passed=True),
+    )
+    self.assertLen(fit.candidate_descriptions, 3)
+    aa = specs['aa-drift']
+    self.assertEqual(
+        aa.reading_guide, report_text.aa_chart_guide(duration, 0.1, cells > 1)
+    )
+    drifts = report_data.aa_drift(first)
+    self.assertLen(drifts, cells)
+    dates = drifts[0].frame['date']
+    self.assertEqual(
+        aa.candidate_descriptions[first_id],
+        report_text.aa_drift_takeaway(
+            1,
+            (dates.iloc[0].date(), dates.iloc[-1].date()),
+            [(c.cell, c.drift, c.share_of_mde, c.p_value) for c in drifts],
+            True,
+            0.1,
+        ),
+    )
+    if time_granularity == api.TimeGranularity.DAILY and cells == 1:
+      # The window and drift of the daily fixture, spelled out.
+      self.assertEqual(
+          aa.candidate_descriptions[first_id],
+          report_text.aa_drift_takeaway(
+              1,
+              (datetime.date(2020, 3, 1), datetime.date(2020, 3, 30)),
+              [('Treatment', 300.0, 300.0 / 450.0, 0.5)],
+              True,
+              0.1,
+          ),
+      )
+    self.assertLen(aa.candidate_descriptions, 3)
+
+  def test_aa_drift_needs_a_design_config(self):
+    no_config = _map_designs(
+        _comparison_set(),
+        lambda _, design: dataclasses.replace(design, design_config=None),
+    )
+    _, blocks = _comparison_card(no_config, report_data.DesignGoals())
+    # The pretest fit stays; the AA drift needs the config's AA window.
+    self.assertEqual(_layout(blocks)[-4], ['pretest-fit'])
+
+  def test_candidates_without_series_say_why_their_charts_are_empty(self):
+    plain = report_test_utils.make_design_set(
+        n_candidates=3, include_metrics=True
+    )
+    second_id = self.design_ids[1]
+    # As when a JSON-loaded candidate joins in-memory ones.
+    design_set = _map_designs(
+        _comparison_set(),
+        lambda design_id, design: (
+            plain.designs[design_id] if design_id == second_id else design
+        ),
+    )
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    specs = _specs_by_id(blocks)
+    for chart_id in ('pretest-fit', 'aa-drift'):
+      takeaways = specs[chart_id].candidate_descriptions
+      self.assertEqual(
+          takeaways[second_id], report_text.NO_PRETEST_SERIES_NOTE, chart_id
+      )
+      self.assertNotEqual(
+          takeaways[self.design_ids[0]],
+          report_text.NO_PRETEST_SERIES_NOTE,
+          chart_id,
+      )
+
+  def test_without_pretest_conversions_or_counterfactuals(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    self.assertEqual(
+        _layout(blocks),
+        [
+            ['candidate-table', 'tradeoff-chart'],
+            'TextSpec',
+            'SectionSpec',
+            'power-simulator',
+            'CalloutSpec',
+        ],
+    )
+    self.assertEqual(
+        blocks[1],
+        formatter.TextSpec(report_text.NO_PRETEST_SERIES_NOTE, detail=True),
+    )
+
+  def test_renders_one_takeaway_per_candidate_and_block(self):
+    page = _render_card(
+        (self.card_spec, self.blocks), default_candidate=self.design_ids[0]
+    )
+    self.assertContainsSubset(
+        ['tradeoff-chart', 'largest-geos', 'pretest-fit', 'aa-drift'],
+        _extract_chart_specs(page),
+    )
+    self.assertIn('aria-controls="candidate-table-tip"', page)
+    # The table and the four charts.
+    self.assertEqual(page.count(f'data-candidate="{self.design_ids[1]}"'), 5)
+
+  def test_empty_summaries_raise(self):
+    with self.assertRaisesRegex(ValueError, 'at least one candidate'):
+      design_cards.candidate_comparison_card(
+          self.design_set,
+          goals=report_data.DesignGoals(),
+          summaries=[],
+          names={},
+      )
+
+
+def _simulator_blocks(
+    blocks: Sequence[formatter.Spec],
+) -> tuple[formatter.SectionSpec, formatter.ChartSpec, formatter.CalloutSpec]:
+  """The heading, chart, and tip of the power simulator among `blocks`."""
+  (start,) = [
+      k
+      for k, block in enumerate(blocks)
+      if isinstance(block, formatter.SectionSpec)
+      and block.title == report_text.SIMULATOR_TITLE
+  ]
+  heading = blocks[start]
+  (chart,) = [
+      block
+      for block in blocks[start:]
+      if isinstance(block, formatter.ChartSpec)
+      and block.id == 'power-simulator'
+  ]
+  (tip,) = [
+      block
+      for block in blocks[start:]
+      if isinstance(block, formatter.CalloutSpec)
+      and block.title == report_text.SIMULATOR_TIP_TITLE
+  ]
+  assert isinstance(heading, formatter.SectionSpec)
+  assert isinstance(chart, formatter.ChartSpec)
+  return heading, chart, tip
+
+
+class PowerSimulatorBlocksTest(absltest.TestCase):
+
+  def test_holdback_renders_heading_simulator_and_tip_in_order(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    goals = _default_goals(design_set)
+    card = _comparison_card(design_set, goals)
+    blocks = _simulator_blocks(card[1])
+    heading, chart_spec, tip = blocks
+    for block in blocks:
+      self.assertEqual(block.report_view, 'full_only')
+    self.assertEqual(chart_spec.id, 'power-simulator')
+    self.assertEqual(chart_spec.css_class, 'geox-simulator')
+    self.assertEqual(chart_spec.reading_guide, report_text.SIMULATOR_GUIDE)
+    self.assertEqual(tip.tone, 'warning')
+    self.assertEqual(
+        tip.text, report_text.simulator_icpa_tip(has_heavy_up=False)
+    )
+    self.assertEqual(
+        [url for _, url in tip.links],
+        [
+            'https://developers.google.com/meridian/geox/troubleshooting',
+            (
+                'https://developers.google.com/meridian/geox/glossary'
+                '#cost_per_incremental_conversion_cpic'
+            ),
+        ],
+    )
+
+    summaries = report_data.design_summaries(design_set, goals)
+    html = _render_card(card, default_candidate=summaries[0].design_id)
+    # Heading renders above the simulator so `.vega-bindings` (CSS order: -1)
+    # sits below the heading and above the scorecard/charts.
+    heading_pos = html.index(
+        '<h3>What if the spend or target iCPA changes?</h3>'
+    )
+    chart_pos = html.index(
+        '<chart data-report-view="full_only"'
+        ' class="geox-chart-frame geox-simulator">'
+    )
+    tip_pos = html.index('geox-callout geox-tone-warning')
+    self.assertLess(heading_pos, chart_pos)
+    self.assertLess(chart_pos, tip_pos)
+    self.assertIn(heading.title, html)
+    self.assertIn('Setting the target iCPA.', html)
+    self.assertIn('How to choose it', html)
+    self.assertIn('Glossary: iCPA', html)
+
+    specs = _extract_chart_specs(html)
+    self.assertIn('power-simulator', specs)
+    param_names = {p['name'] for p in specs['power-simulator']['params']}
+    self.assertEqual(
+        param_names,
+        {
+            'sim_spend',
+            'sim_cpic',
+            'sim_sided',
+            'sim_alpha',
+            'geox_selected_design',
+        },
+    )
+
+  def test_multicell_heavy_up_includes_diminishing_returns_and_cell_pills(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2,
+        types=[api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+        include_metrics=True,
+    )
+    goals = report_data.DesignGoals(target_cpic=6.5)
+    _, blocks = design_cards.candidate_comparison_card(
+        design_set,
+        goals=goals,
+        summaries=report_data.design_summaries(design_set, goals),
+        names={},
+        currency_symbol='€',
+    )
+    _, chart_spec, tip = _simulator_blocks(blocks)
+    self.assertEqual(
+        tip.text, report_text.simulator_icpa_tip(has_heavy_up=True)
+    )
+    spec = json.loads(chart_spec.chart_json)
+    params = {p['name']: p for p in spec['params']}
+    self.assertIn('sim_cell', params)
+    self.assertEqual(
+        params['sim_spend']['bind']['name'],
+        'Spend changed (% of treatment-geo BAU): ',
+    )
+
+  def test_pure_go_dark_omits_diminishing_returns(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[api.ExperimentType.GO_DARK],
+        target_budget=None,
+        include_metrics=True,
+    )
+    goals = report_data.DesignGoals()
+    _, blocks = design_cards.candidate_comparison_card(
+        design_set,
+        goals=goals,
+        summaries=report_data.design_summaries(design_set, goals),
+        names={},
+    )
+    _, chart_spec, tip = _simulator_blocks(blocks)
+    self.assertEqual(
+        tip.text, report_text.simulator_icpa_tip(has_heavy_up=False)
+    )
+    spec = json.loads(chart_spec.chart_json)
+    params = {p['name']: p for p in spec['params']}
+    self.assertEqual(
+        params['sim_spend']['bind']['name'],
+        'Spend paused (% of treatment-geo BAU): ',
+    )
+    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target iCPA: ')
+
+  def test_skipped_candidate_gets_a_scoped_unavailable_note(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    first = list(design_set.designs)[0]
+    metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
+    metrics.loc[metrics['design_id'] == first, 'mde_abs'] = 0.0
+    design_set = dataclasses.replace(design_set, design_metrics=metrics)
+    goals = _default_goals(design_set)
+    # Keep the skipped candidate first, as if it had ranked best.
+    summaries = sorted(
+        report_data.design_summaries(design_set, goals),
+        key=lambda summary: summary.design_id != first,
+    )
+    _, blocks = design_cards.candidate_comparison_card(
+        design_set, goals=goals, summaries=summaries, names={}
+    )
+    notes = [
+        block
+        for block in blocks
+        if isinstance(block, formatter.CalloutSpec)
+        and block.text == report_text.SIMULATOR_UNAVAILABLE_NOTE
+    ]
+    # Only the skipped candidate gets the note, shown while it is selected,
+    # right under the heading and above the (empty) chart.
+    self.assertLen(notes, 1)
+    heading, chart, _ = _simulator_blocks(blocks)
+    note_at = blocks.index(notes[0])
+    self.assertEqual(blocks.index(heading) + 1, note_at)
+    self.assertLess(note_at, blocks.index(chart))
+    self.assertEqual(notes[0].candidate, first)
+    self.assertEqual(notes[0].report_view, 'full_only')
+
+  def test_unavailable_simulator_is_left_out(self):
+    design_set = report_test_utils.with_metric(
+        report_test_utils.make_design_set(n_candidates=1),
+        'cell_1',
+        'mde_abs',
+        0.0,
+    )
+    _, blocks = _comparison_card(design_set, report_data.DesignGoals())
+    self.assertNotIn('power-simulator', _layout(blocks))
+    self.assertNotIn('SectionSpec', _layout(blocks))
 
 
 if __name__ == '__main__':

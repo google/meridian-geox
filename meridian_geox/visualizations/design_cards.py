@@ -17,6 +17,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import datetime
+import itertools
 import math
 import types
 
@@ -31,8 +32,6 @@ from meridian_geox.visualizations.templates import formatter
 import pandas as pd
 
 _SpendChanges = Sequence[tuple[str, api.ExperimentType, float, float | None]]
-_DEFAULT_MIN_R2 = 0.8
-_DEFAULT_ALPHA = 0.1
 
 _CHANCE_TONES: Mapping[str, formatter.Tone] = types.MappingProxyType({
     'high': 'success',
@@ -52,17 +51,75 @@ _MIN_HEATMAP_WEEKS = 4
 _MAX_FINDING_NAMES = 8
 
 
+def _has_target_cpic(goals: report_data.DesignGoals) -> bool:
+  """Whether `goals` carries an explicit iCPA target set by the user."""
+  return goals.explicit_target_cpic is not None
+
+
+def _has_explicit_goals(goals: report_data.DesignGoals) -> bool:
+  """Whether the user set any goal (ignoring a design-defaulted iCPA)."""
+  return (
+      goals.target_mde is not None
+      or goals.target_budget is not None
+      or _has_target_cpic(goals)
+  )
+
+
+def _shows_goals(
+    summary: report_data.CandidateSummary,
+    *,
+    has_explicit_goals: bool,
+    n_feasible: int,
+    n_candidates: int,
+) -> bool:
+  """Whether the report should describe `summary` against goals."""
+  return not summary.feasible or (
+      summary.goals_checked
+      and (has_explicit_goals or n_feasible < n_candidates)
+  )
+
+
+def _meets_explicit_goals(
+    summary: report_data.CandidateSummary, goals: report_data.DesignGoals
+) -> bool | None:
+  """Whether `summary` meets the goals the user set, or None without any."""
+  # A design-defaulted iCPA is not the user's goal, so it is left out: a
+  # candidate that misses only that iCPA still meets the user's goals.
+  checks = [summary.meets_mde, summary.meets_budget]
+  if goals.explicit_target_cpic is not None:
+    checks.append(summary.meets_cpic)
+  applied = [check for check in checks if check is not None]
+  return all(applied) if applied else None
+
+
+def _has_holdback(summary: report_data.CandidateSummary) -> bool:
+  """Whether any cell of `summary` is a holdback cell."""
+  return any(
+      c.experiment_type == api.ExperimentType.HOLDBACK
+      for c in summary.cells.values()
+  )
+
+
+def _single_cell_type(
+    summary: report_data.CandidateSummary,
+) -> api.ExperimentType | None:
+  """Experiment type of a single-cell candidate, else None."""
+  if len(summary.cells) != 1:
+    return None
+  return next(iter(summary.cells.values())).experiment_type
+
+
 @dataclasses.dataclass(frozen=True)
 class _Candidate:
   """Precomputed per-candidate inputs shared across design card builders."""
 
   summary: report_data.CandidateSummary
+  metrics: report_data.CandidateMetrics
   design: api.Design
   goals: report_data.DesignGoals
   text: report_text.DesignText
   changes: _SpendChanges
   split: report_data.GeoSplit
-  chance: float | None
   duration_days: int
   is_weekly: bool
   spend_label: str
@@ -99,9 +156,9 @@ def _candidate_banner(
     n_candidates: int,
 ) -> formatter.CustomBlockSpec:
   """Builds the Option N recommendation banner for a candidate."""
-  summary, goals = cand.summary, cand.goals
+  summary, goals, metrics = cand.summary, cand.goals, cand.metrics
   config = cand.design.design_config
-  alpha = float(config.alpha) if config is not None else _DEFAULT_ALPHA
+  alpha = metrics.alpha
   power = float(config.power) if config is not None else 0.8
   test_type = config.test_type if config is not None else api.TestType.TWO_SIDED
   sided = 'two-sided' if test_type == api.TestType.TWO_SIDED else 'one-sided'
@@ -122,10 +179,10 @@ def _candidate_banner(
           cand.duration_days,
       )
   )
-  if cand.chance is not None and goals.target_cpic is not None:
+  if metrics.chance is not None and goals.target_cpic is not None:
     sentences.append(
         cand.text.chance_sentence(
-            cand.chance,
+            metrics.chance,
             goals.target_cpic,
             goals.target_budget,
             cand.has_holdback,
@@ -137,23 +194,25 @@ def _candidate_banner(
       ('MDE', summary.meets_mde),
       ('iCPA', summary.meets_cpic),
   )
-  any_checked = any(met is not None for _, met in goal_checks)
   missed = tuple(
       name for name, met in goal_checks if met is not None and not met
   )
-  show_goals = bool(missed) or (
-      any_checked and (has_explicit_goals or n_feasible < n_candidates)
+  show_goals = _shows_goals(
+      summary,
+      has_explicit_goals=has_explicit_goals,
+      n_feasible=n_feasible,
+      n_candidates=n_candidates,
   )
   sentences.append(
       report_text.goals_sentence(show_goals, missed, n_feasible, n_candidates)
   )
   headline = summary.name
-  if cand.chance is not None:
+  if metrics.chance is not None:
     headline += report_text.CHANCE_TITLE.format(
-        report_text.chance_tier(cand.chance)
+        report_text.chance_tier(metrics.chance)
     )
   warn = (not summary.feasible) or (
-      cand.chance is not None and cand.chance < 0.8
+      metrics.chance is not None and metrics.chance < 0.8
   )
   return formatter.CustomBlockSpec(
       template='option_banner.html.jinja',
@@ -169,22 +228,26 @@ def _candidate_banner(
 
 def _candidate_stats_section(
     cand: _Candidate,
-    design_set: api.DesignSet,
     *,
     aside: bool,
 ) -> formatter.StatsSectionSpec:
   """Builds the unified responsive KPI scorecard grid for a candidate."""
-  summary, design, goals = cand.summary, cand.design, cand.goals
+  summary, design, goals, metrics = (
+      cand.summary,
+      cand.design,
+      cand.goals,
+      cand.metrics,
+  )
   tiles: list[formatter.StatsSpec] = []
-  if cand.chance is not None:
-    tier = report_text.chance_tier(cand.chance)
+  if metrics.chance is not None:
+    tier = report_text.chance_tier(metrics.chance)
     tiles.append(
         formatter.StatsSpec(
             title=report_text.CHANCE_TILE_TITLE,
             stat=f'{tier.capitalize()} chance',
             note=report_text.CHANCE_LEGEND,
             detail=report_text.chance_detail(
-                cand.chance,
+                metrics.chance,
                 goals.target_budget is not None and cand.has_holdback,
                 cand.has_target_cpic,
             ),
@@ -243,7 +306,7 @@ def _candidate_stats_section(
       )
   )
 
-  fit = _evaluate_fit(design_set, cand)
+  fit = _evaluate_fit(cand)
   if fit is not None:
     fit_ok, fit_detail_text, fit_note = fit
     tiles.append(
@@ -264,7 +327,7 @@ def _candidate_stats_section(
         )
     )
 
-  aa = _evaluate_aa(design_set, cand)
+  aa = _evaluate_aa(cand)
   if aa is not None:
     aa_ok, aa_detail_text, aa_note = aa
     aa_tone: formatter.Tone = (
@@ -416,7 +479,8 @@ def _prepare_candidates(
         f'cooldown_days must be non-negative, got {effective_cooldown}.'
     )
   text = report_text.DesignText(currency_symbol=currency_symbol)
-  has_target_cpic = goals.target_cpic is not None and not goals.cpic_from_design
+  has_target_cpic = _has_target_cpic(goals)
+  all_metrics = report_data.candidate_metrics(design_set, ranked, goals)
   recommended_config = design_set.designs[ranked[0].design_id].design_config
   default_duration_days = (
       recommended_config.experiment_duration.days
@@ -424,24 +488,21 @@ def _prepare_candidates(
       else (schedule.duration_days if schedule is not None else 0)
   )
   candidates: list[_Candidate] = []
-  for summary in ranked:
+  for summary, metrics in zip(ranked, all_metrics, strict=True):
     design = design_set.designs[summary.design_id]
     config = design.design_config
-    single_type = (
-        next(iter(summary.cells.values())).experiment_type
-        if len(summary.cells) == 1
-        else None
+    spend_label, spend_help = report_text.spend_definition(
+        _single_cell_type(summary)
     )
-    spend_label, spend_help = report_text.spend_definition(single_type)
     candidates.append(
         _Candidate(
             summary=summary,
+            metrics=metrics,
             design=design,
             goals=goals,
             text=text,
             changes=report_data.spend_changes(design),
             split=report_data.geo_split(design),
-            chance=report_data.conclusive_chance(summary, design, goals),
             duration_days=(
                 config.experiment_duration.days
                 if config is not None
@@ -450,44 +511,33 @@ def _prepare_candidates(
             is_weekly=report_data.is_weekly_design(design),
             spend_label=spend_label,
             spend_help=spend_help,
-            has_holdback=any(
-                c.experiment_type == api.ExperimentType.HOLDBACK
-                for c in summary.cells.values()
-            ),
+            has_holdback=_has_holdback(summary),
             has_target_cpic=has_target_cpic,
         )
     )
   return candidates, effective_ramp, effective_cooldown
 
 
-def _evaluate_fit(
-    design_set: api.DesignSet, cand: _Candidate
-) -> tuple[bool | None, str, str] | None:
+def _evaluate_fit(cand: _Candidate) -> tuple[bool | None, str, str] | None:
   """Evaluates pretest R²; returns `(fit_ok, text, detail)` or `None`."""
-  r2_val = report_data.candidate_r2(design_set, cand.summary.design_id)
-  if r2_val is None:
+  metrics = cand.metrics
+  if metrics.r2 is None:
     return None
-  config = cand.design.design_config
-  min_r2 = float(config.min_r2) if config is not None else _DEFAULT_MIN_R2
-  detail = report_text.fit_detail(r2_val, min_r2)
-  if math.isfinite(r2_val):
-    fit_ok = r2_val >= min_r2
+  detail = report_text.fit_detail(metrics.r2, metrics.min_r2)
+  fit_ok = metrics.fit_passed
+  if fit_ok is not None:
     return fit_ok, report_text.FIT_VALUE[fit_ok][1], detail
   return None, 'Pretest fit could not be evaluated.', detail
 
 
-def _evaluate_aa(
-    design_set: api.DesignSet, cand: _Candidate
-) -> tuple[bool | None, str, str] | None:
+def _evaluate_aa(cand: _Candidate) -> tuple[bool | None, str, str] | None:
   """Evaluates pre-test AA p-value; returns `(aa_ok, text, detail)` or `None`."""
-  p_val = report_data.candidate_aa_p_value(design_set, cand.summary.design_id)
-  if p_val is None:
+  metrics = cand.metrics
+  if metrics.aa_p_value is None:
     return None
-  config = cand.design.design_config
-  alpha = float(config.alpha) if config is not None else _DEFAULT_ALPHA
-  detail = report_text.aa_detail(p_val, alpha)
-  if math.isfinite(p_val) and 0.0 <= p_val <= 1.0:
-    aa_ok = p_val >= alpha
+  detail = report_text.aa_detail(metrics.aa_p_value, metrics.alpha)
+  aa_ok = metrics.aa_passed
+  if aa_ok is not None:
     return (
         aa_ok,
         report_text.aa_text(aa_ok, report_data.aa_window(cand.design)),
@@ -552,7 +602,7 @@ def _candidate_launch_steps(
       ramp_days=cand_ramp,
       cooldown_days=cooldown_days,
       start=cand_start,
-      chance=cand.chance,
+      chance=cand.metrics.chance,
       currency_symbol=cand.text.currency_symbol,
       is_weekly=cand.is_weekly,
       readout_step=readout_step,
@@ -579,11 +629,7 @@ def recommended_design_card(
       cooldown_days=cooldown_days,
       currency_symbol=currency_symbol,
   )
-  has_explicit_goals = (
-      goals.target_mde is not None
-      or goals.target_budget is not None
-      or candidates[0].has_target_cpic
-  )
+  has_explicit_goals = _has_explicit_goals(goals)
   n_feasible = sum(1 for cand in candidates if cand.summary.feasible)
   banners: list[formatter.Spec] = []
   exec_blocks: list[formatter.Spec] = []
@@ -635,7 +681,7 @@ def recommended_design_card(
         is_weekly=cand.is_weekly,
     )
     stats = [
-        _candidate_stats_section(item, design_set, aside=dated is not None)
+        _candidate_stats_section(item, aside=dated is not None)
         for item in group
     ]
     if dated is not None:
@@ -1029,7 +1075,6 @@ def _format_geo_list(
 
 def _candidate_checks(
     cand: _Candidate,
-    design_set: api.DesignSet,
     *,
     geo_metadata: Mapping[str, str],
     coverage: summarizer_base.BoundaryCoverage | None,
@@ -1043,11 +1088,11 @@ def _candidate_checks(
   ) -> None:
     checks.append(formatter.CheckSpec(status=status, text=text, detail=detail))
 
-  fit = _evaluate_fit(design_set, cand)
+  fit = _evaluate_fit(cand)
   if fit is not None:
     fit_ok, fit_text, fit_detail = fit
     add('pass' if fit_ok else 'warn', fit_text, fit_detail)
-  aa = _evaluate_aa(design_set, cand)
+  aa = _evaluate_aa(cand)
   if aa is not None:
     aa_ok, aa_text, aa_detail = aa
     aa_status: formatter.CheckStatus = (
@@ -1275,7 +1320,6 @@ def design_checks_card(
             specs=(
                 _candidate_checks(
                     cand,
-                    design_set,
                     geo_metadata=names,
                     coverage=coverage_by_locs.get(
                         report_data.design_geos(cand.design)
@@ -1413,7 +1457,7 @@ def candidate_details_card(
         )
     )
 
-  has_chance = any(c.chance is not None for c in candidates)
+  has_chance = any(c.metrics.chance is not None for c in candidates)
   has_goals = any(goal_statuses)
   spend_labels = {c.spend_label for c in candidates}
   spend_header = (
@@ -1441,12 +1485,13 @@ def candidate_details_card(
     summary = cand.summary
     row: list[str | formatter.Badge] = [summary.name]
     if has_chance:
-      chance_label = report_text.chance_cell(cand.chance)
-      if cand.chance is not None:
+      chance = cand.metrics.chance
+      chance_label = report_text.chance_cell(chance)
+      if chance is not None:
         row.append(
             formatter.Badge(
                 chance_label,
-                tone=_CHANCE_TONES[report_text.chance_tier(cand.chance)],
+                tone=_CHANCE_TONES[report_text.chance_tier(chance)],
             )
         )
       else:
@@ -1713,4 +1758,461 @@ def executive_visuals_card(
           report_view='executive_only',
       ),
       tuple(blocks),
+  )
+
+
+def _shared_experiment_type(
+    summaries: Sequence[report_data.CandidateSummary],
+) -> api.ExperimentType | None:
+  """Experiment type shared by all single-cell candidates, else None."""
+  experiment_types = {_single_cell_type(summary) for summary in summaries}
+  return experiment_types.pop() if len(experiment_types) == 1 else None
+
+
+def _ranked_table(
+    metrics: Sequence[report_data.CandidateMetrics],
+    goals: report_data.DesignGoals,
+    spend_label: str,
+    currency_symbol: str,
+) -> formatter.TableSpec:
+  """The ranked candidates, one selectable row each."""
+  with_chance = any(m.chance is not None for m in metrics)
+  has_target_cpic = _has_target_cpic(goals)
+  any_budget = goals.target_budget is not None and any(
+      _has_holdback(m.summary) for m in metrics
+  )
+  rows = []
+  for m in metrics:
+    chance = (report_text.chance_cell(m.chance),) if with_chance else ()
+    rows.append((
+        report_text.option_label(m.summary.rank),
+        *chance,
+        *report_text.candidate_cells(
+            mde=m.summary.max_mde,
+            spend=m.summary.total_spend,
+            max_cpic=m.max_cpic,
+            treatment_share=m.treatment_share,
+            r2=m.r2,
+            min_r2=m.min_r2,
+            currency_symbol=currency_symbol,
+        ),
+        report_text.AA_CELLS[m.aa_passed],
+    ))
+  return formatter.TableSpec(
+      column_headers=report_text.ranked_table_headers(
+          spend_label, with_chance=with_chance
+      ),
+      row_values=rows,
+      title=report_text.RANKED_TABLE_TITLE,
+      id='candidate-table',
+      row_ids=[m.summary.design_id for m in metrics],
+      selectable=True,
+      # The tones colour the last column, the AA check.
+      row_tones=[_GOAL_TONES[m.aa_passed] or 'neutral' for m in metrics],
+      candidate_descriptions={
+          m.summary.design_id: report_text.inspect_takeaway(
+              m.summary.rank,
+              m.chance,
+              has_budget=(
+                  goals.target_budget is not None and _has_holdback(m.summary)
+              ),
+              has_target_cpic=has_target_cpic,
+          )
+          for m in metrics
+      },
+      reading_guide=report_text.ranked_table_guide(
+          with_chance=with_chance,
+          has_budget=any_budget,
+          has_target_cpic=has_target_cpic,
+      ),
+  )
+
+
+def _tradeoff_spec(
+    metrics: Sequence[report_data.CandidateMetrics],
+    goals: report_data.DesignGoals,
+    *,
+    spend_label: str,
+    spend_help: str,
+    currency_symbol: str,
+) -> formatter.ChartSpec | None:
+  """The tradeoff chart (under its view toggle if any), or None if empty."""
+  # An iCPA filled in from the design isn't the user's goal.
+  target_cpic = goals.explicit_target_cpic
+  chart = design_charts.tradeoff_chart(
+      metrics,
+      spend_label=spend_label,
+      selected_design_id=metrics[0].summary.design_id,
+      target_mde=goals.target_mde,
+      target_cpic=target_cpic,
+      currency_symbol=currency_symbol,
+  )
+  if chart is None:
+    return None
+  # The guide explains only the parts that the chart draws.
+  parts = design_charts.tradeoff_parts(
+      metrics,
+      target_mde=goals.target_mde,
+      target_cpic=target_cpic,
+  )
+  takeaways = {}
+  for m in metrics:
+    takeaways[m.summary.design_id] = report_text.tradeoff_takeaway(
+        m.summary.rank,
+        mde=m.summary.max_mde,
+        spend=m.summary.total_spend,
+        spend_label=spend_label,
+        # Like the ideal zone, only the user's own goals are named.
+        meets_goals=_meets_explicit_goals(m.summary, goals),
+        currency_symbol=currency_symbol,
+    )
+  return summarizer_base.chart_spec(
+      'tradeoff-chart',
+      chart,
+      charts.Framing(
+          title=report_text.TRADEOFF_TITLE,
+          reading_guide=report_text.tradeoff_guide(
+              spend_label,
+              spend_help,
+              cpic_view=parts.cpic_view,
+              mde_zone=parts.mde_zone,
+              cpic_zone=parts.cpic_zone,
+              cpic_partial=parts.cpic_partial,
+          ),
+      ),
+      candidate_descriptions=takeaways,
+  )
+
+
+def _largest_geos_spec(
+    designs: Mapping[str, api.Design],
+    metrics: Sequence[report_data.CandidateMetrics],
+    names: Mapping[str, str],
+) -> formatter.ChartSpec | None:
+  """The largest geos chart, or None without pretest conversions."""
+  geos = {
+      design_id: report_data.largest_geos(design)
+      for design_id, design in designs.items()
+  }
+  if all(frame.empty for frame in geos.values()):
+    return None
+  labels = {
+      design_id: list(report_data.group_labels(design).values())
+      for design_id, design in designs.items()
+  }
+  has_spend = any(frame['spend_share'].notna().any() for frame in geos.values())
+  # The takeaways name geos as the chart's y axis does.
+  geo_names = design_charts.geo_labels(
+      list(
+          itertools.chain.from_iterable(
+              frame['location'] for frame in geos.values()
+          )
+      ),
+      names,
+  )
+  takeaways = {}
+  for m in metrics:
+    design_id = m.summary.design_id
+    frame = geos[design_id]
+    if frame.empty:
+      continue
+    spend_gaps: list[tuple[str, float]] | None = None
+    if frame['spend_share'].notna().any():
+      gaps = frame[frame['spend_gap']]
+      spend_gaps = [
+          (geo_names[location], ratio)
+          for location, ratio in zip(gaps['location'], gaps['spend_ratio'])
+      ]
+    takeaways[design_id] = report_text.largest_geos_takeaway(
+        m.summary.rank,
+        n_treatment=int(frame['group'].isin(labels[design_id]).sum()),
+        n_geos=len(frame),
+        gaps=spend_gaps,
+    )
+  chart = design_charts.largest_geos_chart(
+      geos,
+      names,
+      treatment_labels=list(labels.values()),
+      selected_design_id=metrics[0].summary.design_id,
+      has_spend=has_spend,
+  )
+  return summarizer_base.chart_spec(
+      'largest-geos',
+      chart,
+      charts.Framing(
+          title=report_text.largest_geos_title(has_spend),
+          reading_guide=report_text.largest_geos_guide(
+              max(len(frame) for frame in geos.values()),
+              has_spend,
+              report_data.SPEND_GAP_RATIO,
+          ),
+      ),
+      candidate_descriptions=takeaways,
+  )
+
+
+def _aa_drift_spec(
+    designs: Mapping[str, api.Design],
+    metrics: Sequence[report_data.CandidateMetrics],
+    *,
+    multi_cell: bool,
+) -> formatter.ChartSpec | None:
+  """The AA drift chart, or None if no candidate has an AA drift."""
+  drifts = {
+      design_id: report_data.aa_drift(design)
+      for design_id, design in designs.items()
+  }
+  takeaways = {}
+  without_series = []
+  guide = None
+  for m in metrics:
+    design = designs[m.summary.design_id]
+    cells = drifts[m.summary.design_id]
+    # Only designs with a config have an AA drift.
+    config = design.design_config
+    if config is None:
+      continue
+    if not cells:
+      without_series.append(m.summary.design_id)
+      continue
+    dates = cells[0].frame['date']
+    takeaways[m.summary.design_id] = report_text.aa_drift_takeaway(
+        m.summary.rank,
+        (dates.iloc[0].date(), dates.iloc[-1].date()),
+        [(c.cell, c.drift, c.share_of_mde, c.p_value) for c in cells],
+        m.aa_passed,
+        m.alpha,
+    )
+    # The guide describes the AA window of the best-ranked candidate.
+    if guide is None:
+      guide = report_text.aa_chart_guide(
+          report_text.duration_label(
+              config.experiment_duration.days,
+              is_weekly=report_data.is_weekly_design(design),
+          ),
+          m.alpha,
+          multi_cell,
+      )
+  if not takeaways:
+    return None
+  # Candidates without the series (e.g. loaded from JSON) say why their chart
+  # is empty.
+  for design_id in without_series:
+    takeaways[design_id] = report_text.NO_PRETEST_SERIES_NOTE
+  return summarizer_base.chart_spec(
+      'aa-drift',
+      design_charts.aa_drift_chart(
+          drifts,
+          selected_design_id=metrics[0].summary.design_id,
+          multi_cell=multi_cell,
+      ),
+      charts.Framing(title=report_text.AA_CHART_TITLE, reading_guide=guide),
+      candidate_descriptions=takeaways,
+  )
+
+
+def _fit_takeaway(
+    metrics: report_data.CandidateMetrics, fit: pd.DataFrame
+) -> str:
+  """Pretest fit takeaway of a candidate, or why its fit chart is empty."""
+  # Candidates without the series (e.g. loaded from JSON) say why.
+  if fit.empty:
+    return report_text.NO_PRETEST_SERIES_NOTE
+  return report_text.fit_takeaway(
+      metrics.summary.rank,
+      r2=metrics.r2,
+      min_r2=metrics.min_r2,
+      passed=metrics.fit_passed,
+  )
+
+
+def _pretest_check_blocks(
+    designs: Mapping[str, api.Design],
+    metrics: Sequence[report_data.CandidateMetrics],
+) -> list[formatter.Spec]:
+  """The pretest fit and AA drift charts, or a note without their series."""
+  fits = {
+      design_id: report_data.pretest_fit(design)
+      for design_id, design in designs.items()
+  }
+  if all(frame.empty for frame in fits.values()):
+    return [formatter.TextSpec(report_text.NO_PRETEST_SERIES_NOTE, detail=True)]
+  multi_cell = any(len(m.summary.cells) > 1 for m in metrics)
+  fit_spec = summarizer_base.chart_spec(
+      'pretest-fit',
+      design_charts.pretest_fit_chart(
+          fits,
+          selected_design_id=metrics[0].summary.design_id,
+          multi_cell=multi_cell,
+      ),
+      charts.Framing(
+          title=report_text.FIT_CHART_TITLE,
+          reading_guide=report_text.fit_chart_guide(multi_cell),
+      ),
+      candidate_descriptions={
+          m.summary.design_id: _fit_takeaway(m, fits[m.summary.design_id])
+          for m in metrics
+      },
+  )
+  return [
+      formatter.RowSpec([
+          fit_spec,
+          _aa_drift_spec(designs, metrics, multi_cell=multi_cell),
+      ])
+  ]
+
+
+def _power_simulator_blocks(
+    design_set: api.DesignSet,
+    *,
+    goals: report_data.DesignGoals,
+    summaries: Sequence[report_data.CandidateSummary],
+    currency_symbol: str,
+) -> tuple[formatter.Spec, ...]:
+  """Builds the `What if the spend or target iCPA changes?` blocks.
+
+  Args:
+    design_set: Output of `run_design`.
+    goals: The goals that `summaries` were ranked against.
+    summaries: Ranked candidates from `report_data.design_summaries`.
+    currency_symbol: Currency prefix of spends and iCPAs.
+
+  Returns:
+    The `full_only` heading, a note for each candidate the simulator skips
+    (shown only while that candidate is selected, since its chart is empty),
+    the simulator chart, and the target-iCPA tip; or `()` when no candidate
+    has usable simulator inputs. The heading comes first so the simulator
+    controls sit under it.
+  """
+  simulator = report_data.power_simulator(design_set, summaries, goals)
+  if simulator is None:
+    return ()
+  chart = design_charts.power_simulator_chart(
+      simulator, currency_symbol=currency_symbol
+  )
+  simulated = {cell.design_id for cell in simulator.cells}
+  skipped_notes = tuple(
+      formatter.CalloutSpec(
+          text=report_text.SIMULATOR_UNAVAILABLE_NOTE,
+          tone='info',
+          candidate=summary.design_id,
+          report_view='full_only',
+      )
+      for summary in summaries
+      if summary.design_id not in simulated
+  )
+  return (
+      formatter.SectionSpec(
+          title=report_text.SIMULATOR_TITLE, report_view='full_only'
+      ),
+      # Right under the heading, so a skipped candidate's note comes before
+      # its empty chart.
+      *skipped_notes,
+      formatter.ChartSpec(
+          id='power-simulator',
+          chart_json=charts.to_json(chart),
+          reading_guide=report_text.SIMULATOR_GUIDE,
+          css_class='geox-simulator',
+          report_view='full_only',
+      ),
+      formatter.CalloutSpec(
+          title=report_text.SIMULATOR_TIP_TITLE,
+          text=report_text.simulator_icpa_tip(
+              has_heavy_up=simulator.has_heavy_up
+          ),
+          tone='warning',
+          links=(
+              (
+                  report_text.SIMULATOR_CHOOSE_LINK_LABEL,
+                  report_text.DOCS_TROUBLESHOOTING,
+              ),
+              (
+                  report_text.SIMULATOR_GLOSSARY_LINK_LABEL,
+                  report_text.DOCS_GLOSSARY_CPIC,
+              ),
+          ),
+          report_view='full_only',
+      ),
+  )
+
+
+def candidate_comparison_card(
+    design_set: api.DesignSet,
+    *,
+    goals: report_data.DesignGoals,
+    summaries: Sequence[report_data.CandidateSummary],
+    names: Mapping[str, str],
+    map_blocks: Sequence[formatter.Spec] = (),
+    currency_symbol: str = '',
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+  """Builds Card 3 (`Compare candidate designs`) of the design report.
+
+  Every block follows the candidate selected in the ranked table or the
+  tradeoff chart. A single candidate has nothing to compare, so its card has
+  no cue, ranked table, or tradeoff chart. The power simulator (Card 3b)
+  ends the card so users can test what-if spend and iCPA values for the
+  selected candidate after reviewing it.
+
+  Args:
+    design_set: Output of `run_design`.
+    goals: The goals that `summaries` were ranked against.
+    summaries: Ranked candidates from `report_data.design_summaries`; the
+      first is selected when the page opens.
+    names: Display name per geo location.
+    map_blocks: Assignment map and legend blocks of the candidates, shown
+      beside the largest geos.
+    currency_symbol: Currency prefix of spends and iCPAs.
+
+  Returns:
+    `(card_spec, blocks)` ready for `BaseSummarizer._render_html(...)`.
+
+  Raises:
+    ValueError: If `summaries` is empty.
+  """
+  if not summaries:
+    raise ValueError('summaries must contain at least one candidate.')
+  metrics = report_data.candidate_metrics(design_set, summaries, goals)
+  designs = {s.design_id: design_set.designs[s.design_id] for s in summaries}
+  spend_label, spend_help = report_text.spend_definition(
+      _shared_experiment_type(summaries)
+  )
+  # A single candidate has nothing to compare or select, so its card skips
+  # the ranked table and the tradeoff chart.
+  comparison: formatter.RowSpec | None = None
+  if len(metrics) > 1:
+    comparison = formatter.RowSpec([
+        _ranked_table(metrics, goals, spend_label, currency_symbol),
+        _tradeoff_spec(
+            metrics,
+            goals,
+            spend_label=spend_label,
+            spend_help=spend_help,
+            currency_symbol=currency_symbol,
+        ),
+    ])
+  # The map and its legend stack in one column beside the largest geos.
+  geo_blocks = [
+      formatter.RowSpec(map_blocks) if map_blocks else None,
+      _largest_geos_spec(designs, metrics, names),
+  ]
+  blocks: list[formatter.Spec | None] = [
+      comparison,
+      formatter.RowSpec(geo_blocks) if any(geo_blocks) else None,
+      *_pretest_check_blocks(designs, metrics),
+      # The what-if simulator (Card 3b) closes the card.
+      *_power_simulator_blocks(
+          design_set,
+          goals=goals,
+          summaries=summaries,
+          currency_symbol=currency_symbol,
+      ),
+  ]
+  return (
+      formatter.CardSpec(
+          id='comparison',
+          title=report_text.COMPARISON_TITLE,
+          report_view='full_only',
+          cue=None if comparison is None else report_text.COMPARISON_CUE,
+      ),
+      tuple(block for block in blocks if block is not None),
   )

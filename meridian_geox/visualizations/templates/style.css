@@ -157,7 +157,8 @@ chart-table table.geox-selectable { border-collapse: separate; border-spacing: 0
 chart { display: block; margin: 12px 0; position: relative; }
 .geox-half-chart { max-width: calc(50% - 12px); }
 @container (width < 744px) { .geox-half-chart { max-width: 100%; } }
-.geox-chart-content { display: block; margin: 0 auto; max-width: 100%; width: fit-content; }
+/* Charts start at the left edge of their column, like the text and banners. */
+.geox-chart-content { display: block; margin: 0; max-width: 100%; width: fit-content; }
 .geox-chart-content > :not(chart-embed) { box-sizing: border-box; min-width: 100%; width: 0; }
 /* Takeaways on the left, "How to read" on the right. */
 .geox-chart-footer { align-items: flex-start; display: flex; gap: 12px; justify-content: space-between; margin-top: 4px; }
@@ -195,13 +196,95 @@ chart-embed { display: block !important; max-width: 100%; }
 chart-embed svg, chart-embed canvas { height: auto; max-width: 100%; }
 /* Simulator controls sit above the numbers and charts they change. */
 .geox-simulator chart-embed { display: flex !important; flex-direction: column; }
+/* The simulator spans the full card width like the rows above it. */
+.geox-simulator .geox-chart-content { width: 100%; }
+.geox-simulator chart-embed svg { width: 100%; }
 .geox-simulator .vega-bindings {
-  background: var(--geox-background); border-radius: 8px; display: flex;
-  flex-wrap: wrap; gap: 8px 20px; margin-bottom: 8px; order: -1;
-  padding: 10px 12px;
+  background: var(--geox-surface); border: 1px solid var(--geox-border); border-radius: 12px;
+  display: grid; gap: 18px 40px; grid-template-columns: repeat(2, minmax(0, 1fr));
+  margin-bottom: 16px; order: -1; padding: 18px 22px 16px;
 }
-.geox-simulator .vega-bind { align-items: center; display: flex; gap: 6px; }
-.geox-simulator .vega-bind-name { color: var(--geox-muted); font-size: 12px; }
+.geox-simulator .vega-bind { align-items: center; display: flex; flex-wrap: wrap; gap: 8px 12px; }
+.geox-simulator .vega-bind-name { color: var(--geox-muted); font-size: 13px; font-weight: 500; }
+/* Sliders: name and live value on top, track below, range and plan underneath. */
+.geox-simulator .vega-bind.geox-control-range {
+  align-items: baseline; display: grid; gap: 2px 12px; grid-template-columns: minmax(0, 1fr) auto auto;
+}
+.geox-control-value {
+  color: var(--geox-text); font-family: 'Google Sans', sans-serif; font-size: 22px;
+  font-variant-numeric: tabular-nums; font-weight: 500; line-height: 28px; text-align: right;
+}
+.geox-control-reset {
+  background: none; border: 0; border-radius: 12px; color: var(--geox-blue); cursor: pointer;
+  font: 500 12px 'Google Sans', sans-serif; padding: 2px 6px; visibility: hidden;
+}
+.geox-control-reset:hover { background: var(--geox-blue-light); }
+.geox-control-reset:focus-visible { outline: 2px solid var(--geox-blue); outline-offset: 1px; }
+.geox-control-range.geox-changed .geox-control-reset { visibility: visible; }
+.geox-control-track { grid-column: 1 / -1; padding: 8px 0 4px; position: relative; }
+.geox-control-plan {
+  background: var(--geox-muted); border-radius: 1px; height: 14px; pointer-events: none;
+  position: absolute; top: 4px; transform: translateX(-50%); width: 2px;
+}
+.geox-control-scale {
+  color: var(--geox-muted); display: flex; font-size: 11px; grid-column: 1 / -1;
+  justify-content: space-between; line-height: 16px; position: relative;
+}
+.geox-control-plan-row { grid-column: 1 / -1; height: 16px; position: relative; }
+.geox-control-plan-label {
+  color: var(--geox-muted); font-size: 11px; font-weight: 500; line-height: 16px;
+  position: absolute; white-space: nowrap;
+}
+.geox-simulator input[type="range"] {
+  -webkit-appearance: none; appearance: none; background: linear-gradient(to right,
+  var(--geox-blue) 0 var(--geox-fill, 50%), #dadce0 var(--geox-fill, 50%) 100%);
+  border-radius: 3px; cursor: pointer; display: block; height: 6px; margin: 0; width: 100%;
+}
+.geox-simulator input[type="range"]::-moz-range-track { background: transparent; }
+.geox-simulator input[type="range"]::-webkit-slider-thumb {
+  -webkit-appearance: none; appearance: none; background: #fff; border: 2px solid var(--geox-blue);
+  border-radius: 50%; box-shadow: 0 1px 3px rgba(60, 64, 67, .3); height: 20px;
+  transition: box-shadow .15s, transform .15s; width: 20px;
+}
+.geox-simulator input[type="range"]::-moz-range-thumb {
+  background: #fff; border: 2px solid var(--geox-blue); border-radius: 50%;
+  box-shadow: 0 1px 3px rgba(60, 64, 67, .3); height: 16px; transition: box-shadow .15s; width: 16px;
+}
+.geox-simulator input[type="range"]:hover::-webkit-slider-thumb { box-shadow: 0 0 0 8px rgba(26, 115, 232, .12); }
+.geox-simulator input[type="range"]:hover::-moz-range-thumb { box-shadow: 0 0 0 8px rgba(26, 115, 232, .12); }
+.geox-simulator input[type="range"]:active::-webkit-slider-thumb { box-shadow: 0 0 0 10px rgba(26, 115, 232, .2); transform: scale(1.1); }
+.geox-simulator input[type="range"]:focus-visible { outline: none; }
+.geox-simulator input[type="range"]:focus-visible::-webkit-slider-thumb { box-shadow: 0 0 0 4px rgba(26, 115, 232, .35); }
+.geox-simulator input[type="range"]:focus-visible::-moz-range-thumb { box-shadow: 0 0 0 4px rgba(26, 115, 232, .35); }
+/* Radio groups render as segmented buttons. */
+.geox-simulator .vega-bind-radio {
+  border: 1px solid var(--geox-border); border-radius: 18px; display: inline-flex; flex-wrap: wrap;
+  max-width: 100%; overflow: hidden;
+}
+.geox-simulator .vega-bind-radio input {
+  height: 1px; margin: 0; opacity: 0; pointer-events: none; position: absolute; width: 1px;
+}
+.geox-simulator .vega-bind-radio label {
+  color: var(--geox-text); cursor: pointer; font: 500 13px 'Google Sans', sans-serif;
+  line-height: 20px; padding: 6px 12px; transition: background .15s; white-space: nowrap;
+}
+.geox-simulator .vega-bind-radio label + label { border-left: 1px solid var(--geox-border); }
+.geox-simulator .vega-bind-radio label:hover { background: var(--geox-background); }
+.geox-simulator .vega-bind-radio label.geox-checked { background: var(--geox-blue-light); color: #1967d2; }
+.geox-simulator .vega-bind-radio label.geox-checked::before { content: '✓ '; }
+.geox-simulator .vega-bind-radio label:has(input:focus-visible) { outline: 2px solid var(--geox-blue); outline-offset: -2px; }
+/* On phones the segments become separate pills, so wrapped rows stay tidy. */
+@media (max-width: 480px) {
+  .geox-simulator .vega-bind-radio { border: 0; gap: 6px; overflow: visible; }
+  .geox-simulator .vega-bind-radio label,
+  .geox-simulator .vega-bind-radio label + label {
+    border: 1px solid var(--geox-border); border-radius: 16px;
+  }
+}
+/* Two columns need room for a 4-option alpha group; stack them earlier. */
+@media (max-width: 1000px) {
+  .geox-simulator .vega-bindings { grid-template-columns: minmax(0, 1fr); }
+}
 .geox-buttons { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 .geox-button {
   background: var(--geox-surface); border: 1px solid var(--geox-border); border-radius: 18px;

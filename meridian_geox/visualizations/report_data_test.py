@@ -42,6 +42,16 @@ _STRICT_CHECKS = types.MappingProxyType({'min_r2': 0.9, 'alpha': 0.6})
 
 class DesignGoalsTest(parameterized.TestCase):
 
+  @parameterized.named_parameters(
+      ('user_goal', False, 2.0),
+      ('design_default', True, None),
+  )
+  def test_explicit_target_cpic(self, cpic_from_design, expected):
+    goals = report_data.DesignGoals(
+        target_cpic=2.0, cpic_from_design=cpic_from_design
+    )
+    self.assertEqual(goals.explicit_target_cpic, expected)
+
   @parameterized.parameters(
       dict(target_mde=0.0),
       dict(target_mde=1.0),
@@ -4615,6 +4625,917 @@ class RegionsSplitAndAnalysisExclusionsTest(parameterized.TestCase):
             tuple(datetime.date(2020, 1, d) for d in expected_excluded_days),
             tuple(datetime.date(2020, 1, d) for d in expected_outlier_days),
             expected_outliers_excluded,
+        ),
+    )
+
+
+def _slider(**overrides: float) -> report_data.SliderRange:
+  """A valid `SliderRange` from 1 to 10, with `overrides`."""
+  kwargs = dict(minimum=1.0, maximum=10.0, step=1.0, initial=5.0)
+  kwargs.update(overrides)
+  return report_data.SliderRange(**kwargs)
+
+
+def _simulator_cell(**overrides: Any) -> report_data.SimulatorCell:
+  """A valid `SimulatorCell` for `d1`/`cell_1`, with `overrides`."""
+  kwargs: dict[str, Any] = dict(
+      design_id='d1',
+      cell='cell_1',
+      se_abs=100.0,
+      treatment_conversions=1_000.0,
+      bau_spend=500.0,
+      max_bau_pct=None,
+  )
+  kwargs.update(overrides)
+  return report_data.SimulatorCell(**kwargs)
+
+
+def _two_cells() -> tuple[report_data.SimulatorCell, ...]:
+  """Two valid cells of candidate `d1`."""
+  return (
+      _simulator_cell(max_bau_pct=100.0),
+      _simulator_cell(cell='cell_2', se_abs=120.0, bau_spend=800.0),
+  )
+
+
+def _simulator_kwargs(**overrides: Any) -> dict[str, Any]:
+  """Valid single-cell holdback `PowerSimulator` kwargs, with `overrides`."""
+  kwargs: dict[str, Any] = dict(
+      cells=(_simulator_cell(),),
+      cell_options=(),
+      selected_design_id='d1',
+      spend_mode='currency',
+      spend_slider=_slider(),
+      cpic_slider=_slider(),
+      planning_cpic=2.0,
+      cpic_is_user_goal=False,
+      initial_test_type=api.TestType.TWO_SIDED,
+      initial_alpha=0.1,
+      alpha_options=(0.05, 0.1, 0.2),
+      has_heavy_up=False,
+      shared_experiment_type=_HOLDBACK,
+      bell_x_domain=(-350.0, 1_000.0),
+  )
+  kwargs.update(overrides)
+  return kwargs
+
+
+class PowerSimulatorTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('nan_min', dict(minimum=math.nan, maximum=10.0, step=1.0, initial=5.0)),
+      ('inf_max', dict(minimum=1.0, maximum=math.inf, step=1.0, initial=5.0)),
+      ('zero_step', dict(minimum=1.0, maximum=10.0, step=0.0, initial=5.0)),
+      ('neg_step', dict(minimum=1.0, maximum=10.0, step=-1.0, initial=5.0)),
+      ('min_eq_max', dict(minimum=5.0, maximum=5.0, step=1.0, initial=5.0)),
+      ('min_gt_max', dict(minimum=10.0, maximum=5.0, step=1.0, initial=5.0)),
+      ('init_below', dict(minimum=2.0, maximum=10.0, step=1.0, initial=1.0)),
+      ('init_above', dict(minimum=2.0, maximum=10.0, step=1.0, initial=11.0)),
+  )
+  def test_slider_range_invalid_raises(self, kwargs: dict[str, float]):
+    with self.assertRaises(ValueError):
+      report_data.SliderRange(**kwargs)
+
+  @parameterized.named_parameters(
+      ('blank_design_id', dict(design_id=' ')),
+      ('empty_cell', dict(cell='')),
+      ('zero_se', dict(se_abs=0.0)),
+      ('nan_se', dict(se_abs=math.nan)),
+      ('inf_se', dict(se_abs=math.inf)),
+      ('zero_conv', dict(treatment_conversions=0.0)),
+      ('neg_bau', dict(bau_spend=-10.0)),
+      ('inf_max_pct', dict(max_bau_pct=math.inf)),
+  )
+  def test_simulator_cell_invalid_raises(self, overrides: dict[str, Any]):
+    kwargs: dict[str, Any] = dict(
+        design_id='d1',
+        cell='cell_1',
+        se_abs=100.0,
+        treatment_conversions=1_000.0,
+        bau_spend=500.0,
+        max_bau_pct=100.0,
+    )
+    kwargs.update(overrides)
+    with self.assertRaises(ValueError):
+      report_data.SimulatorCell(**kwargs)
+
+  @parameterized.named_parameters(
+      ('initial_at_minimum', 1.0),
+      ('initial_at_maximum', 10.0),
+  )
+  def test_slider_range_accepts_inclusive_bounds(self, initial: float):
+    slider = report_data.SliderRange(
+        minimum=1.0, maximum=10.0, step=1.0, initial=initial
+    )
+    self.assertEqual(slider.initial, initial)
+
+  def test_power_simulator_valid_single_cell(self):
+    sim = report_data.PowerSimulator(**_simulator_kwargs())
+    self.assertEqual(sim.cell_options, ())
+    self.assertEqual(sim.spend_mode, 'currency')
+
+  def test_power_simulator_valid_multicell_bau_pct(self):
+    options = (('cell_1', 'Treatment 1'), ('cell_2', 'Treatment 2'))
+    sim = report_data.PowerSimulator(
+        **_simulator_kwargs(
+            cells=_two_cells(),
+            cell_options=options,
+            spend_mode='bau_pct',
+            has_heavy_up=True,
+            shared_experiment_type=None,
+        )
+    )
+    self.assertEqual(sim.cell_options, options)
+    self.assertEqual(sim.spend_mode, 'bau_pct')
+
+  @parameterized.named_parameters(
+      ('empty_cells', dict(cells=()), 'at least one cell'),
+      (
+          'duplicate_cell_keys',
+          dict(cells=(_simulator_cell(), _simulator_cell(se_abs=120.0))),
+          'duplicate keys',
+      ),
+      ('bad_spend_mode', dict(spend_mode='percent'), 'spend_mode must be'),
+      (
+          'non_positive_spend_min',
+          dict(spend_slider=_slider(minimum=0.0)),
+          'spend_slider minimum',
+      ),
+      (
+          'non_positive_cpic_min',
+          dict(cpic_slider=_slider(minimum=-1.0)),
+          'cpic_slider minimum',
+      ),
+      (
+          'unexpected_cell_options_for_single_cell',
+          dict(cell_options=(('cell_1', 'Treatment'),)),
+          'must be empty',
+      ),
+      (
+          'cell_options_missing_a_cell',
+          dict(cells=_two_cells(), cell_options=(('cell_1', 'Treatment 1'),)),
+          'must match unique cells',
+      ),
+      (
+          'cell_options_duplicate_cell',
+          dict(
+              cells=_two_cells(),
+              cell_options=(('cell_1', 'A'), ('cell_1', 'B')),
+          ),
+          'must match unique cells',
+      ),
+      (
+          'cell_options_unknown_cell',
+          dict(
+              cells=_two_cells(),
+              cell_options=(
+                  ('cell_1', 'A'),
+                  ('cell_2', 'B'),
+                  ('cell_3', 'C'),
+              ),
+          ),
+          'must match unique cells',
+      ),
+      (
+          'blank_cell_option_label',
+          dict(
+              cells=_two_cells(),
+              cell_options=(('cell_1', 'Treatment 1'), ('cell_2', ' ')),
+          ),
+          'labels must be non-blank',
+      ),
+      (
+          'bau_pct_without_bau_spend',
+          dict(
+              spend_mode='bau_pct',
+              cells=(_simulator_cell(bau_spend=None),),
+              shared_experiment_type=_GO_DARK,
+          ),
+          'requires bau_spend',
+      ),
+      (
+          'bau_pct_for_holdback',
+          dict(spend_mode='bau_pct'),
+          'invalid for HOLDBACK',
+      ),
+      (
+          'unknown_selected_design',
+          dict(selected_design_id='missing'),
+          'not found in cells',
+      ),
+      ('zero_planning_cpic', dict(planning_cpic=0.0), 'planning_cpic'),
+      ('alpha_out_of_range', dict(initial_alpha=1.0), 'initial_alpha'),
+      ('nan_alpha', dict(initial_alpha=math.nan), 'initial_alpha'),
+      ('alpha_not_in_options', dict(initial_alpha=0.15), 'in alpha_options'),
+      ('empty_alpha_options', dict(alpha_options=()), 'non-empty'),
+      (
+          'alpha_option_out_of_range',
+          dict(alpha_options=(0.1, 1.5)),
+          'non-empty values',
+      ),
+      (
+          'nan_alpha_option',
+          dict(alpha_options=(math.nan, 0.1)),
+          'non-empty values',
+      ),
+      (
+          'unsorted_alpha_options',
+          dict(alpha_options=(0.2, 0.1, 0.05)),
+          'strictly increasing',
+      ),
+      (
+          'duplicate_alpha_options',
+          dict(alpha_options=(0.05, 0.1, 0.1)),
+          'strictly increasing',
+      ),
+      (
+          'inverted_bell_domain',
+          dict(bell_x_domain=(10.0, -10.0)),
+          'bell_x_domain',
+      ),
+      (
+          'equal_bell_domain',
+          dict(bell_x_domain=(10.0, 10.0)),
+          'bell_x_domain',
+      ),
+      (
+          'nan_bell_domain',
+          dict(bell_x_domain=(-10.0, math.nan)),
+          'bell_x_domain',
+      ),
+      (
+          'test_type_not_enum',
+          dict(initial_test_type='TWO_SIDED'),
+          'must be a TestType',
+      ),
+      (
+          'experiment_type_not_enum',
+          dict(shared_experiment_type='HOLDBACK'),
+          'must be an ExperimentType',
+      ),
+      (
+          'heavy_up_without_has_heavy_up',
+          dict(shared_experiment_type=_HEAVY_UP),
+          'contradicts',
+      ),
+      ('holdback_with_has_heavy_up', dict(has_heavy_up=True), 'contradicts'),
+      (
+          'go_dark_with_has_heavy_up',
+          dict(shared_experiment_type=_GO_DARK, has_heavy_up=True),
+          'contradicts',
+      ),
+  )
+  def test_power_simulator_invalid_raises(
+      self, overrides: dict[str, Any], message: str
+  ):
+    with self.assertRaisesRegex(ValueError, message):
+      report_data.PowerSimulator(**_simulator_kwargs(**overrides))
+
+  def test_single_cell_holdback_defaults_and_exact_values(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    _, first = report_test_utils.first_design(design_set)
+    goals = report_data.default_goals(first, report_data.DesignGoals())
+    summaries = report_data.design_summaries(design_set, goals)
+
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.selected_design_id, summaries[0].design_id)
+    self.assertEqual(sim.cell_options, ())
+    self.assertEqual(sim.spend_mode, 'currency')
+    self.assertEqual(
+        sim.spend_slider,
+        report_data.SliderRange(
+            minimum=2_400.0, maximum=36_000.0, step=120.0, initial=12_000.0
+        ),
+    )
+    self.assertEqual(
+        sim.cpic_slider,
+        report_data.SliderRange(
+            minimum=0.2, maximum=3.0, step=0.02, initial=1.0
+        ),
+    )
+    self.assertAlmostEqual(sim.planning_cpic, 1.0)
+    self.assertFalse(sim.cpic_is_user_goal)
+    self.assertEqual(sim.initial_test_type, api.TestType.TWO_SIDED)
+    self.assertEqual(sim.initial_alpha, 0.1)
+    self.assertEqual(sim.alpha_options, (0.05, 0.1, 0.2))
+    self.assertFalse(sim.has_heavy_up)
+    self.assertEqual(sim.shared_experiment_type, _HOLDBACK)
+
+    # Exact normal SE at alpha=0.1 two-sided (z_crit=1.6448536) + power=0.8
+    # (z_power=0.8416212) -> z_sum=2.48647486.
+    self.assertLen(sim.cells, 2)
+    c0, c1 = sim.cells
+    self.assertAlmostEqual(c0.se_abs, 3_217.406348, places=5)
+    self.assertIsNotNone(c0.treatment_conversions)
+    assert c0.treatment_conversions is not None
+    self.assertAlmostEqual(c0.treatment_conversions, 533_333.333333, places=4)
+    self.assertIsNone(c0.bau_spend)
+    self.assertIsNone(c0.max_bau_pct)
+    self.assertAlmostEqual(c1.se_abs, 4_222.845832, places=5)
+    # bell_x_domain uses max_se (c1) and max_base_spend (12,000 from slider).
+    self.assertAlmostEqual(sim.bell_x_domain[0], -14_779.960410, places=4)
+    self.assertAlmostEqual(sim.bell_x_domain[1], 36_379.960410, places=4)
+
+  def test_explicit_user_cpic_and_non_first_ranked_winner(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    # Make cand0001 win by setting cand0000's MDE above the goal.
+    did0, d0 = report_test_utils.first_design(design_set)
+    updated_d0 = dataclasses.replace(
+        d0,
+        designs={
+            'cell_1': dataclasses.replace(
+                d0.designs['cell_1'], minimum_detectable_effect=0.05
+            )
+        },
+    )
+    design_set = dataclasses.replace(
+        design_set, designs={**design_set.designs, did0: updated_d0}
+    )
+    goals = report_data.DesignGoals(
+        target_mde=0.03, target_budget=30_000.0, target_cpic=2.5
+    )
+    summaries = report_data.design_summaries(design_set, goals)
+    self.assertTrue(summaries[0].design_id.startswith('cand0001'))
+
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.selected_design_id, summaries[0].design_id)
+    self.assertTrue(sim.cpic_is_user_goal)
+    self.assertAlmostEqual(sim.planning_cpic, 2.5)
+    self.assertEqual(
+        sim.cpic_slider,
+        report_data.SliderRange(
+            minimum=0.5, maximum=7.5, step=0.05, initial=2.5
+        ),
+    )
+    self.assertAlmostEqual(sim.spend_slider.initial, 30_000.0)
+
+  def test_holdback_uses_cell_specific_budget(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[_HOLDBACK, _HOLDBACK],
+        budgets={'cell_1': 9_000.0, 'cell_2': 15_000.0},
+    )
+    _, first = report_test_utils.first_design(design_set)
+    goals = report_data.default_goals(first, report_data.DesignGoals())
+    summaries = report_data.design_summaries(design_set, goals)
+
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'currency')
+    self.assertAlmostEqual(sim.spend_slider.initial, 9_000.0)
+    self.assertLen(sim.cell_options, 2)
+
+  @parameterized.named_parameters(
+      ('full_pause', 3_150.0, 10.0, 100.0, 100.0),
+      ('small_pause_lowers_min', 157.5, 5.0, 100.0, 5.0),
+      # 302.4 / 3,150 = 9.6% rounds to 10% for both the minimum and initial.
+      ('pause_just_under_ten_pct', 302.4, 10.0, 100.0, 10.0),
+      ('over_bau_caps_initial', 5_000.0, 10.0, 100.0, 100.0),
+  )
+  def test_pure_go_dark_uses_bau_pct_slider(
+      self,
+      planned_budget: float,
+      want_min: float,
+      want_max: float,
+      want_init: float,
+  ):
+    geos = report_test_utils.locations(6)
+    data = report_test_utils.make_data(geos, include_metrics=True)
+    # Treatment geos 0 and 1 have daily spend 50 + 55 = 105 -> 30d BAU = 3,150.
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2]},
+        experiment_types={'cell_1': _GO_DARK},
+        budget=planned_budget,
+        data=data,
+    )
+    design_set = api.DesignSet(
+        designs={'d1': design},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd1',
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 630.0,
+        }]),
+    )
+    summaries = report_data.design_summaries(design_set)
+    sim = report_data.power_simulator(design_set, summaries)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'bau_pct')
+    self.assertEqual(
+        sim.spend_slider,
+        report_data.SliderRange(
+            minimum=want_min, maximum=want_max, step=1.0, initial=want_init
+        ),
+    )
+    self.assertIsNotNone(sim.cells[0].bau_spend)
+    assert sim.cells[0].bau_spend is not None
+    self.assertAlmostEqual(sim.cells[0].bau_spend, 3_150.0)
+    self.assertEqual(sim.cells[0].max_bau_pct, 100.0)
+    self.assertFalse(sim.has_heavy_up)
+    self.assertEqual(sim.shared_experiment_type, _GO_DARK)
+    # No target_cpic: falls back to first_currency_spend / first_mde_abs.
+    self.assertFalse(sim.cpic_is_user_goal)
+    self.assertAlmostEqual(
+        sim.planning_cpic, (want_init / 100.0) * 3_150.0 / 630.0
+    )
+
+  @parameterized.named_parameters(
+      ('ratio_1e16', 3.15e16),
+      ('ratio_1e300', 3.15e300),
+  )
+  def test_extreme_heavy_up_ratio_never_raises(self, planned_budget: float):
+    geos = report_test_utils.locations(6)
+    data = report_test_utils.make_data(geos, include_metrics=True)
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2]},
+        experiment_types={'cell_1': _HEAVY_UP},
+        budget=planned_budget,
+        data=data,
+    )
+    design_set = api.DesignSet(
+        designs={'d1': design},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd1',
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 1_000.0,
+        }]),
+    )
+    # Planned spend is ~1e15 to 1e299 times BAU: the simulator either builds
+    # a valid slider or is left out, but never raises.
+    sim = report_data.power_simulator(
+        design_set, report_data.design_summaries(design_set)
+    )
+    if sim is not None:
+      slider = sim.spend_slider
+      self.assertTrue(0 < slider.minimum <= slider.initial <= slider.maximum)
+      self.assertLess(slider.maximum, math.inf)
+
+  @parameterized.named_parameters(
+      ('standard_heavy_up', 1_575.0, 5.0, 300.0, 1.0, 50.0),
+      # 94.5 / 3,150 = 3% lowers the minimum below the usual 5%.
+      ('small_heavy_up_lowers_min', 94.5, 3.0, 300.0, 1.0, 3.0),
+      # No planned budget: the slider starts at 100% of BAU.
+      ('zero_budget_starts_at_bau', 0.0, 5.0, 300.0, 1.0, 100.0),
+      ('large_heavy_up_scales_max_and_step', 7_875.0, 6.0, 750.0, 2.0, 250.0),
+  )
+  def test_heavy_up_slider_bounds(
+      self,
+      planned_budget: float,
+      want_min: float,
+      want_max: float,
+      want_step: float,
+      want_init: float,
+  ):
+    geos = report_test_utils.locations(6)
+    data = report_test_utils.make_data(geos, include_metrics=True)
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2]},
+        experiment_types={'cell_1': _HEAVY_UP},
+        budget=planned_budget,
+        data=data,
+    )
+    design_set = api.DesignSet(
+        designs={'d1': design},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd1',
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 1_000.0,
+        }]),
+    )
+    sim = report_data.power_simulator(
+        design_set, report_data.design_summaries(design_set)
+    )
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'bau_pct')
+    self.assertEqual(
+        sim.spend_slider,
+        report_data.SliderRange(
+            minimum=want_min,
+            maximum=want_max,
+            step=want_step,
+            initial=want_init,
+        ),
+    )
+    self.assertIsNone(sim.cells[0].max_bau_pct)
+    self.assertTrue(sim.has_heavy_up)
+    self.assertEqual(sim.shared_experiment_type, _HEAVY_UP)
+
+  def test_multicell_go_dark_and_heavy_up(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, types=[_GO_DARK, _HEAVY_UP], include_metrics=True
+    )
+    goals = report_data.DesignGoals(target_cpic=6.5)
+    summaries = report_data.design_summaries(design_set, goals)
+
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'bau_pct')
+    self.assertEqual(
+        sim.cell_options,
+        (
+            ('cell_1', 'Treatment 1 · ads paused'),
+            ('cell_2', 'Treatment 2 · spend increased'),
+        ),
+    )
+    self.assertTrue(sim.has_heavy_up)
+    self.assertIsNone(sim.shared_experiment_type)
+    self.assertEqual(sim.cells[0].max_bau_pct, 100.0)
+    self.assertIsNone(sim.cells[1].max_bau_pct)
+
+    # BAU spend per cell comes from the candidate's own pretest data.
+    first = design_set.designs[sim.cells[0].design_id]
+    self.assertEqual(
+        [c.bau_spend for c in sim.cells[:2]],
+        [
+            report_data.treatment_bau_spend(first, cell='cell_1'),
+            report_data.treatment_bau_spend(first, cell='cell_2'),
+        ],
+    )
+
+  def test_candidate_without_bau_spend_falls_back_to_currency(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, types=[_HEAVY_UP], include_metrics=True
+    )
+    second = list(design_set.designs)[1]
+    design_set.designs[second] = dataclasses.replace(
+        design_set.designs[second], data=None
+    )
+    sim = report_data.power_simulator(
+        design_set, report_data.design_summaries(design_set)
+    )
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    # One candidate lacks pretest spend, so `% of BAU` can't apply to all.
+    self.assertEqual(sim.spend_mode, 'currency')
+    self.assertLen({c.design_id for c in sim.cells}, 2)
+
+  @parameterized.named_parameters(
+      ('mixed_holdback_and_heavy_up', [_HOLDBACK, _HEAVY_UP], True),
+      ('go_dark_without_spend_data', [_GO_DARK], False),
+  )
+  def test_falls_back_to_currency_mode(
+      self, experiment_types: list[api.ExperimentType], include_spend: bool
+  ):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1, types=experiment_types, include_metrics=include_spend
+    )
+    summaries = report_data.design_summaries(design_set)
+    sim = report_data.power_simulator(design_set, summaries)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'currency')
+
+  def test_mixed_cell_labels_disambiguate_pill_names(self):
+    geos = report_test_utils.locations(8)
+    d1 = report_test_utils.make_design(geos, {'cell_1': geos[:2]})
+    d2 = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2], 'cell_2': geos[2:4]},
+        experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+    )
+    design_set = api.DesignSet(
+        designs={'d1': d1, 'd2': d2},
+        design_metrics=pd.DataFrame([
+            {
+                'design_id': 'd1',
+                'cell': 'cell_1',
+                'mde': 0.02,
+                'mde_abs': 500.0,
+            },
+            {
+                'design_id': 'd2',
+                'cell': 'cell_1',
+                'mde': 0.03,
+                'mde_abs': 600.0,
+            },
+            {
+                'design_id': 'd2',
+                'cell': 'cell_2',
+                'mde': 0.03,
+                'mde_abs': 600.0,
+            },
+        ]),
+    )
+    summaries = report_data.design_summaries(design_set)
+    sim = report_data.power_simulator(design_set, summaries)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(
+        sim.cell_options,
+        (
+            ('cell_1', 'Treatment 1'),
+            ('cell_2', 'Treatment 2 · spend increased'),
+        ),
+    )
+
+  @parameterized.named_parameters(
+      (
+          'custom_alpha_added',
+          0.025,
+          api.TestType.ONE_SIDED,
+          0.025,
+          (0.025, 0.05, 0.1, 0.2),
+      ),
+      (
+          'near_standard_alpha_snaps',
+          0.1 + 1e-12,
+          api.TestType.TWO_SIDED,
+          0.1,
+          (0.05, 0.1, 0.2),
+      ),
+  )
+  def test_alpha_options_and_test_type(
+      self,
+      alpha: float,
+      test_type: api.TestType,
+      want_alpha: float,
+      want_options: tuple[float, ...],
+  ):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    did, design = report_test_utils.first_design(design_set)
+    updated = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config),
+            alpha=alpha,
+            test_type=test_type,
+        ),
+    )
+    design_set = dataclasses.replace(design_set, designs={did: updated})
+    summaries = report_data.design_summaries(design_set)
+    sim = report_data.power_simulator(design_set, summaries)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.initial_test_type, test_type)
+    self.assertEqual(sim.initial_alpha, want_alpha)
+    self.assertEqual(sim.alpha_options, want_options)
+
+  def test_none_design_config_and_non_finite_mde(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    did, design = report_test_utils.first_design(design_set)
+    updated = dataclasses.replace(
+        design,
+        design_config=None,
+        designs={
+            'cell_1': dataclasses.replace(
+                design.designs['cell_1'], minimum_detectable_effect=math.nan
+            )
+        },
+    )
+    design_set = dataclasses.replace(design_set, designs={did: updated})
+    summaries = report_data.design_summaries(design_set)
+    sim = report_data.power_simulator(design_set, summaries)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.initial_test_type, api.TestType.TWO_SIDED)
+    self.assertEqual(sim.initial_alpha, 0.1)
+    self.assertIsNone(sim.cells[0].treatment_conversions)
+
+  @parameterized.named_parameters(
+      ('zero_mde_abs', 0.0),
+      ('nan_mde_abs', math.nan),
+      ('inf_mde_abs', math.inf),
+  )
+  def test_unusable_mde_abs_returns_none(self, bad_mde_abs: float):
+    design_set = report_test_utils.with_metric(
+        report_test_utils.make_design_set(n_candidates=1),
+        'cell_1',
+        'mde_abs',
+        bad_mde_abs,
+    )
+    summaries = report_data.design_summaries(design_set)
+    self.assertIsNone(report_data.power_simulator(design_set, summaries))
+
+  def test_empty_summaries_returns_none(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    self.assertIsNone(report_data.power_simulator(design_set, ()))
+
+  def test_multicell_holdback_uses_cell_cpic_matching_conclusive_chance(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[_HOLDBACK, _HOLDBACK],
+        budgets={'cell_1': 12_000.0, 'cell_2': 12_000.0},
+        cpics={'cell_1': 3.0, 'cell_2': 1.0},
+    )
+    _, first = report_test_utils.first_design(design_set)
+    goals = report_data.default_goals(first, report_data.DesignGoals())
+    self.assertEqual(goals.target_cpic, 1.0)
+    self.assertTrue(goals.cpic_from_design)
+    summaries = report_data.design_summaries(design_set, goals)
+
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    # Matches _holdback_cpics['cell_1'] = 3.0 and uses exact division (no
+    # 0.6000000000000001 float drift).
+    self.assertEqual(sim.planning_cpic, 3.0)
+    self.assertFalse(sim.cpic_is_user_goal)
+    self.assertEqual(sim.cpic_slider.minimum, 0.6)
+    self.assertEqual(sim.cpic_slider.step, 0.06)
+
+  def test_partial_invalid_candidate_cell_skips_whole_candidate(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, types=[_HOLDBACK, _HOLDBACK]
+    )
+    metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
+    mask = (metrics['design_id'].str.startswith('cand0000')) & (
+        metrics['cell'] == 'cell_1'
+    )
+    metrics.loc[mask, 'mde_abs'] = 0.0
+    design_set = dataclasses.replace(design_set, design_metrics=metrics)
+    summaries = report_data.design_summaries(design_set)
+
+    sim = report_data.power_simulator(design_set, summaries)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertTrue(sim.selected_design_id.startswith('cand0001'))
+    self.assertEqual(
+        {(c.design_id, c.cell) for c in sim.cells},
+        {
+            (sim.selected_design_id, 'cell_1'),
+            (sim.selected_design_id, 'cell_2'),
+        },
+    )
+
+  def test_mixed_go_dark_caps_initial_bau_pct(self):
+    geos = report_test_utils.locations(8)
+    data = report_test_utils.make_data(geos, cells=2, include_metrics=True)
+    # cell_1 (GO_DARK) has 30d BAU 3,150; budget=10,000 exceeds 200% of BAU.
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2], 'cell_2': geos[2:4]},
+        experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+        budget=10_000.0,
+        data=data,
+    )
+    design_set = api.DesignSet(
+        designs={'d1': design},
+        design_metrics=pd.DataFrame([
+            {
+                'design_id': 'd1',
+                'cell': 'cell_1',
+                'mde': 0.02,
+                'mde_abs': 600.0,
+            },
+            {
+                'design_id': 'd1',
+                'cell': 'cell_2',
+                'mde': 0.02,
+                'mde_abs': 600.0,
+            },
+        ]),
+    )
+    sim = report_data.power_simulator(
+        design_set, report_data.design_summaries(design_set)
+    )
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'bau_pct')
+    # cell_2 (heavy-up, 30d BAU 3,750) plans 10,000 / 3,750 = 267%, so the
+    # max scales to 3 x 267 = 800 with 3-point steps aligned on initial 100.
+    self.assertEqual(
+        sim.spend_slider,
+        report_data.SliderRange(
+            minimum=7.0, maximum=802.0, step=3.0, initial=100.0
+        ),
+    )
+
+  def test_currency_bell_domain_ignores_unreachable_candidate_budget(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    ids = list(design_set.designs)
+    d1 = design_set.designs[ids[1]]
+    design_set.designs[ids[1]] = dataclasses.replace(
+        d1,
+        designs={
+            'cell_1': dataclasses.replace(
+                d1.designs['cell_1'], budget=300_000.0
+            )
+        },
+    )
+    goals = report_data.DesignGoals(target_budget=12_000.0, target_cpic=1.0)
+    summaries = report_data.design_summaries(design_set, goals)
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    # Scales from spend_slider.initial (12,000), not candidate 2's 300,000.
+    self.assertAlmostEqual(sim.bell_x_domain[1], 36_379.960410, places=4)
+
+  def test_user_cpic_finer_than_step_stays_on_slider_grid(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    goals = report_data.DesignGoals(target_budget=12_000.0, target_cpic=1.004)
+    summaries = report_data.design_summaries(design_set, goals)
+    sim = report_data.power_simulator(design_set, summaries, goals)
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    # 1.004 has 3 decimals but the 0.02 step only 2: the bounds keep 3, so
+    # the initial value sits exactly 40 steps above the minimum.
+    self.assertEqual(
+        sim.cpic_slider,
+        report_data.SliderRange(
+            minimum=0.204, maximum=3.004, step=0.02, initial=1.004
+        ),
+    )
+
+  def test_spend_fallback_never_borrows_another_candidates_budget(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=None
+    )
+    did0, d0 = report_test_utils.first_design(design_set)
+    design_set.designs[did0] = dataclasses.replace(
+        d0,
+        designs={
+            'cell_1': dataclasses.replace(d0.designs['cell_1'], budget=0.0)
+        },
+    )
+    goals = report_data.DesignGoals(target_cpic=1.0)
+    # Put the zero-budget candidate first, as if it had ranked best.
+    summaries = sorted(
+        report_data.design_summaries(design_set, goals),
+        key=lambda summary: summary.design_id != did0,
+    )
+    # The selected candidate has no usable spend; the second candidate's
+    # budget must not stand in for it.
+    self.assertIsNone(report_data.power_simulator(design_set, summaries, goals))
+
+  def test_implied_cpic_fallback_without_goal_or_design_cpic(self):
+    geos = report_test_utils.locations(6)
+    # Heavy-up without pretest spend data: currency mode, no holdback iCPA.
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2]},
+        experiment_types={'cell_1': _HEAVY_UP},
+        budget=1_102.5,
+    )
+    design_set = api.DesignSet(
+        designs={'d1': design},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd1',
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 2_854.0,
+        }]),
+    )
+    sim = report_data.power_simulator(
+        design_set, report_data.design_summaries(design_set)
+    )
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.spend_mode, 'currency')
+    self.assertFalse(sim.cpic_is_user_goal)
+    # 1,102.5 / 2,854 = 0.3863, rounded to 2 iCPA digits.
+    self.assertEqual(sim.planning_cpic, 0.39)
+    self.assertEqual(
+        sim.cpic_slider,
+        report_data.SliderRange(
+            minimum=0.078, maximum=1.166, step=0.008, initial=0.39
+        ),
+    )
+
+  def test_fallback_cpic_rounds_cleanly_for_slider_readout(self):
+    geos = report_test_utils.locations(6)
+    data = report_test_utils.make_data(geos, include_metrics=True)
+    # 30d BAU = 3,150; 35% heavy-up = 1,102.5; 1,102.5 / 2,854 = 0.3862999...
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:2]},
+        experiment_types={'cell_1': _HEAVY_UP},
+        budget=1_102.5,
+        data=data,
+    )
+    design_set = api.DesignSet(
+        designs={'d1': design},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd1',
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 2_854.0,
+        }]),
+    )
+    sim = report_data.power_simulator(
+        design_set, report_data.design_summaries(design_set)
+    )
+    self.assertIsNotNone(sim)
+    assert sim is not None
+    self.assertEqual(sim.planning_cpic, 0.39)
+    self.assertEqual(
+        sim.cpic_slider,
+        report_data.SliderRange(
+            minimum=0.078, maximum=1.166, step=0.008, initial=0.39
         ),
     )
 

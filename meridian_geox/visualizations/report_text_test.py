@@ -17,7 +17,8 @@
 import datetime
 import functools
 import math
-from typing import Any, cast
+import string
+from typing import Any, Literal, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -3183,6 +3184,235 @@ class DataQualityCopyTest(parameterized.TestCase):
     snippet = report_text.constraints_snippet(geos, dates, existing=existing)
     self.assertEqual(snippet, expected)
     compile(snippet, '<snippet>', 'eval')
+
+
+class PowerSimulatorTextTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      (
+          'holdback_currency_dollar',
+          api.ExperimentType.HOLDBACK,
+          'currency',
+          '$',
+          'Campaign spend ($): ',
+          'campaign spend',
+      ),
+      (
+          'holdback_currency_empty',
+          api.ExperimentType.HOLDBACK,
+          'currency',
+          '',
+          'Campaign spend: ',
+          'campaign spend',
+      ),
+      (
+          'mixed_currency_euro',
+          None,
+          'currency',
+          '€',
+          'Incremental spend (€): ',
+          'incremental spend',
+      ),
+      (
+          'go_dark_bau_pct',
+          api.ExperimentType.GO_DARK,
+          'bau_pct',
+          '€',
+          'Spend paused (% of treatment-geo BAU): ',
+          'paused spend',
+      ),
+      (
+          'heavy_up_bau_pct',
+          api.ExperimentType.HEAVY_UP,
+          'bau_pct',
+          '$',
+          'Extra spend (% of treatment-geo BAU): ',
+          'extra spend',
+      ),
+      (
+          'mixed_bau_pct',
+          None,
+          'bau_pct',
+          '',
+          'Spend changed (% of treatment-geo BAU): ',
+          'changed spend',
+      ),
+  )
+  def test_spend_control_label_and_phrase(
+      self,
+      experiment_type: api.ExperimentType | None,
+      spend_mode: Literal['currency', 'bau_pct'],
+      currency_symbol: str,
+      expected_control: str,
+      expected_phrase: str,
+  ):
+    self.assertEqual(
+        report_text.simulator_spend_control_label(
+            experiment_type,
+            spend_mode=spend_mode,
+            currency_symbol=currency_symbol,
+        ),
+        expected_control,
+    )
+    self.assertEqual(
+        report_text.simulator_spend_phrase(
+            experiment_type, spend_mode=spend_mode
+        ),
+        expected_phrase,
+    )
+
+  def test_invalid_spend_mode_raises(self):
+    bad_mode = cast(Any, 'percent')
+    with self.assertRaises(ValueError):
+      report_text.simulator_spend_control_label(
+          api.ExperimentType.HOLDBACK, spend_mode=bad_mode
+      )
+    with self.assertRaises(ValueError):
+      report_text.simulator_spend_phrase(
+          api.ExperimentType.HOLDBACK, spend_mode=bad_mode
+      )
+
+  @parameterized.named_parameters(
+      ('dollar', '$', 'Target iCPA ($)'),
+      ('euro', '€', 'Target iCPA (€)'),
+      ('empty', '', 'Target iCPA'),
+  )
+  def test_cpic_axis_title(self, currency_symbol: str, expected: str):
+    self.assertEqual(
+        report_text.simulator_cpic_axis_title(currency_symbol), expected
+    )
+
+  def test_cpic_rule_label(self):
+    self.assertEqual(
+        report_text.simulator_cpic_rule_label(cpic_is_user_goal=True),
+        'Planning iCPA',
+    )
+    self.assertEqual(
+        report_text.simulator_cpic_rule_label(cpic_is_user_goal=False),
+        'Design iCPA',
+    )
+
+  @parameterized.named_parameters(
+      ('0_05', 0.05, '0.05 (95%)'),
+      ('0_10', 0.1, '0.10 (90%)'),
+      ('0_20', 0.2, '0.20 (80%)'),
+      ('custom_0_025', 0.025, '0.025 (97.5%)'),
+      ('custom_0_01', 0.01, '0.01 (99%)'),
+      ('small_alpha', 1e-5, '1e-05 (99.999%)'),
+      ('six_nines', 1e-6, '1e-06 (99.9999%)'),
+      ('seven_nines_caps', 1e-7, '1e-07 (>99.9999%)'),
+      ('tiny_alpha_not_zero', 1e-10, '1e-10 (>99.9999%)'),
+  )
+  def test_alpha_label(self, alpha: float, expected: str):
+    self.assertEqual(report_text.simulator_alpha_label(alpha), expected)
+
+  @parameterized.named_parameters(
+      ('zero', 0.0),
+      ('one', 1.0),
+      ('negative', -0.1),
+      ('nan', float('nan')),
+  )
+  def test_alpha_label_invalid_raises(self, alpha: float):
+    with self.assertRaises(ValueError):
+      report_text.simulator_alpha_label(alpha)
+
+  @parameterized.named_parameters(
+      (
+          'line1',
+          report_text.SIMULATOR_TAKEAWAY_LINE1,
+          {'spend', 'phrase', 'bau_pct', 'cpic'},
+      ),
+      ('bau_pct', report_text.SIMULATOR_TAKEAWAY_BAU_PCT, {'pct'}),
+      ('line1b', report_text.SIMULATOR_TAKEAWAY_LINE1B, {'power', 'spend80'}),
+  )
+  def test_takeaway_template_placeholders(
+      self, template: str, expected: set[str]
+  ):
+    # The chart substitutes these fields with live Vega expressions.
+    fields = {f for _, f, _, _ in string.Formatter().parse(template) if f}
+    self.assertEqual(fields, expected)
+
+  def test_guide_explains_fixed_worst_case_and_lift_tail(self):
+    guide = report_text.SIMULATOR_GUIDE
+    self.assertIn('90% confidence interval, whichever alpha', guide)
+    self.assertIn('statistically significant lift', guide)
+
+  def test_icpa_tip_diminishing_returns_toggle(self):
+    base = report_text.simulator_icpa_tip(has_heavy_up=False)
+    heavy = report_text.simulator_icpa_tip(has_heavy_up=True)
+    self.assertIn('Anchor the target iCPA', base)
+    self.assertNotIn('diminishing returns', base)
+    self.assertTrue(heavy.startswith(base + ' '))
+    self.assertIn('diminishing returns', heavy)
+
+  def test_guardrails_user_goal_and_design_default(self):
+    user = report_text.simulator_guardrails(
+        planning_cpic=1.0,
+        cpic_is_user_goal=True,
+        has_heavy_up=False,
+        currency_symbol='$',
+    )
+    self.assertEqual(
+        user.unrealistic_cpic,
+        '⚠ Unrealistic iCPA ({cpic}, <0.5× your $1.00 plan): overstates power'
+        ' unless backed by MMM or prior lift tests.',
+    )
+    self.assertEqual(
+        user.aligned,
+        '✓ Target iCPA aligns with your planning iCPA ($1.00).',
+    )
+
+    design_default = report_text.simulator_guardrails(
+        planning_cpic=0.005,
+        cpic_is_user_goal=False,
+        has_heavy_up=False,
+        currency_symbol='',
+    )
+    self.assertIn('the 0.005 design iCPA', design_default.optimistic_cpic)
+    self.assertIn(
+        'the 0.005 design iCPA', design_default.very_conservative_cpic
+    )
+    self.assertIn('the 0.005 design iCPA', design_default.conservative_cpic)
+    self.assertEqual(
+        design_default.aligned,
+        '✓ Target iCPA aligns with the design iCPA (0.005).',
+    )
+
+    heavy_up = report_text.simulator_guardrails(
+        planning_cpic=6.5,
+        cpic_is_user_goal=True,
+        has_heavy_up=True,
+        currency_symbol='€',
+    )
+    self.assertIn('your €6.50 plan', heavy_up.unrealistic_cpic)
+    self.assertIn('diminishing returns', heavy_up.aligned)
+    self.assertStartsWith(heavy_up.aligned, 'ℹ ')
+
+  @parameterized.named_parameters(
+      ('zero_cpic', 0.0),
+      ('neg_cpic', -1.0),
+      ('nan_cpic', float('nan')),
+      ('inf_cpic', float('inf')),
+  )
+  def test_guardrails_invalid_cpic_raises(self, bad_cpic: float):
+    with self.assertRaises(ValueError):
+      report_text.simulator_guardrails(
+          planning_cpic=bad_cpic,
+          cpic_is_user_goal=True,
+          has_heavy_up=False,
+      )
+
+  def test_guardrails_dataclass_validates_placeholder(self):
+    with self.assertRaises(ValueError):
+      report_text.SimulatorGuardrails(
+          unrealistic_cpic='missing placeholder',
+          optimistic_cpic='{cpic}',
+          very_conservative_cpic='{cpic}',
+          spend_high='high',
+          spend_low='low',
+          conservative_cpic='{cpic}',
+          aligned='ok',
+      )
 
 
 if __name__ == '__main__':

@@ -20,6 +20,8 @@ import dataclasses
 import datetime
 import json
 import math
+import re
+import statistics
 import types
 
 import altair as alt
@@ -92,6 +94,70 @@ _LABEL_REACH_Y = 0.07
 # Part of the blues scheme for R² from the minimum to 1; its lightest end is
 # barely visible on white.
 _R2_SCHEME_EXTENT = (0.3, 1.0)
+_GEOS_WIDTH = 300
+_GEO_ROW_HEIGHT = 18
+# Room past the longest bar or spend diamond for the percentage label.
+_LABEL_ROOM = 1.3
+_PRETEST_WIDTH = 400
+_PRETEST_HEIGHT = 200
+_SELECTED_DESIGN = f'datum.design_id == {charts.DESIGN_SELECTION}'
+# Vertical step between the end labels of an AA drift chart's cells.
+_END_LABEL_ROW = 14
+# Treatment 1 (and single-cell 'Treatment') stay solid; other cells are dashed.
+_SOLID_FIT_CELLS = frozenset({'Treatment', 'Treatment 1'})
+_SOLID_DASH = (1, 0)
+_CELL_DASH = (5, 3)
+
+# Power simulator layout, curve grid, and normal-quantile constants.
+_SIM_SURFACE = '#F8F9FA'
+_SIM_TEXT = '#3C4043'
+_SIM_WIDTH = 940
+_SIM_SCORECARD_HEIGHT = 64
+_SIM_KPI_XS = (94.0, 282.0, 470.0, 658.0, 846.0)
+_SIM_BELL_WIDTH = 440
+_SIM_ICPA_WIDTH = 400
+_SIM_PANEL_HEIGHT = 190
+_SIM_PANEL_SPACING = 48
+_SIM_TAKEAWAY_HEIGHT = 59
+# Guardrail ratios of the simulated iCPA to the planning iCPA, and of the
+# simulated spend to the starting spend (see `report_text.SimulatorGuardrails`).
+_SIM_CPIC_UNREALISTIC_RATIO = 0.5
+_SIM_CPIC_OPTIMISTIC_RATIO = 0.95
+_SIM_CPIC_CONSERVATIVE_RATIO = 1.05
+_SIM_CPIC_VERY_CONSERVATIVE_RATIO = 2.0
+_SIM_SPEND_HIGH_RATIO = 2.0
+_SIM_SPEND_LOW_RATIO = 0.5
+_SIM_PILL_HEIGHT = 26
+_SIM_PILL_START_X = 40.0
+_SIM_PILL_MIN_WIDTH = 84.0
+_SIM_PILL_CHAR_WIDTH = 7.2
+_SIM_PILL_PADDING = 24.0
+_SIM_PILL_GAP = 8.0
+_SIM_VCONCAT_SPACING = 14
+_SIM_BELL_Z_STEPS = 121
+_SIM_BELL_Z_LIMIT = 3.6
+_SIM_ICPA_GRID_STEPS = 57
+_SIM_REL_TOL = 1e-9
+_SIM_HIGH_POWER = 0.8
+_SIM_MEDIUM_POWER = 0.5
+# Worst case is the lower end of a 90% confidence interval.
+_SIM_CI_LEVEL = 0.9
+_SIM_Z_POWER_80 = statistics.NormalDist().inv_cdf(_SIM_HIGH_POWER)
+_SIM_Z_CI90_ONE_SIDED = statistics.NormalDist().inv_cdf(_SIM_CI_LEVEL)
+_SIM_Z_CI90_TWO_SIDED = statistics.NormalDist().inv_cdf(
+    (1.0 + _SIM_CI_LEVEL) / 2.0
+)
+_SIM_HIGH_CUT = _SIM_HIGH_POWER - _SIM_REL_TOL
+_SIM_MEDIUM_CUT = _SIM_MEDIUM_POWER - _SIM_REL_TOL
+_SIM_PICKED_CELL = (
+    '(isValid(sim_cell.cell) ?'
+    ' (isArray(sim_cell.cell) ? sim_cell.cell[0] : sim_cell.cell) : null)'
+)
+_SIM_ACTIVE_CELL = (
+    f'(isValid({_SIM_PICKED_CELL})'
+    f' && indexof(datum.cand_cells, {_SIM_PICKED_CELL}) >= 0 ?'
+    f' {_SIM_PICKED_CELL} : datum.default_cell)'
+)
 
 
 def _month_starts(
@@ -393,12 +459,32 @@ def pretest_totals_chart(
   )
 
 
+def geo_labels(
+    geos: Sequence[str], names: Mapping[str, str]
+) -> dict[str, str]:
+  """Display label of each geo, in `geos` order without repeats.
+
+  Geos that share a display name are told apart by their location.
+
+  Args:
+    geos: Locations of the geos.
+    names: Display name per location.
+
+  Returns:
+    The label of each location.
+  """
+  unique_geos = list(dict.fromkeys(geos))
+  display = [names.get(geo, geo) for geo in unique_geos]
+  return {
+      geo: name if display.count(name) == 1 else f'{name} ({geo})'
+      for geo, name in zip(unique_geos, display, strict=True)
+  }
+
+
 def _heatmap_frame(
     anomalies: pd.DataFrame, geos: Sequence[str], names: Mapping[str, str]
 ) -> tuple[pd.DataFrame, list[str]]:
   """Rows of `geos` with display labels, and the labels in `geos` order.
-
-  Geos that share a display name are told apart by their location.
 
   Args:
     anomalies: Geo-week frame from `report_data.geo_week_anomalies`.
@@ -408,16 +494,11 @@ def _heatmap_frame(
   Returns:
     The rows with `geo_name` and ISO `week` columns, and the row order.
   """
-  unique_geos = list(dict.fromkeys(geos))
-  display = [names.get(geo, geo) for geo in unique_geos]
-  labels = {
-      geo: name if display.count(name) == 1 else f'{name} ({geo})'
-      for geo, name in zip(unique_geos, display, strict=True)
-  }
-  frame = anomalies[anomalies['location'].isin(unique_geos)].copy()
+  labels = geo_labels(geos, names)
+  frame = anomalies[anomalies['location'].isin(labels)].copy()
   frame['geo_name'] = frame['location'].map(labels)
   frame['week'] = pd.to_datetime(frame['week']).dt.strftime('%Y-%m-%d')
-  return frame, [labels[geo] for geo in unique_geos]
+  return frame, list(labels.values())
 
 
 def _heatmap_encodings(
@@ -959,7 +1040,6 @@ def tradeoff_chart(
         y_domain=view.domain,
     )
 
-  selected = f'datum.design_id == {charts.DESIGN_SELECTION}'
   x = alt.X(
       'spend:Q',
       title=spend_label,
@@ -1019,7 +1099,7 @@ def tradeoff_chart(
       # `invalid=None` keeps rows with null/NaN r2 in the layer so the fill
       # condition can paint them grey. The selected bubble draws over any
       # bubble that it overlaps.
-      candidates.transform_calculate(on_top=f'{selected} ? 1 : 0')
+      candidates.transform_calculate(on_top=f'{_SELECTED_DESIGN} ? 1 : 0')
       .mark_circle(stroke=charts.GREY_900, cursor='pointer', invalid=None)
       .encode(
           x=x,
@@ -1040,8 +1120,12 @@ def tradeoff_chart(
               ),
               alt.value(charts.GREY_300),
           ),
-          opacity=alt.condition(selected, alt.value(1.0), alt.value(0.75)),
-          strokeWidth=alt.condition(selected, alt.value(3.0), alt.value(0.8)),
+          opacity=alt.condition(
+              _SELECTED_DESIGN, alt.value(1.0), alt.value(0.75)
+          ),
+          strokeWidth=alt.condition(
+              _SELECTED_DESIGN, alt.value(3.0), alt.value(0.8)
+          ),
           order=alt.Order('on_top:Q'),
           tooltip=[
               alt.Tooltip('name:N', title='Candidate'),
@@ -1063,7 +1147,9 @@ def tradeoff_chart(
       y=y,
       text='label:N',
       color=alt.condition(
-          selected, alt.value(charts.GREY_900), alt.value(charts.GREY_700)
+          _SELECTED_DESIGN,
+          alt.value(charts.GREY_900),
+          alt.value(charts.GREY_700),
       ),
   )
   # The y axis title changes with the view, so it is a text mark above the
@@ -1292,4 +1378,1211 @@ def sensitivity_curve_chart(
   layers.extend((mde_dot, mde_label))
   return alt.layer(*layers).properties(
       width=_SENSITIVITY_WIDTH, height=_SENSITIVITY_HEIGHT
+  )
+
+
+def _with_design_ids(frames: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+  """Stacks frames by design ID into one, with a `design_id` column."""
+  return pd.concat(
+      [rows.assign(design_id=design_id) for design_id, rows in frames.items()],
+      ignore_index=True,
+  )
+
+
+def _date_tooltips(multi_cell: bool) -> list[alt.Tooltip]:
+  """Leading Date (and optional Cell) tooltips of the pretest charts."""
+  tooltips = [alt.Tooltip('date:T', title='Date')]
+  if multi_cell:
+    tooltips.append(alt.Tooltip('cell:N', title='Cell'))
+  return tooltips
+
+
+def largest_geos_chart(
+    geos: Mapping[str, pd.DataFrame],
+    names: Mapping[str, str],
+    *,
+    treatment_labels: Sequence[Sequence[str]],
+    selected_design_id: str,
+    has_spend: bool = False,
+) -> alt.LayerChart:
+  """Plots the largest geos of each candidate by share of pretest conversions.
+
+  Bars are coloured by the geo's group, like the assignment map, and labelled
+  with its share, marked ⚠ where its spend and conversion shares disagree.
+
+  Args:
+    geos: Largest geos of each candidate by design ID, from
+      `report_data.largest_geos`.
+    names: Display name per location.
+    treatment_labels: Treatment group labels of each candidate, in cell order.
+    selected_design_id: Design shown when the page opens.
+    has_spend: Whether ◆ marks each geo's share of spend and ⚠ the gaps.
+
+  Returns:
+    The chart of the selected candidate.
+  """
+  frame = _with_design_ids(geos)
+  order = frame.sort_values(
+      ['conversion_share', 'location'], ascending=[False, True]
+  )
+  labels = geo_labels(order['location'].tolist(), names)
+  frame['geo_name'] = frame['location'].map(labels)
+  frame['label'] = [
+      report_text.format_percent(share) + (' ⚠' if has_spend and gap else '')
+      for share, gap in zip(frame['conversion_share'], frame['spend_gap'])
+  ]
+  # Labels go after the bar or the ◆, whichever ends further right.
+  frame['label_x'] = frame['conversion_share']
+  if has_spend:
+    frame['label_x'] = frame[['conversion_share', 'spend_share']].max(axis=1)
+  # With room for the labels after the longest bar.
+  x_max = max(frame['label_x'], default=0.0) * _LABEL_ROOM or 1.0
+  x_scale = alt.Scale(domain=[0.0, x_max])
+  x_axis = alt.Axis(format='~%')
+  x_title = 'Share of pretest conversions'
+  y = alt.Y(
+      'geo_name:N',
+      title=None,
+      sort=list(labels.values()),
+      axis=alt.Axis(labelLimit=150),
+  )
+  # Colours follow each candidate's cells, as on the assignment map, also when
+  # candidates differ in cells.
+  colors: dict[str, str] = {}
+  for candidate_labels in treatment_labels:
+    colors.update(charts.group_color_map(candidate_labels))
+  tooltip = [
+      alt.Tooltip('geo_name:N', title='Geo'),
+      alt.Tooltip('group:N', title='Group'),
+      alt.Tooltip(
+          'conversion_share:Q', title='Share of conversions', format='.1%'
+      ),
+  ]
+  if has_spend:
+    tooltip.append(
+        alt.Tooltip('spend_share:Q', title='Share of spend', format='.1%')
+    )
+
+  def _x(field: str) -> alt.X:
+    return alt.X(f'{field}:Q', title=x_title, scale=x_scale, axis=x_axis)
+
+  base = alt.Chart(frame).transform_filter(_SELECTED_DESIGN).encode(y=y)
+  layers = [
+      base.mark_bar(cornerRadiusEnd=3).encode(
+          x=_x('conversion_share'),
+          color=alt.Color(
+              'group:N',
+              scale=alt.Scale(
+                  domain=list(colors), range=list(colors.values())
+              ),
+              legend=None,
+          ),
+          tooltip=tooltip,
+      ),
+      base.mark_text(align='left', dx=6, color=charts.GREY_900).encode(
+          x=_x('label_x'), text='label:N'
+      ),
+  ]
+  if has_spend:
+    layers.append(
+        base.mark_point(
+            shape='diamond', filled=True, size=60, color=charts.GREY_900
+        ).encode(x=_x('spend_share'), tooltip=tooltip)
+    )
+  n_rows = max((len(rows) for rows in geos.values()), default=1)
+  return (
+      alt.layer(*layers)
+      .properties(width=_GEOS_WIDTH, height=_GEO_ROW_HEIGHT * max(1, n_rows))
+      .add_params(charts.design_selection_param(selected_design_id))
+  )
+
+
+def pretest_fit_chart(
+    fits: Mapping[str, pd.DataFrame],
+    *,
+    selected_design_id: str,
+    multi_cell: bool = False,
+) -> alt.Chart:
+  """Plots the pretest fit of each candidate's treatment geos.
+
+  Args:
+    fits: Pretest fit of each candidate by design ID, from
+      `report_data.pretest_fit`.
+    selected_design_id: Design shown when the page opens.
+    multi_cell: Whether the candidates have several cells; every cell after
+      the first is dashed then.
+
+  Returns:
+    The observed and counterfactual conversions of the selected candidate, in
+    blue and green.
+  """
+  frame = _with_design_ids(fits)
+  tooltip = _date_tooltips(multi_cell) + [
+      alt.Tooltip('series:N', title='Series'),
+      alt.Tooltip('conversions:Q', title='Conversions', format=',.0f'),
+  ]
+  chart = (
+      alt.Chart(frame)
+      .transform_filter(_SELECTED_DESIGN)
+      .mark_line(strokeWidth=1.8, point='transparent')
+      .encode(
+          x=charts.DATE_X,
+          y=alt.Y(
+              'conversions:Q',
+              title='Treatment-geo conversions',
+              scale=alt.Scale(zero=False),
+          ),
+          color=alt.Color(
+              'series:N',
+              title=None,
+              scale=alt.Scale(
+                  domain=[
+                      report_data.OBSERVED_SERIES,
+                      report_data.COUNTERFACTUAL_SERIES,
+                  ],
+                  range=[charts.OBSERVED_COLOR, charts.GREEN],
+              ),
+              legend=alt.Legend(symbolType='stroke'),
+          ),
+          tooltip=tooltip,
+      )
+  )
+  if multi_cell:
+    cells = list(dict.fromkeys(frame['cell']))
+    dashes = [
+        list(_SOLID_DASH if cell in _SOLID_FIT_CELLS else _CELL_DASH)
+        for cell in cells
+    ]
+    chart = chart.encode(
+        strokeDash=alt.StrokeDash(
+            'cell:N',
+            legend=None,
+            scale=alt.Scale(domain=cells, range=dashes),
+        ),
+        detail='cell:N',
+    )
+  return chart.properties(
+      width=_PRETEST_WIDTH, height=_PRETEST_HEIGHT
+  ).add_params(charts.design_selection_param(selected_design_id))
+
+
+def aa_drift_chart(
+    drifts: Mapping[str, Sequence[report_data.AaDrift]],
+    *,
+    selected_design_id: str,
+    multi_cell: bool = False,
+) -> alt.LayerChart:
+  """Plots the AA drift of each candidate's cells.
+
+  Args:
+    drifts: AA drift of each candidate's cells by design ID, from
+      `report_data.aa_drift`; at least one candidate needs one.
+    selected_design_id: Design shown when the page opens.
+    multi_cell: Whether the candidates have several cells; end labels and
+      tooltips name the cell then, and each cell's line, band and end label
+      take the cell's colour.
+
+  Returns:
+    For each cell of the selected candidate, its cumulative drift from the
+    counterfactual inside a band of ± the effect of a lift of exactly the
+    MDE, with the final drift labelled at the end.
+
+  Raises:
+    ValueError: If no candidate in `drifts` has any cell.
+  """
+  frames = []
+  for design_id, cells in drifts.items():
+    for cell in cells:
+      label = report_text.drift_label(cell.drift, cell.share_of_mde)
+      if multi_cell:
+        label = f'{cell.cell}: {label}'
+      frames.append(
+          cell.frame.assign(
+              design_id=design_id,
+              cell=cell.cell,
+              label=[''] * (len(cell.frame) - 1) + [label],
+              drift_text=[
+                  report_text.format_number(v, signed=True)
+                  for v in cell.frame['drift']
+              ],
+              mde_effect_text=[
+                  report_text.format_number(v)
+                  for v in cell.frame['mde_effect']
+              ],
+          )
+      )
+  if not frames:
+    raise ValueError('drifts must hold at least one cell.')
+  base = (
+      alt.Chart(pd.concat(frames, ignore_index=True))
+      .transform_filter(_SELECTED_DESIGN)
+      # Without an MDE effect both edges stay out, as -null would be 0.
+      .transform_calculate(
+          lower='isValid(datum.mde_effect) ? -datum.mde_effect : null'
+      )
+      .encode(x=charts.DATE_X)
+  )
+  y_title = 'Cumulative conversions (observed − counterfactual)'
+
+  def _y(field: str) -> alt.Y:
+    return alt.Y(f'{field}:Q', title=y_title)
+
+  tooltip = _date_tooltips(multi_cell) + [
+      alt.Tooltip('drift_text:N', title='Cumulative drift'),
+      alt.Tooltip('mde_effect_text:N', title='Effect of a lift at the MDE'),
+  ]
+  # Each candidate's first cell is blue, like the assignment map, so cells
+  # with similar drifts stay apart.
+  cell_colors: dict[str, str] = {}
+  for cells in drifts.values():
+    for index, cell in enumerate(cells):
+      cell_colors.setdefault(cell.cell, charts.treatment_color(index))
+  if multi_cell:
+    color = alt.Color(
+        'cell:N',
+        scale=alt.Scale(
+            domain=list(cell_colors), range=list(cell_colors.values())
+        ),
+        legend=None,
+    )
+    band = base.mark_area(opacity=0.15).encode(
+        y=_y('lower'), y2='mde_effect', detail='cell:N', color=color
+    )
+    line = base.mark_line(strokeWidth=2.4, point='transparent').encode(
+        y=_y('drift'), detail='cell:N', color=color, tooltip=tooltip
+    )
+  else:
+    band = base.mark_area(color=charts.GREY_300, opacity=0.45).encode(
+        y=_y('lower'), y2='mde_effect', detail='cell:N'
+    )
+    line = base.mark_line(
+        color=charts.PURPLE, strokeWidth=2.4, point='transparent'
+    ).encode(y=_y('drift'), detail='cell:N', tooltip=tooltip)
+  edges = [
+      base.mark_line(
+          color=charts.GREY_700, strokeDash=[5, 4], strokeWidth=1
+      ).encode(y=_y(edge), detail='cell:N')
+      for edge in ('mde_effect', 'lower')
+  ]
+  # The rule keeps the axis title so the layers don't add 'zero' to it.
+  zero = charts.rule(
+      pd.DataFrame({'zero': [0.0]}), charts.GREY_700, y=_y('zero')
+  )
+  # Above the end of a rising line, below the end of a falling one; with
+  # several cells, each cell's label sits one row further out, in its colour.
+  label_cells: list[str | None] = list(cell_colors) if multi_cell else [None]
+  ends = []
+  for row, cell_label in enumerate(label_cells):
+    for test, baseline, sign in (('>=', 'bottom', -1), ('<', 'top', 1)):
+      where = f"datum.label != '' && datum.drift {test} 0"
+      if cell_label is not None:
+        where += f' && datum.cell === {json.dumps(cell_label)}'
+      ends.append(
+          base.transform_filter(where)
+          .mark_text(
+              align='right',
+              baseline=baseline,
+              dx=-4,
+              dy=sign * (6 + _END_LABEL_ROW * row),
+              color=(
+                  charts.GREY_900
+                  if cell_label is None
+                  else cell_colors[cell_label]
+              ),
+          )
+          .encode(y=_y('drift'), text='label:N')
+      )
+  return (
+      alt.layer(band, *edges, zero, line, *ends)
+      .properties(width=_PRETEST_WIDTH, height=_PRETEST_HEIGHT)
+      .add_params(charts.design_selection_param(selected_design_id))
+  )
+
+
+# --------------------------------------------------------------------------
+# Interactive power simulator.
+# --------------------------------------------------------------------------
+
+
+def _vega_format(template: str, **exprs: str) -> str:
+  """Turns `{field}` tokens in `template` into a Vega concatenation expr."""
+  if not exprs:
+    return json.dumps(template)
+  pattern = re.compile(
+      '|'.join(re.escape(f'{{{key}}}') for key in exprs)
+  )
+  parts: list[str] = []
+  pos = 0
+  for match in pattern.finditer(template):
+    if match.start() > pos:
+      parts.append(json.dumps(template[pos : match.start()]))
+    key = match.group(0)[1:-1]
+    parts.append(f'({exprs[key]})')
+    pos = match.end()
+  if pos < len(template):
+    parts.append(json.dumps(template[pos:]))
+  return ' + '.join(parts) if parts else "''"
+
+
+def _vega_money(expr: str, fmt: str, currency_symbol: str) -> str:
+  """Returns a Vega expression formatting `expr` with `currency_symbol`."""
+  formatted = f'format({expr}, {json.dumps(fmt)})'
+  if currency_symbol:
+    return f'{json.dumps(currency_symbol)} + {formatted}'
+  return formatted
+
+
+def _vega_power_text(power_expr: str) -> str:
+  """Formats power so values below 50% or 80% never round onto the band."""
+  med_1 = f'({power_expr} < {_SIM_MEDIUM_CUT!r} && {power_expr} >= 0.495)'
+  med_2 = (
+      f"({power_expr} >= 0.4995 ?"
+      f" format(min({power_expr}, 0.4999), '.2%') :"
+      f" format({power_expr}, '.1%'))"
+  )
+  high_1 = f'({power_expr} < {_SIM_HIGH_CUT!r} && {power_expr} >= 0.795)'
+  high_2 = (
+      f"({power_expr} >= 0.7995 ?"
+      f" format(min({power_expr}, 0.7999), '.2%') :"
+      f" format({power_expr}, '.1%'))"
+  )
+  return (
+      f"({med_1} ? {med_2} : ({high_1} ? {high_2} :"
+      f" format({power_expr}, '.0%')))"
+  )
+
+
+def _vega_signed_int(value_expr: str) -> str:
+  """Formats an integer with explicit sign while avoiding `'-0'` / `'+0'`."""
+  return (
+      f"(abs(round({value_expr})) === 0 ? '0' :"
+      f" format({value_expr}, '+,.0f'))"
+  )
+
+
+def _candidate_cells_map(
+    simulator: report_data.PowerSimulator,
+) -> dict[str, list[str]]:
+  """Maps each candidate `design_id` to its ordered cell names."""
+  by_candidate: dict[str, list[str]] = {}
+  for cell in simulator.cells:
+    by_candidate.setdefault(cell.design_id, []).append(cell.cell)
+  return by_candidate
+
+
+def _simulator_cells_frame(
+    simulator: report_data.PowerSimulator,
+    cand_cells_map: Mapping[str, Sequence[str]] | None,
+) -> pd.DataFrame:
+  """Builds the 1-row-per-(candidate, cell) dataset for simulator metrics."""
+  rows: list[dict[str, object]] = []
+  for cell in simulator.cells:
+    row: dict[str, object] = {
+        'design_id': cell.design_id,
+        'cell': cell.cell,
+        'se_abs': cell.se_abs,
+        'trt_vol': cell.treatment_conversions,
+        'bau_spend': cell.bau_spend,
+        'max_bau_pct': cell.max_bau_pct,
+    }
+    if cand_cells_map is not None:
+      cand_cells = list(cand_cells_map[cell.design_id])
+      row['default_cell'] = cand_cells[0]
+      row['cand_cells'] = cand_cells
+    rows.append(row)
+  return pd.DataFrame(rows)
+
+
+def _simulator_filter(chart: alt.Chart, *, has_cells: bool) -> alt.Chart:
+  """Filters a simulator base chart to the selected candidate and cell."""
+  filtered = chart.transform_filter(
+      f'datum.design_id === {charts.DESIGN_SELECTION}'
+  )
+  if has_cells:
+    filtered = filtered.transform_filter(f'datum.cell === {_SIM_ACTIVE_CELL}')
+  return filtered
+
+
+def _simulator_spend_exprs(
+    spend_mode: report_data.SimulatorSpendMode,
+) -> tuple[str, str]:
+  """Returns `(effective_spend, spend_currency)` Vega expressions."""
+  if spend_mode == 'bau_pct':
+    effective = (
+        'isValid(datum.max_bau_pct) ? min(sim_spend, datum.max_bau_pct)'
+        ' : sim_spend'
+    )
+    return effective, 'datum.effective_spend / 100 * datum.bau_spend'
+  return 'sim_spend', 'datum.effective_spend'
+
+
+def _simulator_spend_and_crit(
+    chart: alt.Chart,
+    simulator: report_data.PowerSimulator,
+    *,
+    has_cells: bool,
+) -> alt.Chart:
+  """Applies candidate/cell filters plus spend and critical-z calculations."""
+  effective_expr, spend_expr = _simulator_spend_exprs(simulator.spend_mode)
+  z_crit_expr = (
+      "sim_sided === 'ONE_SIDED' ? quantileNormal(1 - sim_alpha, 0, 1)"
+      ' : quantileNormal(1 - sim_alpha / 2, 0, 1)'
+  )
+  return _simulator_filter(chart, has_cells=has_cells).transform_calculate(
+      effective_spend=effective_expr,
+      spend=spend_expr,
+      z_crit=z_crit_expr,
+  )
+
+
+def _simulator_core_transforms(
+    chart: alt.Chart,
+    simulator: report_data.PowerSimulator,
+    *,
+    has_cells: bool,
+) -> alt.Chart:
+  """Applies candidate/cell filters and full normal-power KPI calculations."""
+  z_ci90_expr = (
+      f"sim_sided === 'ONE_SIDED' ? {_SIM_Z_CI90_ONE_SIDED}"
+      f' : {_SIM_Z_CI90_TWO_SIDED}'
+  )
+  return _simulator_spend_and_crit(
+      chart, simulator, has_cells=has_cells
+  ).transform_calculate(
+      z_ci90=z_ci90_expr,
+      mu='datum.spend / sim_cpic',
+      power='cumulativeNormal(datum.mu / datum.se_abs - datum.z_crit, 0, 1)',
+      lift_pct=(
+          'isValid(datum.trt_vol) && datum.trt_vol > 0 ?'
+          ' datum.mu / datum.trt_vol : null'
+      ),
+      ci90_lo='datum.mu - datum.z_ci90 * datum.se_abs',
+      mde80=f'(datum.z_crit + {_SIM_Z_POWER_80}) * datum.se_abs',
+      spend80='datum.mde80 * sim_cpic',
+      max_icpa='datum.spend / datum.mde80',
+      worst_icpa='datum.ci90_lo >= 0.5 ? datum.spend / datum.ci90_lo : -1',
+  )
+
+
+def _simulator_cell_pills(
+    simulator: report_data.PowerSimulator,
+    cand_cells_map: Mapping[str, Sequence[str]],
+) -> alt.LayerChart | None:
+  """Builds candidate-scoped clickable cell pills when any candidate has >1."""
+  label_by_cell = dict(simulator.cell_options)
+  rows: list[dict[str, object]] = []
+  prompt_rows: list[dict[str, str]] = []
+  max_width = 0.0
+  for design_id, cell_names in cand_cells_map.items():
+    if len(cell_names) <= 1:
+      continue
+    prompt_rows.append(
+        {'cand_id': design_id, 'text': report_text.SIMULATOR_CELL_PROMPT}
+    )
+    cand_cells = list(cell_names)
+    x0 = _SIM_PILL_START_X
+    for cell_name in cand_cells:
+      label = label_by_cell[cell_name]
+      pill_width = max(
+          _SIM_PILL_MIN_WIDTH,
+          len(label) * _SIM_PILL_CHAR_WIDTH + _SIM_PILL_PADDING,
+      )
+      x1 = x0 + pill_width
+      rows.append({
+          'cand_id': design_id,
+          'cell': cell_name,
+          'label': label,
+          'x0': x0,
+          'x1': x1,
+          'xc': (x0 + x1) / 2.0,
+          'default_cell': cand_cells[0],
+          'cand_cells': cand_cells,
+      })
+      x0 = x1 + _SIM_PILL_GAP
+    max_width = max(max_width, x0 - _SIM_PILL_GAP)
+  if not rows:
+    return None
+  pills_df = pd.DataFrame(rows)
+  initial_cell = cand_cells_map[simulator.selected_design_id][0]
+  cell_selection = alt.selection_point(
+      name='sim_cell',
+      fields=['cell'],
+      value=[{'cell': initial_cell}],
+      clear=False,
+      toggle=False,
+      empty=False,
+      on='click[event.item && event.item.datum && event.item.datum.cell]',
+  )
+  cand_filter = f'datum.cand_id === {charts.DESIGN_SELECTION}'
+  active_pred = f'datum.cell === {_SIM_ACTIVE_CELL}'
+  rects = (
+      alt.Chart(pills_df)
+      .transform_filter(cand_filter)
+      .mark_rect(cornerRadius=_SIM_PILL_HEIGHT / 2.0, cursor='pointer')
+      .encode(
+          x=alt.X('x0:Q', scale=None, axis=None),
+          x2='x1:Q',
+          y=alt.value(0),
+          y2=alt.value(_SIM_PILL_HEIGHT),
+          fill=alt.condition(
+              active_pred, alt.value(charts.DARK_BLUE), alt.value('white')
+          ),
+          stroke=alt.condition(
+              active_pred,
+              alt.value(charts.DARK_BLUE),
+              alt.value(charts.GREY_300),
+          ),
+      )
+      .add_params(cell_selection)
+  )
+  labels = (
+      alt.Chart(pills_df)
+      .transform_filter(cand_filter)
+      .mark_text(fontSize=12, fontWeight=500, cursor='pointer')
+      .encode(
+          x=alt.X('xc:Q', scale=None, axis=None),
+          y=alt.value(_SIM_PILL_HEIGHT / 2.0),
+          text='label:N',
+          color=alt.condition(
+              active_pred, alt.value('white'), alt.value(_SIM_TEXT)
+          ),
+      )
+  )
+  prompt = (
+      alt.Chart(pd.DataFrame(prompt_rows))
+      .transform_filter(cand_filter)
+      .mark_text(align='left', fontSize=12, color=charts.GREY_700)
+      .encode(
+          x=alt.value(0),
+          y=alt.value(_SIM_PILL_HEIGHT / 2.0),
+          text='text:N',
+      )
+  )
+  return alt.layer(rects, labels, prompt).properties(
+      width=max_width, height=_SIM_PILL_HEIGHT
+  )
+
+
+def _simulator_scorecard(
+    cells_base: alt.Chart,
+    *,
+    cpic_digits: int,
+    currency_symbol: str,
+) -> alt.LayerChart:
+  """Builds the 5-column KPI scorecard strip."""
+  cpic_fmt = f',.{cpic_digits}f'
+  cpic_fmt_1 = f',.{cpic_digits + 1}f'
+  cpic_fmt_2 = f',.{cpic_digits + 2}f'
+  high_label, med_label, low_label = report_text.SIMULATOR_KPI_CHANCE_TIERS
+  icpa_meets = f'datum.max_icpa >= sim_cpic * (1 - {_SIM_REL_TOL})'
+  metrics = cells_base.transform_calculate(
+      kpi_power=_vega_power_text('datum.power'),
+      kpi_power_sub=(
+          f'datum.power >= {_SIM_HIGH_CUT!r} ? {json.dumps(high_label)}'
+          f' : (datum.power >= {_SIM_MEDIUM_CUT!r} ? {json.dumps(med_label)}'
+          f' : {json.dumps(low_label)})'
+      ),
+      kpi_power_color=(
+          f'datum.power >= {_SIM_HIGH_CUT!r} ? {json.dumps(charts.GREEN)}'
+          f' : (datum.power >= {_SIM_MEDIUM_CUT!r} ?'
+          f' {json.dumps(charts.GREY_900)} : {json.dumps(charts.RED)})'
+      ),
+      kpi_lift=_vega_signed_int('datum.mu'),
+      kpi_lift_sub=(
+          'isValid(datum.lift_pct) ?'
+          f' ({json.dumps(report_text.SIMULATOR_LIFT_PREFIX)} +'
+          ' (datum.lift_pct > 0 && datum.lift_pct < 0.00005 ?'
+          f' {json.dumps(report_text.SIMULATOR_LIFT_TINY)}'
+          " : (round(datum.lift_pct * 10000) === 0 ? '0.00%'"
+          " : '+' + format(datum.lift_pct, '.2%')))) : ''"
+      ),
+      kpi_worst=_vega_signed_int('datum.ci90_lo'),
+      kpi_worst_sub=(
+          'datum.worst_icpa > 0 ?'
+          f' {json.dumps(report_text.SIMULATOR_WORST_ICPA_PREFIX)} +'
+          f" {_vega_money('datum.worst_icpa', cpic_fmt, currency_symbol)}"
+          f' : {json.dumps(report_text.SIMULATOR_WORST_NEGATIVE)}'
+      ),
+      kpi_spend80=_vega_money('datum.spend80', ',.0f', currency_symbol),
+      kpi_spend80_sub=(
+          'isValid(datum.bau_spend) && datum.bau_spend > 0 ?'
+          " format(datum.spend80 / datum.bau_spend, '.0%') +"
+          f' {json.dumps(report_text.SIMULATOR_OF_BAU_SUFFIX)}'
+          ' : (isValid(datum.trt_vol) && datum.trt_vol > 0 ?'
+          f' {json.dumps(report_text.SIMULATOR_MDE_PREFIX)} +'
+          " format(datum.mde80 / datum.trt_vol, '.1%') : '')"
+      ),
+      # A max iCPA that misses the target but formats like it gets up to two
+      # more digits, so a miss never reads as equal (e.g. $0.9999 vs $1.00).
+      kpi_icpa=(
+          f'!({icpa_meets}) &&'
+          f' format(datum.max_icpa, {json.dumps(cpic_fmt)}) ==='
+          f' format(sim_cpic, {json.dumps(cpic_fmt)}) ?'
+          f' (format(datum.max_icpa, {json.dumps(cpic_fmt_1)}) ==='
+          f' format(sim_cpic, {json.dumps(cpic_fmt_1)}) ?'
+          f" ({_vega_money('datum.max_icpa', cpic_fmt_2, currency_symbol)})"
+          f" : ({_vega_money('datum.max_icpa', cpic_fmt_1, currency_symbol)}))"
+          f" : ({_vega_money('datum.max_icpa', cpic_fmt, currency_symbol)})"
+      ),
+      kpi_icpa_sub=(
+          f'{icpa_meets} ?'
+          f' {json.dumps(report_text.SIMULATOR_ICPA_MEETS_TARGET)}'
+          f' : {json.dumps(report_text.SIMULATOR_ICPA_BELOW_TARGET)}'
+      ),
+  )
+
+  background = (
+      alt.Chart(pd.DataFrame([{'_': 0}]))
+      .mark_rect(color=_SIM_SURFACE, stroke=charts.GREY_300, cornerRadius=6)
+      .encode(
+          x=alt.value(0),
+          x2=alt.value(_SIM_WIDTH),
+          y=alt.value(0),
+          y2=alt.value(_SIM_SCORECARD_HEIGHT),
+      )
+  )
+  titles_df = pd.DataFrame([
+      {'x': x, 'title': title}
+      for x, title in zip(_SIM_KPI_XS, report_text.SIMULATOR_KPI_TITLES)
+  ])
+  titles = (
+      alt.Chart(titles_df)
+      .mark_text(color=charts.GREY_700, fontWeight=600, fontSize=10)
+      .encode(
+          x=alt.X('x:Q', scale=None, axis=None),
+          y=alt.value(14),
+          text='title:N',
+      )
+  )
+
+  metric_layers: list[alt.Chart] = [
+      metrics.mark_text(fontSize=18, fontWeight=700).encode(
+          x=alt.value(_SIM_KPI_XS[0]),
+          y=alt.value(35),
+          text='kpi_power:N',
+          color=alt.Color('kpi_power_color:N', scale=None),
+      ),
+      metrics.mark_text(fontSize=11, color=charts.GREY_700).encode(
+          x=alt.value(_SIM_KPI_XS[0]),
+          y=alt.value(54),
+          text='kpi_power_sub:N',
+      ),
+  ]
+  for x_pos, val_field, sub_field in zip(
+      _SIM_KPI_XS[1:],
+      ('kpi_lift', 'kpi_worst', 'kpi_spend80', 'kpi_icpa'),
+      ('kpi_lift_sub', 'kpi_worst_sub', 'kpi_spend80_sub', 'kpi_icpa_sub'),
+  ):
+    metric_layers.append(
+        metrics.mark_text(
+            fontSize=18, fontWeight=700, color=charts.GREY_900
+        ).encode(x=alt.value(x_pos), y=alt.value(35), text=f'{val_field}:N')
+    )
+    metric_layers.append(
+        metrics.mark_text(fontSize=11, color=charts.GREY_700).encode(
+            x=alt.value(x_pos), y=alt.value(54), text=f'{sub_field}:N'
+        )
+    )
+
+  return alt.layer(background, titles, *metric_layers).properties(
+      width=_SIM_WIDTH, height=_SIM_SCORECARD_HEIGHT
+  )
+
+
+def _simulator_grid_frame(
+    cells: Sequence[report_data.SimulatorCell],
+    column: str,
+    values: Sequence[float],
+    cand_cells_map: Mapping[str, Sequence[str]] | None,
+) -> pd.DataFrame:
+  """Builds the cross product of simulator cells with a 1D curve grid."""
+  rows: list[dict[str, object]] = []
+  for cell in cells:
+    base: dict[str, object] = {
+        'design_id': cell.design_id,
+        'cell': cell.cell,
+        'se_abs': cell.se_abs,
+        'bau_spend': cell.bau_spend,
+        'max_bau_pct': cell.max_bau_pct,
+    }
+    if cand_cells_map is not None:
+      cand_cells = list(cand_cells_map[cell.design_id])
+      base['default_cell'] = cand_cells[0]
+      base['cand_cells'] = cand_cells
+    for value in values:
+      rows.append({**base, column: value})
+  return pd.DataFrame(rows)
+
+
+def _simulator_bell_panel(
+    simulator: report_data.PowerSimulator,
+    cells_base: alt.Chart,
+    cand_cells_map: Mapping[str, Sequence[str]] | None,
+) -> alt.LayerChart:
+  """Builds the null vs. expected normal distribution panel."""
+  step = (2.0 * _SIM_BELL_Z_LIMIT) / (_SIM_BELL_Z_STEPS - 1)
+  z_values = [-_SIM_BELL_Z_LIMIT + i * step for i in range(_SIM_BELL_Z_STEPS)]
+  bell_frame = _simulator_grid_frame(
+      simulator.cells, 'z', z_values, cand_cells_map
+  )
+  bell_base = _simulator_spend_and_crit(
+      alt.Chart(bell_frame), simulator, has_cells=cand_cells_map is not None
+  ).transform_calculate(
+      mu='datum.spend / sim_cpic',
+      crit_x='datum.z_crit * datum.se_abs',
+      null_x='datum.z * datum.se_abs',
+      exp_x='datum.mu + datum.z * datum.se_abs',
+      pdf='densityNormal(datum.z, 0, 1)',
+  )
+  x_domain = list(simulator.bell_x_domain)
+  x_axis = alt.Axis(format='~s')
+  x_scale = alt.Scale(domain=x_domain, nice=False)
+
+  null_area = bell_base.mark_area(
+      color=charts.GREY_300, opacity=0.5, clip=True
+  ).encode(
+      x=alt.X(
+          'null_x:Q',
+          title=report_text.SIMULATOR_BELL_X_TITLE,
+          axis=x_axis,
+          scale=x_scale,
+      ),
+      y=alt.Y('pdf:Q', axis=None, title=None),
+  )
+  null_line = bell_base.mark_line(
+      color=charts.GREY_700, strokeDash=[4, 3], strokeWidth=1.6, clip=True
+  ).encode(x='null_x:Q', y='pdf:Q')
+  sig_area = (
+      bell_base.transform_filter('datum.exp_x >= datum.crit_x')
+      .mark_area(color=charts.CI_COLOR, opacity=0.6, clip=True)
+      .encode(x='exp_x:Q', y='pdf:Q')
+  )
+  exp_line = bell_base.mark_line(
+      color=charts.DARK_BLUE, strokeWidth=2.4, clip=True
+  ).encode(x='exp_x:Q', y='pdf:Q')
+
+  rules_base = cells_base.transform_calculate(
+      crit_x='datum.z_crit * datum.se_abs',
+      crit_label=_vega_signed_int('datum.crit_x'),
+      mu_label=_vega_signed_int('datum.mu'),
+  )
+  crit_rule = rules_base.mark_rule(
+      color=charts.RED, strokeDash=[5, 4], strokeWidth=1.8, clip=True
+  ).encode(x='crit_x:Q')
+  crit_label = rules_base.mark_text(
+      align='left',
+      dx=4,
+      y=26,
+      color=charts.RED,
+      fontWeight=600,
+      clip=True,
+  ).encode(x='crit_x:Q', text='crit_label:N')
+  mu_rule = rules_base.mark_rule(
+      color=charts.GREEN, strokeDash=[3, 3], strokeWidth=1.8, clip=True
+  ).encode(x='mu:Q')
+  mu_label = rules_base.mark_text(
+      align='left',
+      dx=4,
+      y=10,
+      color=charts.GREEN,
+      fontWeight=600,
+      clip=True,
+  ).encode(x='mu:Q', text='mu_label:N')
+
+  return alt.layer(
+      null_area,
+      null_line,
+      sig_area,
+      exp_line,
+      crit_rule,
+      crit_label,
+      mu_rule,
+      mu_label,
+  ).properties(
+      width=_SIM_BELL_WIDTH,
+      height=_SIM_PANEL_HEIGHT,
+      title=charts.title_params(report_text.SIMULATOR_BELL_TITLE, offset=10),
+  )
+
+
+def _simulator_icpa_panel(
+    simulator: report_data.PowerSimulator,
+    cells_base: alt.Chart,
+    cand_cells_map: Mapping[str, Sequence[str]] | None,
+    *,
+    currency_symbol: str,
+) -> alt.LayerChart:
+  """Builds the conclusive-chance vs. target-iCPA curve panel."""
+  c_min = simulator.cpic_slider.minimum
+  c_max = simulator.cpic_slider.maximum
+  step = (c_max - c_min) / (_SIM_ICPA_GRID_STEPS - 1)
+  # Digits follow the axis range and the finer of the curve grid and slider
+  # step, so small iCPAs (e.g. $0.02) never repeat a tick or hover label.
+  axis_digits = report_text.icpd_digits((c_max - c_min) / 10, min_digits=2)
+  axis_fmt = f',.{axis_digits}f'
+  hover_digits = report_text.icpd_digits(
+      min(step, simulator.cpic_slider.step), min_digits=2
+  )
+  hover_fmt = f',.{hover_digits}f'
+  c_values = [c_min + i * step for i in range(_SIM_ICPA_GRID_STEPS)]
+  cpic_frame = _simulator_grid_frame(
+      simulator.cells, 'c', c_values, cand_cells_map
+  )
+  tooltips = [
+      alt.Tooltip('cpic_label:N', title=report_text.SIMULATOR_TOOLTIP_ICPA),
+      alt.Tooltip(
+          'power_label:N', title=report_text.SIMULATOR_TOOLTIP_CHANCE
+      ),
+  ]
+  curve = (
+      _simulator_spend_and_crit(
+          alt.Chart(cpic_frame),
+          simulator,
+          has_cells=cand_cells_map is not None,
+      )
+      .transform_calculate(
+          power=(
+              'cumulativeNormal('
+              '(datum.spend / datum.c) / datum.se_abs - datum.z_crit, 0, 1)'
+          ),
+          cpic_label=_vega_money('datum.c', hover_fmt, currency_symbol),
+          power_label=_vega_power_text('datum.power'),
+      )
+      .mark_line(
+          color=charts.DARK_BLUE, strokeWidth=2.2, point='transparent'
+      )
+      .encode(
+          x=alt.X(
+              'c:Q',
+              title=report_text.simulator_cpic_axis_title(currency_symbol),
+              axis=alt.Axis(format=axis_fmt),
+              scale=alt.Scale(domain=[c_min, c_max], nice=False),
+          ),
+          y=charts.percent_y_axis(
+              'power:Q', report_text.SIMULATOR_ICPA_Y_TITLE
+          ),
+          tooltip=tooltips,
+      )
+  )
+
+  ref_df = pd.DataFrame(
+      [{'c': simulator.planning_cpic, 'power': _SIM_HIGH_POWER}]
+  )
+  rule_80 = charts.rule(ref_df, charts.GREY_700, dash=(4, 4), y='power:Q')
+  rule_cpic = charts.rule(ref_df, charts.GREY_700, dash=(2, 3), x='c:Q')
+  rule_label = (
+      alt.Chart(ref_df)
+      .mark_text(
+          align='left',
+          baseline='top',
+          dx=4,
+          y=6,
+          color=charts.GREY_700,
+          text=report_text.simulator_cpic_rule_label(
+              cpic_is_user_goal=simulator.cpic_is_user_goal
+          ),
+      )
+      .encode(x='c:Q')
+  )
+  dot = (
+      cells_base.transform_calculate(
+          sim_cpic_value='sim_cpic',
+          cpic_label=_vega_money('sim_cpic', hover_fmt, currency_symbol),
+          power_label=_vega_power_text('datum.power'),
+      )
+      .mark_point(
+          filled=True, shape='circle', size=110, color=charts.DARK_BLUE
+      )
+      .encode(x='sim_cpic_value:Q', y='power:Q', tooltip=tooltips)
+  )
+  return alt.layer(curve, rule_80, rule_cpic, rule_label, dot).properties(
+      width=_SIM_ICPA_WIDTH,
+      height=_SIM_PANEL_HEIGHT,
+      title=charts.title_params(report_text.SIMULATOR_ICPA_TITLE, offset=10),
+  )
+
+
+def _simulator_takeaway(
+    simulator: report_data.PowerSimulator,
+    cells_base: alt.Chart,
+    *,
+    cpic_fmt: str,
+    currency_symbol: str,
+) -> alt.LayerChart:
+  """Builds the live summary lines and guardrail check below the charts."""
+  spend_phrase = report_text.simulator_spend_phrase(
+      simulator.shared_experiment_type, spend_mode=simulator.spend_mode
+  )
+  cpic_expr = _vega_money('sim_cpic', cpic_fmt, currency_symbol)
+  spend_expr = _vega_money('datum.spend', ',.0f', currency_symbol)
+  spend80_expr = _vega_money('datum.spend80', ',.0f', currency_symbol)
+
+  if simulator.spend_mode == 'bau_pct':
+    line1_tpl = report_text.SIMULATOR_TAKEAWAY_LINE1.replace(
+        '{bau_pct}', report_text.SIMULATOR_TAKEAWAY_BAU_PCT
+    )
+    line1_expr = _vega_format(
+        line1_tpl,
+        spend=spend_expr,
+        phrase=json.dumps(spend_phrase),
+        pct="format(datum.effective_spend, '.0f')",
+        cpic=cpic_expr,
+    )
+  else:
+    line1_tpl = report_text.SIMULATOR_TAKEAWAY_LINE1.replace('{bau_pct}', '')
+    line1_expr = _vega_format(
+        line1_tpl,
+        spend=spend_expr,
+        phrase=json.dumps(spend_phrase),
+        cpic=cpic_expr,
+    )
+  line1b_expr = _vega_format(
+      report_text.SIMULATOR_TAKEAWAY_LINE1B,
+      power=_vega_power_text('datum.power'),
+      spend80=spend80_expr,
+  )
+
+  guardrails = report_text.simulator_guardrails(
+      planning_cpic=simulator.planning_cpic,
+      cpic_is_user_goal=simulator.cpic_is_user_goal,
+      has_heavy_up=simulator.has_heavy_up,
+      currency_symbol=currency_symbol,
+  )
+  plan = simulator.planning_cpic
+  spend0 = simulator.spend_slider.initial
+  lo_tol, hi_tol = 1.0 - _SIM_REL_TOL, 1.0 + _SIM_REL_TOL
+  cpic_lo_red = _SIM_CPIC_UNREALISTIC_RATIO * plan * lo_tol
+  cpic_lo_warn = _SIM_CPIC_OPTIMISTIC_RATIO * plan * lo_tol
+  cpic_hi_info = _SIM_CPIC_CONSERVATIVE_RATIO * plan * hi_tol
+  cpic_hi_warn = _SIM_CPIC_VERY_CONSERVATIVE_RATIO * plan * hi_tol
+  spend_hi = _SIM_SPEND_HIGH_RATIO * spend0 * hi_tol
+  spend_lo = _SIM_SPEND_LOW_RATIO * spend0 * lo_tol
+
+  msg_unrealistic = _vega_format(guardrails.unrealistic_cpic, cpic=cpic_expr)
+  msg_optimistic = _vega_format(guardrails.optimistic_cpic, cpic=cpic_expr)
+  msg_very_cons = _vega_format(
+      guardrails.very_conservative_cpic, cpic=cpic_expr
+  )
+  msg_cons = _vega_format(guardrails.conservative_cpic, cpic=cpic_expr)
+
+  line2_expr = (
+      f'sim_cpic < {cpic_lo_red!r} ? ({msg_unrealistic}) : ('
+      f'sim_cpic < {cpic_lo_warn!r} ? ({msg_optimistic}) : ('
+      f'sim_cpic > {cpic_hi_warn!r} ? ({msg_very_cons}) : ('
+      f'datum.effective_spend > {spend_hi!r} ?'
+      f' {json.dumps(guardrails.spend_high)} : ('
+      f'datum.effective_spend < {spend_lo!r} ?'
+      f' {json.dumps(guardrails.spend_low)} : ('
+      f'sim_cpic > {cpic_hi_info!r} ? ({msg_cons}) :'
+      f' {json.dumps(guardrails.aligned)})))))'
+  )
+  line2_color_expr = (
+      f'sim_cpic < {cpic_lo_red!r} ? {json.dumps(charts.RED)} : (('
+      f'sim_cpic < {cpic_lo_warn!r} || sim_cpic > {cpic_hi_warn!r}'
+      f' || datum.effective_spend > {spend_hi!r}'
+      f' || datum.effective_spend < {spend_lo!r}) ?'
+      f' {json.dumps(charts.ORANGE)} : {json.dumps(charts.GREY_700)})'
+  )
+
+  takeaway_base = cells_base.transform_calculate(
+      line1=line1_expr,
+      line1b=line1b_expr,
+      line2=line2_expr,
+      line2_color=line2_color_expr,
+  )
+  line1 = takeaway_base.mark_text(
+      align='left', baseline='top', fontSize=12, color=_SIM_TEXT
+  ).encode(x=alt.value(0), y=alt.value(0), text='line1:N')
+  line1b = takeaway_base.mark_text(
+      align='left', baseline='top', fontSize=12, color=_SIM_TEXT
+  ).encode(x=alt.value(12), y=alt.value(17), text='line1b:N')
+  line2 = takeaway_base.mark_text(
+      align='left', baseline='top', fontSize=12, fontWeight=500
+  ).encode(
+      x=alt.value(0),
+      y=alt.value(38),
+      text='line2:N',
+      color=alt.Color('line2_color:N', scale=None),
+  )
+  return alt.layer(line1, line1b, line2).properties(
+      width=_SIM_WIDTH, height=_SIM_TAKEAWAY_HEIGHT
+  )
+
+
+def _simulator_control_formats(
+    simulator: report_data.PowerSimulator,
+    *,
+    cpic_digits: int,
+    currency_symbol: str,
+) -> dict[str, dict[str, object]]:
+  """Display formats of the spend and iCPA sliders, keyed by param name.
+
+  The report script reads them from the chart's `usermeta` to show each
+  slider's live value, range, and plan marker in the report's style.
+
+  Args:
+    simulator: Simulator inputs and slider ranges.
+    cpic_digits: Decimal digits of the live target-iCPA readout.
+    currency_symbol: Currency prefix of spends and iCPAs.
+
+  Returns:
+    `{'sim_spend': {...}, 'sim_cpic': {...}}` with each slider's prefix,
+    suffix, decimals, plan value, and labels.
+  """
+  bau_pct = simulator.spend_mode == 'bau_pct'
+  # Whole-number steps show whole numbers; fractional currency steps (small
+  # budgets, e.g. a $0.50 step) show enough decimals to step evenly.
+  spend_step = simulator.spend_slider.step
+  spend_fraction = f'{spend_step:.8f}'.rstrip('0').partition('.')[2]
+  if bau_pct or spend_step.is_integer():
+    spend_decimals = 0
+  else:
+    # Cap at 4; steps too small to show in 8 decimals also get 4.
+    spend_decimals = min(4, len(spend_fraction)) if spend_fraction else 4
+  return {
+      'sim_spend': {
+          'prefix': '' if bau_pct else currency_symbol,
+          'suffix': '%' if bau_pct else '',
+          'decimals': spend_decimals,
+          'plan': simulator.spend_slider.initial,
+          'planLabel': report_text.SIMULATOR_PLANNED_SPEND_LABEL,
+          'resetLabel': report_text.SIMULATOR_RESET_LABEL,
+      },
+      'sim_cpic': {
+          'prefix': currency_symbol,
+          'suffix': '',
+          'decimals': cpic_digits,
+          'plan': simulator.planning_cpic,
+          'planLabel': report_text.simulator_cpic_rule_label(
+              cpic_is_user_goal=simulator.cpic_is_user_goal
+          ),
+          'resetLabel': report_text.SIMULATOR_RESET_LABEL,
+      },
+  }
+
+
+def power_simulator_chart(
+    simulator: report_data.PowerSimulator,
+    *,
+    currency_symbol: str = '',
+) -> alt.VConcatChart:
+  """Builds the interactive what-if power simulator chart.
+
+  Args:
+    simulator: Precomputed simulator inputs and bounds from
+      `report_data.power_simulator`.
+    currency_symbol: Currency symbol prefixed to monetary values.
+
+  Returns:
+    A `VConcatChart` with bound spend, target-iCPA, sidedness, and alpha
+    controls, optional cell selector pills, KPI scorecard, bell-curve and
+    iCPA-power panels, and live guardrail takeaway.
+  """
+  digits = report_text.icpd_digits(simulator.planning_cpic, min_digits=2)
+  # The takeaway prints the live slider value next to the plan, so it needs
+  # the slider step's precision: at a $0.02 plan, $0.0188 must not read $0.02.
+  slider_cpic_digits = report_text.icpd_digits(
+      simulator.cpic_slider.step, min_digits=2
+  )
+  cpic_fmt = f',.{slider_cpic_digits}f'
+
+  pills_chart: alt.LayerChart | None = None
+  cand_cells_map: dict[str, list[str]] | None = None
+  if simulator.cell_options:
+    raw_cells_map = _candidate_cells_map(simulator)
+    pills_chart = _simulator_cell_pills(simulator, raw_cells_map)
+    if pills_chart is not None:
+      cand_cells_map = raw_cells_map
+
+  cells_frame = _simulator_cells_frame(simulator, cand_cells_map)
+  cells_base = _simulator_core_transforms(
+      alt.Chart(cells_frame), simulator, has_cells=cand_cells_map is not None
+  )
+
+  scorecard = _simulator_scorecard(
+      cells_base, cpic_digits=digits, currency_symbol=currency_symbol
+  )
+  top_panel: alt.VConcatChart | alt.LayerChart = (
+      alt.vconcat(pills_chart, scorecard, spacing=10)
+      if pills_chart is not None
+      else scorecard
+  )
+  bell = _simulator_bell_panel(simulator, cells_base, cand_cells_map)
+  icpa = _simulator_icpa_panel(
+      simulator,
+      cells_base,
+      cand_cells_map,
+      currency_symbol=currency_symbol,
+  )
+  takeaway = _simulator_takeaway(
+      simulator, cells_base, cpic_fmt=cpic_fmt, currency_symbol=currency_symbol
+  )
+
+  spend_param = alt.param(
+      name='sim_spend',
+      value=simulator.spend_slider.initial,
+      bind=alt.binding_range(
+          min=simulator.spend_slider.minimum,
+          max=simulator.spend_slider.maximum,
+          step=simulator.spend_slider.step,
+          name=report_text.simulator_spend_control_label(
+              simulator.shared_experiment_type,
+              spend_mode=simulator.spend_mode,
+              currency_symbol=currency_symbol,
+          ),
+      ),
+  )
+  cpic_param = alt.param(
+      name='sim_cpic',
+      value=simulator.cpic_slider.initial,
+      bind=alt.binding_range(
+          min=simulator.cpic_slider.minimum,
+          max=simulator.cpic_slider.maximum,
+          step=simulator.cpic_slider.step,
+          name=f'{report_text.simulator_cpic_axis_title(currency_symbol)}: ',
+      ),
+  )
+  sided_param = alt.param(
+      name='sim_sided',
+      value=simulator.initial_test_type.name,
+      bind=alt.binding_radio(
+          options=[v for v, _ in report_text.SIMULATOR_TEST_OPTIONS],
+          labels=[label for _, label in report_text.SIMULATOR_TEST_OPTIONS],
+          name=report_text.SIMULATOR_TEST_CONTROL_LABEL,
+      ),
+  )
+  alpha_param = alt.param(
+      name='sim_alpha',
+      value=simulator.initial_alpha,
+      bind=alt.binding_radio(
+          options=list(simulator.alpha_options),
+          labels=[
+              report_text.simulator_alpha_label(a)
+              for a in simulator.alpha_options
+          ],
+          name=report_text.SIMULATOR_ALPHA_CONTROL_LABEL,
+      ),
+  )
+  design_param = charts.design_selection_param(simulator.selected_design_id)
+
+  return (
+      alt.vconcat(
+          top_panel,
+          alt.hconcat(bell, icpa, spacing=_SIM_PANEL_SPACING),
+          takeaway,
+          spacing=_SIM_VCONCAT_SPACING,
+      )
+      .add_params(
+          spend_param, cpic_param, sided_param, alpha_param, design_param
+      )
+      .resolve_scale(x='independent', y='independent', color='independent')
+      .properties(
+          usermeta={
+              'geoxControls': _simulator_control_formats(
+                  simulator,
+                  cpic_digits=slider_cpic_digits,
+                  currency_symbol=currency_symbol,
+              )
+          }
+      )
   )

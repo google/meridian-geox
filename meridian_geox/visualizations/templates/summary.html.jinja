@@ -185,7 +185,10 @@ limitations under the License.
         // Simulator controls go above the numbers and charts they change.
         if (el.closest('.geox-simulator')) {
           var bindings = el.querySelector('.vega-bindings');
-          if (bindings) { el.insertBefore(bindings, el.firstChild); }
+          if (bindings) {
+            el.insertBefore(bindings, el.firstChild);
+            styleControls(bindings, result.view, (spec.usermeta || {}).geoxControls || {}, id);
+          }
         }
         setSignal(result.view, selected);
         result.view.addEventListener('click', function(event, item) {
@@ -195,6 +198,119 @@ limitations under the License.
         });
       }).catch(function(err) {
         el.textContent = 'Chart could not be rendered: ' + err;
+      });
+    }
+
+    // Formats a slider value with the prefix, suffix, and decimals from the
+    // chart's `usermeta.geoxControls`; `compact` shortens large scale labels.
+    function formatControl(value, fmt, compact) {
+      var digits = fmt.decimals || 0;
+      var options = {minimumFractionDigits: digits, maximumFractionDigits: digits};
+      var text;
+      if (compact && Math.abs(value) >= 10000) {
+        // Lowercase k matches report_text.short_money elsewhere in the report.
+        text = Number(value).toLocaleString('en-US', {notation: 'compact', maximumFractionDigits: 1})
+            .replace('K', 'k');
+      } else {
+        text = Number(value).toLocaleString('en-US', options);
+      }
+      return (fmt.prefix || '') + text + (fmt.suffix || '');
+    }
+
+    // Turns Vega's bound sliders into labelled controls with a live value,
+    // a filled track, the plan marker, a range scale, and a reset button.
+    function styleControls(bindings, view, formats, chartId) {
+      bindings.querySelectorAll('.vega-bind-radio').forEach(function(group) {
+        var mark = function() {
+          group.querySelectorAll('label').forEach(function(option) {
+            var radio = option.querySelector('input');
+            option.classList.toggle('geox-checked', !!(radio && radio.checked));
+          });
+        };
+        group.addEventListener('change', mark);
+        var first = group.querySelector('input');
+        if (first) {
+          try { view.addSignalListener(first.name, function() { setTimeout(mark, 0); }); } catch (e) {}
+        }
+        mark();
+      });
+      bindings.querySelectorAll('.vega-bind').forEach(function(bind) {
+        var input = bind.querySelector('input[type="range"]');
+        var fmt = input && formats[input.name];
+        if (!fmt) { return; }
+        bind.classList.add('geox-control-range');
+        var label = input.parentNode;
+        // Vega's own plain readout is replaced by the formatted value.
+        var raw = input.nextElementSibling;
+        if (raw && raw.tagName === 'SPAN') { raw.hidden = true; }
+        // The label keeps only the name and points at the slider, so the
+        // output and button added below are not labelled by it.
+        // The chart ID keeps IDs unique if a page embeds two simulators.
+        input.id = 'geox-control-' + chartId + '-' + input.name;
+        label.htmlFor = input.id;
+        var min = Number(input.min), max = Number(input.max);
+        var pct = function(v) { return max > min ? 100 * (v - min) / (max - min) : 0; };
+        var output = document.createElement('output');
+        output.className = 'geox-control-value';
+        output.htmlFor = input.id;
+        var reset = document.createElement('button');
+        reset.type = 'button';
+        reset.className = 'geox-control-reset';
+        reset.textContent = fmt.resetLabel || 'Reset';
+        reset.title = (fmt.planLabel || '') + ' ' + formatControl(fmt.plan, fmt, false);
+        var track = document.createElement('div');
+        track.className = 'geox-control-track';
+        var marker = document.createElement('span');
+        marker.className = 'geox-control-plan';
+        // The thumb centre travels 10px in from each end of the track.
+        marker.style.left = 'calc(10px + (100% - 20px) * ' + pct(fmt.plan) / 100 + ')';
+        bind.appendChild(output);
+        bind.appendChild(reset);
+        bind.appendChild(track);
+        track.appendChild(input);
+        track.appendChild(marker);
+        var scale = document.createElement('div');
+        scale.className = 'geox-control-scale';
+        [min, max].forEach(function(v) {
+          var tick = document.createElement('span');
+          tick.textContent = formatControl(v, fmt, true);
+          scale.appendChild(tick);
+        });
+        bind.appendChild(scale);
+        // The plan label gets its own row under the range so it never covers
+        // the min or max; near an end it sits flush with that end.
+        var planRow = document.createElement('div');
+        planRow.className = 'geox-control-plan-row';
+        var planLabel = document.createElement('span');
+        planLabel.className = 'geox-control-plan-label';
+        var planPct = pct(fmt.plan);
+        if (planPct < 15) {
+          planLabel.style.left = '0';
+        } else if (planPct > 85) {
+          planLabel.style.right = '0';
+        } else {
+          planLabel.style.left = planPct + '%';
+          planLabel.style.transform = 'translateX(-50%)';
+        }
+        planLabel.textContent = fmt.planLabel || '';
+        planRow.appendChild(planLabel);
+        bind.appendChild(planRow);
+        var update = function(value) {
+          output.textContent = formatControl(value, fmt, false);
+          input.style.setProperty('--geox-fill', pct(value) + '%');
+          var step = Number(input.step) || 1;
+          bind.classList.toggle('geox-changed', Math.abs(value - fmt.plan) > step / 2);
+        };
+        reset.addEventListener('click', function(event) {
+          event.preventDefault();
+          input.value = String(fmt.plan);
+          input.dispatchEvent(new Event('input', {bubbles: true}));
+          // Reset hides itself, so hand keyboard focus back to the slider.
+          input.focus({preventScroll: true});
+        });
+        input.addEventListener('input', function() { update(Number(input.value)); });
+        try { view.addSignalListener(input.name, function(_, v) { update(v); }); } catch (e) {}
+        update(Number(input.value));
       });
     }
 
