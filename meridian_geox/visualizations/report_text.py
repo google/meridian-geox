@@ -989,6 +989,9 @@ _MAX_ISSUE_GEO_NAMES = 5
 _STATUS_ICONS = types.MappingProxyType({True: '✓', False: '⚠', None: ''})
 SPEND_PACING_TITLE = 'How did spend behave during the test?'
 CUMULATIVE_TITLE = 'Cumulative effect'
+REGIONS_SPLIT_TITLE = 'Regions split'
+ANALYSIS_GEO_MAP_TITLE = 'Where did the test run?'
+_MAX_DISPLAY_DATES = 10
 
 
 def cumulative_lift_title(is_interim: bool) -> str:
@@ -1027,6 +1030,74 @@ def format_name_sample(names: Sequence[str], max_items: int = 5) -> str:
     return ', '.join(names)
   shown = ', '.join(names[:max_items])
   return f'{shown}, and {len(names) - max_items} more'
+
+
+def _date_banner(prefix: str, dates: Sequence[datetime.date]) -> str:
+  if not dates:
+    return ''
+  formatted = [f'{d:%Y-%m-%d}' for d in dates]
+  return f'{prefix}{format_name_sample(formatted, _MAX_DISPLAY_DATES)}'
+
+
+def outlier_dates_warning(
+    dates: Sequence[datetime.date],
+    *,
+    excluded: bool | None = None,
+) -> str:
+  """Returns the data-quality warning banner for flagged outlier dates."""
+  if excluded is None:
+    prefix = 'Outlier dates flagged by analysis data quality checks: '
+  elif excluded:
+    prefix = (
+        'Outlier dates flagged by analysis data quality checks'
+        ' (excluded automatically): '
+    )
+  else:
+    prefix = (
+        'Outlier dates flagged by analysis data quality checks'
+        ' (not excluded from analysis): '
+    )
+  return _date_banner(prefix, dates)
+
+
+def excluded_dates_note(dates: Sequence[datetime.date]) -> str:
+  """Returns the exclusion banner for dates dropped from the analysis."""
+  return _date_banner('Excluded dates: ', dates)
+
+
+def geo_map_takeaway(
+    cells: Sequence[
+        tuple[str, int, Optional[float], Optional[str], Optional[float]]
+    ],
+    n_control: int,
+    *,
+    kpi: str = 'conversions',
+) -> str:
+  """Returns the takeaway summary under the analysis regions-split map."""
+  parts: list[str] = []
+  for label, n_geos, share, largest_geo, largest_share in cells:
+    name = short_label(label)
+    geo_desc = (
+        f'1 geo ({largest_geo})'
+        if n_geos == 1 and largest_geo
+        else _plural(n_geos, 'geo')
+    )
+    part = f'{name}: {geo_desc}'
+    if share is not None and math.isfinite(share):
+      part += f' with {format_percent(share, 0)} of pretest {kpi}'
+      if (
+          n_geos != 1
+          and largest_geo
+          and largest_share is not None
+          and math.isfinite(largest_share)
+      ):
+        part += (
+            f' (largest, {largest_geo}, is'
+            f' {format_percent(largest_share, 0)} of the group)'
+        )
+    parts.append(part)
+  parts.append(_plural(n_control, 'control geo'))
+  return '; '.join(parts) + '.'
 
 
 def _spend_move(observed_change: float) -> str:
@@ -1480,6 +1551,66 @@ class AnalysisText:
       )
       return f'{metric} is {value}{unit} (implied iCPA: {icpa}).'
     return f'{metric} is {value}{unit}.'
+
+  def _regions_split_note(
+      self,
+      methodology: Optional[api.Methodology],
+      multi_cell: bool,
+      has_pretest_data: bool,
+      *,
+      treatment_scope: str,
+      hover_noun: str,
+      has_hover: bool = True,
+  ) -> str:
+    """Formats the shared pooled-effect and hover copy for Regions split."""
+    subject = methodology.name if methodology is not None else 'The experiment'
+    scope = 'per treatment group' if multi_cell else treatment_scope
+    note = (
+        f'{subject} estimates one pooled effect {scope}, so there is no'
+        ' per-geo lift.'
+    )
+    if not has_hover:
+      return note
+    suffix = f' and pretest {self.kpi}' if has_pretest_data else ''
+    return f'{note} Hover a {hover_noun} for its group{suffix}.'
+
+  def regions_split_intro(
+      self,
+      *,
+      methodology: Optional[api.Methodology] = None,
+      multi_cell: bool = False,
+      has_map: bool = True,
+      has_pretest_data: bool = True,
+  ) -> str:
+    """Returns the intro callout for the Regions split card."""
+    return self._regions_split_note(
+        methodology,
+        multi_cell,
+        has_pretest_data,
+        treatment_scope='across treatment geos',
+        hover_noun='region',
+        has_hover=has_map,
+    )
+
+  def regions_split_guide(
+      self,
+      *,
+      methodology: Optional[api.Methodology] = None,
+      multi_cell: bool = False,
+      has_pretest_data: bool = True,
+  ) -> str:
+    """Returns the reading guide for the analysis regions-split map."""
+    prefix = (
+        'Colours show which geos get the change (treatment), stay as they are'
+        ' (control) or are left out (excluded). '
+    )
+    return prefix + self._regions_split_note(
+        methodology,
+        multi_cell,
+        has_pretest_data,
+        treatment_scope='across all treatment geos',
+        hover_noun='geo',
+    )
 
 
 # --------------------------------------------------------------------------

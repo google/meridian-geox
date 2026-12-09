@@ -1350,6 +1350,208 @@ class AnalysisTextTest(parameterized.TestCase):
     self.assertNotIn('dashed horizontal line', no_target)
     self.assertNotIn('cooldown', no_target.lower())
 
+  def test_regions_split_titles(self):
+    self.assertEqual(report_text.REGIONS_SPLIT_TITLE, 'Regions split')
+    self.assertEqual(
+        report_text.ANALYSIS_GEO_MAP_TITLE, 'Where did the test run?'
+    )
+
+  @parameterized.named_parameters(
+      ('outlier_empty', report_text.outlier_dates_warning, 0, ''),
+      (
+          'outlier_empty_excluded',
+          functools.partial(report_text.outlier_dates_warning, excluded=True),
+          0,
+          '',
+      ),
+      (
+          'outlier_two',
+          report_text.outlier_dates_warning,
+          2,
+          (
+              'Outlier dates flagged by analysis data quality checks:'
+              ' 2020-01-01, 2020-01-02'
+          ),
+      ),
+      (
+          'outlier_excluded_true',
+          functools.partial(report_text.outlier_dates_warning, excluded=True),
+          2,
+          (
+              'Outlier dates flagged by analysis data quality checks (excluded'
+              ' automatically): 2020-01-01, 2020-01-02'
+          ),
+      ),
+      (
+          'outlier_excluded_false',
+          functools.partial(report_text.outlier_dates_warning, excluded=False),
+          2,
+          (
+              'Outlier dates flagged by analysis data quality checks (not'
+              ' excluded from analysis): 2020-01-01, 2020-01-02'
+          ),
+      ),
+      (
+          'outlier_twelve',
+          report_text.outlier_dates_warning,
+          12,
+          (
+              'Outlier dates flagged by analysis data quality checks: {ten},'
+              ' and 2 more'
+          ),
+      ),
+      ('excluded_empty', report_text.excluded_dates_note, 0, ''),
+      (
+          'excluded_two',
+          report_text.excluded_dates_note,
+          2,
+          'Excluded dates: 2020-01-01, 2020-01-02',
+      ),
+      (
+          'excluded_twelve',
+          report_text.excluded_dates_note,
+          12,
+          'Excluded dates: {ten}, and 2 more',
+      ),
+  )
+  def test_date_banners(self, fn: Any, count: int, expected: str):
+    ten = ', '.join(f'2020-01-{i:02d}' for i in range(1, 11))
+    dates = [datetime.date(2020, 1, i + 1) for i in range(count)]
+    self.assertEqual(fn(dates), expected.format(ten=ten))
+
+  @parameterized.named_parameters(
+      (
+          'single_cell',
+          [('Treatment', 54, 0.30, 'New York, NY', 0.08)],
+          149,
+          'conversions',
+          (
+              'Treatment: 54 geos with 30% of pretest conversions (largest,'
+              ' New York, NY, is 8% of the group); 149 control geos.'
+          ),
+      ),
+      (
+          'multi_cell',
+          [
+              ('Treatment 1 · ads paused', 17, 0.15, 'Koblenz', 0.10),
+              ('Treatment 2 · spend increased', 15, 0.14, 'Stuttgart', 0.15),
+          ],
+          81,
+          'conversions',
+          (
+              'Treatment 1: 17 geos with 15% of pretest conversions (largest,'
+              ' Koblenz, is 10% of the group); Treatment 2: 15 geos with 14% of'
+              ' pretest conversions (largest, Stuttgart, is 15% of the group);'
+              ' 81 control geos.'
+          ),
+      ),
+      (
+          'single_geo_with_share',
+          [('Treatment', 1, 0.12, 'NYC', 1.0)],
+          5,
+          'conversions',
+          (
+              'Treatment: 1 geo (NYC) with 12% of pretest conversions;'
+              ' 5 control geos.'
+          ),
+      ),
+      (
+          'single_geo_without_share',
+          [('Treatment', 1, None, 'NYC', None)],
+          1,
+          'conversions',
+          'Treatment: 1 geo (NYC); 1 control geo.',
+      ),
+      (
+          'missing_and_nan_shares',
+          [
+              ('Treatment 1', 10, None, 'LA', 0.2),
+              ('Treatment 2', 8, float('nan'), 'SF', 0.3),
+              ('Treatment 3', 6, 0.15, 'CHI', None),
+              ('Treatment 4', 4, 0.10, None, 0.4),
+          ],
+          12,
+          'conversions',
+          (
+              'Treatment 1: 10 geos; Treatment 2: 8 geos; Treatment 3: 6 geos'
+              ' with 15% of pretest conversions; Treatment 4: 4 geos with 10%'
+              ' of pretest conversions; 12 control geos.'
+          ),
+      ),
+      (
+          'value_mode_kpi',
+          [('Treatment', 12, 0.40, 'Chicago', 0.18)],
+          20,
+          'conversion value',
+          (
+              'Treatment: 12 geos with 40% of pretest conversion value'
+              ' (largest, Chicago, is 18% of the group); 20 control geos.'
+          ),
+      ),
+  )
+  def test_geo_map_takeaway(
+      self,
+      cells: list[tuple[str, int, float | None, str | None, float | None]],
+      n_control: int,
+      kpi: str,
+      expected: str,
+  ):
+    self.assertEqual(
+        report_text.geo_map_takeaway(cells, n_control, kpi=kpi), expected
+    )
+
+  def test_regions_split_intro_and_guide_canonical(self):
+    text = report_text.AnalysisText()
+    self.assertEqual(
+        text.regions_split_intro(methodology=api.Methodology.TBR),
+        'TBR estimates one pooled effect across treatment geos, so there is no'
+        ' per-geo lift. Hover a region for its group and pretest conversions.',
+    )
+    self.assertEqual(
+        text.regions_split_guide(methodology=api.Methodology.TBR),
+        'Colours show which geos get the change (treatment), stay as they are'
+        ' (control) or are left out (excluded). TBR estimates one pooled'
+        ' effect across all treatment geos, so there is no per-geo lift. Hover'
+        ' a geo for its group and pretest conversions.',
+    )
+
+  @parameterized.named_parameters(
+      ('single_no_pretest', api.Methodology.TBR, False, True, False, False,
+       ('TBR estimates', 'across treatment geos', 'for its group.'),
+       ('conversions',)),
+      ('sdid_multi_no_map', api.Methodology.SDID, True, False, False, True,
+       ('SDID estimates', 'per treatment group', 'per-geo lift.'),
+       ('Hover a region', 'conversions')),
+      ('none_methodology_value', None, False, True, True, True,
+       ('The experiment estimates', 'pretest conversion value.'),
+       ('conversions',)),
+  )
+  def test_regions_split_intro_and_guide(
+      self,
+      methodology: api.Methodology | None,
+      multi_cell: bool,
+      has_map: bool,
+      has_pretest_data: bool,
+      response_is_value: bool,
+      present: tuple[str, ...],
+      absent: tuple[str, ...],
+  ):
+    text = report_text.AnalysisText(response_is_value=response_is_value)
+    intro = text.regions_split_intro(
+        methodology=methodology, multi_cell=multi_cell, has_map=has_map,
+        has_pretest_data=has_pretest_data,
+    )
+    guide = text.regions_split_guide(
+        methodology=methodology, multi_cell=multi_cell,
+        has_pretest_data=has_pretest_data,
+    )
+    for snippet in present:
+      self.assertIn(snippet, intro)
+    for snippet in absent:
+      self.assertNotIn(snippet, intro)
+      self.assertNotIn(snippet, guide)
+    self.assertIn('Hover a geo for its group', guide)
+
 
 class DataQualityCopyTest(parameterized.TestCase):
 
