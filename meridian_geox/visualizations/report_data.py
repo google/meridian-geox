@@ -609,6 +609,64 @@ def spend_changes(
   return changes
 
 
+def design_geos(design: api.Design) -> frozenset[str]:
+  """Returns all geo locations referenced by `design`."""
+  geos = {str(g) for g in design.control_geos} | {
+      str(g) for g in design.excluded_geos
+  }
+  for cell_design in design.designs.values():
+    geos.update(str(g) for g in cell_design.treatment_geos)
+  return frozenset(geos)
+
+
+def _prepare_bau_inputs(
+    design: api.Design,
+    data: pd.DataFrame | None,
+) -> tuple[pd.DataFrame, pd.Series, Mapping[str, str], int] | None:
+  """Validates BAU inputs and returns `(frame, dates, spend_cols, periods)`."""
+  source = data if data is not None else design.data
+  if (
+      not design.designs
+      or design.design_config is None
+      or source is None
+      or api.LOCATION not in source.columns
+      or api.DATE not in source.columns
+  ):
+    return None
+  try:
+    n_periods = api.GRANULARITY_SPECS[
+        design.design_config.time_granularity
+    ].to_periods(design.design_config.experiment_duration)
+  except ValueError:
+    return None
+  dates = pd.to_datetime(source[api.DATE], errors='coerce')
+  valid = dates.notna()
+  if design.excluded_dates:
+    excluded = pd.to_datetime(list(design.excluded_dates), errors='coerce')
+    valid &= ~dates.isin(excluded)
+  return (
+      source.loc[valid],
+      dates.loc[valid],
+      spend_columns(source, list(design.designs)),
+      n_periods,
+  )
+
+
+def _scale_period_spend(
+    series: pd.Series, dates: pd.Series, n_periods: int
+) -> float | None:
+  """Sums spend per period and scales the trailing window to `n_periods`."""
+  by_period = series.groupby(dates).sum(min_count=1).dropna().sort_index()
+  if by_period.empty:
+    return None
+  scaled = float(
+      by_period.iloc[-n_periods:].sum()
+      if len(by_period) >= n_periods
+      else by_period.mean() * n_periods
+  )
+  return scaled if math.isfinite(scaled) else None
+
+
 def treatment_bau_spend(
     design: api.Design,
     cell: str | None = None,
@@ -631,29 +689,15 @@ def treatment_bau_spend(
   """
   if cell is not None and cell not in design.designs:
     raise ValueError(f'Unknown cell {cell!r}.')
-  source = data if data is not None else design.data
-  if (
-      not design.designs
-      or design.design_config is None
-      or source is None
-      or api.LOCATION not in source.columns
-      or api.DATE not in source.columns
-  ):
+  prepared = _prepare_bau_inputs(design, data)
+  if prepared is None:
     return None
-
+  frame, dates, spend_cols_by_cell, n_periods = prepared
   target_cells = (
       [cell]
       if cell is not None
       else sorted(design.designs, key=util.cell_id_from_cell_name)
   )
-  spend_cols_by_cell = spend_columns(source, list(design.designs))
-  granularity_spec = api.GRANULARITY_SPECS[
-      design.design_config.time_granularity
-  ]
-  n_periods = granularity_spec.to_periods(
-      design.design_config.experiment_duration
-  )
-  frame = _filter_excluded_dates(source, design.excluded_dates)
   locations = frame[api.LOCATION].astype(str)
 
   total_bau = 0.0
@@ -662,20 +706,75 @@ def treatment_bau_spend(
     if spend_column is None:
       return None
     geos = {str(geo) for geo in design.designs[target_cell].treatment_geos}
-    by_period = (
-        frame[locations.isin(geos)]
-        .groupby(api.DATE)[spend_column]
-        .sum()
-        .sort_index()
+    mask = locations.isin(geos)
+    cell_bau = _scale_period_spend(
+        frame.loc[mask, spend_column].astype(float), dates.loc[mask], n_periods
     )
-    if by_period.empty:
+    if cell_bau is None:
       return None
-    total_bau += float(
-        by_period.iloc[-n_periods:].sum()
-        if len(by_period) >= n_periods
-        else by_period.mean() * n_periods
-    )
+    total_bau += cell_bau
   return total_bau
+
+
+def market_bau_spend(
+    design: api.Design,
+    data: pd.DataFrame | None = None,
+) -> float | None:
+  """Estimates whole-market pretest BAU spend over the test duration.
+
+  Sums populated cell spend columns across all design geos, deduplicating
+  matching channel columns (for same-channel multi-cell studies). Holdback
+  cells without usable spend are skipped; missing spend on any non-holdback
+  cell returns `None` rather than a partial denominator.
+
+  Args:
+    design: Experiment design providing cells, duration, and default data.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    Estimated whole-market BAU spend over
+    `design.design_config.experiment_duration`, or `None` if config, required
+    columns, usable spend columns, or spend rows are missing.
+  """
+  prepared = _prepare_bau_inputs(design, data)
+  if prepared is None:
+    return None
+  frame, dates, spend_cols_by_cell, n_periods = prepared
+  in_design = frame[api.LOCATION].astype(str).isin(design_geos(design))
+  frame = frame.loc[in_design]
+  dates = dates.loc[in_design]
+
+  cell_types = experiment_types(design)
+  total_bau = 0.0
+  seen_series: list[np.ndarray] = []
+  for target_cell in sorted(design.designs, key=util.cell_id_from_cell_name):
+    spend_column = spend_cols_by_cell.get(target_cell)
+    series = (
+        frame[spend_column].astype(float) if spend_column is not None else None
+    )
+    if series is None or series.isna().all():
+      if cell_types[target_cell] == api.ExperimentType.HOLDBACK:
+        continue
+      return None
+    values = series.to_numpy()
+    # Case A multi-cell studies duplicate the same channel spend across cells.
+    if any(
+        np.allclose(
+            values,
+            prev,
+            rtol=_GOAL_REL_TOL,
+            atol=_GOAL_REL_TOL,
+            equal_nan=True,
+        )
+        for prev in seen_series
+    ):
+      continue
+    cell_bau = _scale_period_spend(series, dates, n_periods)
+    if cell_bau is None:
+      return None
+    seen_series.append(values)
+    total_bau += cell_bau
+  return total_bau if seen_series else None
 
 
 @dataclasses.dataclass(frozen=True)

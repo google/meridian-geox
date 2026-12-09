@@ -2594,6 +2594,182 @@ class DesignScheduleAndChanceTest(parameterized.TestCase):
     no_r2_id, _ = report_test_utils.first_design(no_r2_set)
     self.assertIsNone(report_data.candidate_r2(no_r2_set, no_r2_id))
 
+  def test_market_bau_spend_sums_all_geos_across_cells(self):
+    single_set = report_test_utils.make_design_set(n_candidates=1)
+    _, single_design = report_test_utils.first_design(single_set)
+    single_df = cast(pd.DataFrame, single_design.data).assign(spend=100.0)
+    single_design = dataclasses.replace(single_design, data=single_df)
+    market_single = cast(float, report_data.market_bau_spend(single_design))
+    treatment_single = cast(
+        float, report_data.treatment_bau_spend(single_design)
+    )
+    self.assertGreater(market_single, treatment_single)
+    # 12 geos * 30 days * 100/day = 36,000.
+    self.assertAlmostEqual(market_single, 36_000.0)
+
+    multi_set = report_test_utils.make_design_set(
+        n_candidates=1, types=[_GO_DARK, _HEAVY_UP], target_budget=None
+    )
+    _, multi_design = report_test_utils.first_design(multi_set)
+    # Identical or near-identical columns (including matching NaNs and float
+    # rounding drift) are not double-counted.
+    multi_df = cast(pd.DataFrame, multi_design.data)
+    first_date = multi_df[api.DATE].min()
+    same_channel_df = multi_df.assign(
+        spend_cell_1=np.where(multi_df[api.DATE] == first_date, math.nan, 100),
+        spend_cell_2=np.where(
+            multi_df[api.DATE] == first_date, math.nan, 100.0 + 1e-10
+        ),
+    )
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.market_bau_spend(
+                dataclasses.replace(multi_design, data=same_channel_df)
+            ),
+        ),
+        36_000.0,
+    )
+    # Missing a non-holdback cell spend column returns None (no partial sum).
+    partial_df = cast(pd.DataFrame, multi_design.data).assign(
+        spend_cell_1=100.0
+    )
+    self.assertIsNone(
+        report_data.market_bau_spend(
+            dataclasses.replace(multi_design, data=partial_df)
+        )
+    )
+    # Distinct columns (disjoint-channel multi-cell) are summed across cells.
+    disjoint_df = cast(pd.DataFrame, multi_design.data).assign(
+        spend_cell_1=100.0, spend_cell_2=200.0
+    )
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.market_bau_spend(
+                dataclasses.replace(multi_design, data=disjoint_df)
+            ),
+        ),
+        108_000.0,
+    )
+    # Mixed designs missing or all-NaN on holdback spend use non-holdback spend.
+    mixed_set = report_test_utils.make_design_set(
+        n_candidates=1, types=[_HOLDBACK, _HEAVY_UP], target_budget=12_000.0
+    )
+    _, mixed_design = report_test_utils.first_design(mixed_set)
+    mixed_df = cast(pd.DataFrame, mixed_design.data).assign(spend_cell_2=100.0)
+    for df in (mixed_df, mixed_df.assign(spend_cell_1=math.nan)):
+      self.assertAlmostEqual(
+          cast(
+              float,
+              report_data.market_bau_spend(
+                  dataclasses.replace(mixed_design, data=df)
+              ),
+          ),
+          36_000.0,
+      )
+
+    # Non-design geos in a data override are ignored; all-NaN returns None.
+    extra_geo = single_df.iloc[:1].assign(location='999', spend=999_999.0)
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.market_bau_spend(
+                single_design, data=pd.concat([single_df, extra_geo])
+            ),
+        ),
+        36_000.0,
+    )
+    all_nan = dataclasses.replace(
+        single_design, data=single_df.assign(spend=math.nan)
+    )
+    self.assertIsNone(report_data.market_bau_spend(all_nan))
+
+    # Excluded dates filter rows and trigger mean-scaling on short pretests;
+    # excluding every date returns None.
+    date_series = pd.to_datetime(single_df[api.DATE]).dt.date
+    dates = sorted(date_series.unique())
+    excluded = set(dates[:-10])
+    short_df = single_df.assign(
+        spend=np.where(date_series.isin(excluded), 999.0, 200.0)
+    )
+    short_design = dataclasses.replace(
+        single_design, data=short_df, excluded_dates=excluded
+    )
+    # 12 geos * 200/day mean scaled over 30 days = 72,000.
+    self.assertAlmostEqual(
+        cast(float, report_data.market_bau_spend(short_design)), 72_000.0
+    )
+    all_excluded = dataclasses.replace(single_design, excluded_dates=set(dates))
+    self.assertIsNone(report_data.market_bau_spend(all_excluded))
+
+    # Weekly granularity scales over periods in weeks (2 weeks = 14 days).
+    weekly_config = dataclasses.replace(
+        cast(api.DesignConfig, single_design.design_config),
+        experiment_duration=datetime.timedelta(days=14),
+        time_granularity=api.TimeGranularity.WEEKLY,
+    )
+    weekly_df = single_df[
+        pd.to_datetime(single_df[api.DATE]).dt.date.isin(dates[::7][:4])
+    ]
+    weekly_design = dataclasses.replace(
+        single_design, design_config=weekly_config, data=weekly_df
+    )
+    # 12 geos * 2 weeks * 100/week = 2,400.
+    self.assertAlmostEqual(
+        cast(float, report_data.market_bau_spend(weekly_design)), 2_400.0
+    )
+
+    no_spend = dataclasses.replace(
+        single_design, data=single_df.drop(columns=[api.SPEND])
+    )
+    self.assertIsNone(report_data.market_bau_spend(no_spend))
+
+    # Non-ISO dates sort chronologically, unparseable dates and all-NaN dates
+    # are ignored rather than depressing the trailing window, and inf/invalid
+    # weekly durations return None.
+    with_excluded = dataclasses.replace(single_design, excluded_geos={'ex1'})
+    self.assertIn('ex1', report_data.design_geos(with_excluded))
+    two_day_design = dataclasses.replace(
+        single_design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, single_design.design_config),
+            experiment_duration=datetime.timedelta(days=2),
+        ),
+    )
+    dirty_dates = pd.DataFrame({
+        api.DATE: [
+            '12/01/2019',
+            '01/02/2020',
+            '01/03/2020',
+            '01/04/2020',
+            'not-a-date',
+        ],
+        api.LOCATION: [sorted(single_design.control_geos)[0]] * 5,
+        api.SPEND: [1_000.0, 100.0, 200.0, float('nan'), 999.0],
+    })
+    # Trailing 2 valid non-NaN dates chronologically: 01/02 (100) + 01/03 (200).
+    self.assertAlmostEqual(
+        cast(
+            float,
+            report_data.market_bau_spend(two_day_design, data=dirty_dates),
+        ),
+        300.0,
+    )
+    inf_df = single_df.assign(spend=float('inf'))
+    self.assertIsNone(
+        report_data.market_bau_spend(
+            dataclasses.replace(single_design, data=inf_df)
+        )
+    )
+    bad_weekly = dataclasses.replace(
+        weekly_design,
+        design_config=dataclasses.replace(
+            weekly_config, experiment_duration=datetime.timedelta(days=30)
+        ),
+    )
+    self.assertIsNone(report_data.market_bau_spend(bad_weekly))
+
 
 class CumulativeSummaryTest(parameterized.TestCase):
 

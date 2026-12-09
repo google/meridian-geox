@@ -599,6 +599,96 @@ class DesignCardCopyTest(parameterized.TestCase):
     self.assertStartsWith(no_duration[1], 'Run the test window. Hold')
     self.assertNotIn('cooldown', no_duration[1])
 
+  def test_market_spend_check_and_custom_readout_step(self):
+    text = report_text.DesignText(currency_symbol='€')
+    self.assertEqual(
+        text.market_spend_check(
+            [('Treatment', api.ExperimentType.HEAVY_UP, 14_400.0, 0.34)],
+            market_bau=147_700.0,
+            days=30,
+        ),
+        'The whole market spends about €147.7k over 30 days at its recent'
+        ' pace. Extra spend of €14.4k is 10% of it.',
+    )
+    self.assertEqual(
+        text.market_spend_check(
+            [
+                (
+                    'Treatment 1 · ads paused',
+                    api.ExperimentType.GO_DARK,
+                    -74_800.0,
+                    -1.0,
+                ),
+                (
+                    'Treatment 2 · spend increased',
+                    api.ExperimentType.HEAVY_UP,
+                    74_700.0,
+                    1.0,
+                ),
+            ],
+            market_bau=1_100_000.0,
+            days=28,
+            is_weekly=True,
+        ),
+        'The whole market spends about €1.1M over 4 weeks at its recent pace.'
+        ' Treatment 1 paused spend of €74.8k is 7% of it; Treatment 2 extra'
+        ' spend of €74.7k is 7% of it.',
+    )
+    self.assertEqual(
+        text.market_spend_check(
+            [
+                (
+                    'Treatment 1 · ads on',
+                    api.ExperimentType.HOLDBACK,
+                    9_000.0,
+                    None,
+                ),
+                (
+                    'Treatment 2 · spend increased',
+                    api.ExperimentType.HEAVY_UP,
+                    14_400.0,
+                    0.34,
+                ),
+            ],
+            market_bau=147_700.0,
+            days=30,
+        ),
+        'The whole market spends about €147.7k over 30 days at its recent'
+        ' pace. Treatment 2 extra spend of €14.4k is 10% of it.',
+    )
+    self.assertEqual(
+        text.market_spend_check(
+            [('Treatment', api.ExperimentType.HOLDBACK, 9_000.0, None)],
+            market_bau=147_700.0,
+            days=30,
+        ),
+        'The whole market spends about €147.7k over 30 days at its recent'
+        ' pace.',
+    )
+    for bad_bau in (0.0, -10.0, float('nan'), float('inf'), float('-inf')):
+      with self.assertRaisesRegex(ValueError, 'market_bau'):
+        text.market_spend_check([], market_bau=bad_bau, days=30)
+    steps = report_text.launch_plan_steps(
+        cell_actions=[
+            ('Treatment', api.ExperimentType.HOLDBACK, 2, 5_000.0, None)
+        ],
+        n_control=4,
+        duration_days=14,
+        readout_step="Then run analyze() with test_start='2020-04-01'.",
+    )
+    self.assertEqual(
+        steps[-1], "Then run analyze() with test_start='2020-04-01'."
+    )
+    no_readout = report_text.launch_plan_steps(
+        cell_actions=[
+            ('Treatment', api.ExperimentType.HOLDBACK, 2, 5_000.0, None)
+        ],
+        n_control=4,
+        duration_days=14,
+        readout_step='',
+    )
+    self.assertEqual(no_readout, steps[:-1])
+
 
 class AnalysisTextTest(parameterized.TestCase):
 

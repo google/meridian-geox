@@ -496,6 +496,47 @@ class DesignText:
       )
     return SpendTile(value, detail, formula)
 
+  def market_spend_check(
+      self,
+      changes: Sequence[tuple[str, api.ExperimentType, float, Optional[float]]],
+      market_bau: float,
+      days: int,
+      *,
+      is_weekly: bool = False,
+  ) -> str:
+    """Relates non-holdback spend changes (ignoring holdback) to market BAU."""
+    if not math.isfinite(market_bau) or market_bau <= 0:
+      raise ValueError(
+          f'market_bau must be finite and positive, got {market_bau}.'
+      )
+    dur = duration_label(days, is_weekly=is_weekly)
+    prefix = (
+        f'The whole market spends about {self.short(market_bau)} over {dur}'
+        ' at its recent pace.'
+    )
+    non_holdback = [
+        c for c in changes if c[1] != api.ExperimentType.HOLDBACK
+    ]
+    if not non_holdback:
+      return prefix
+    is_single = (
+        len(non_holdback) == 1
+        and short_label(non_holdback[0][0]) == 'Treatment'
+    )
+    clauses = []
+    for label, experiment_type, amount, _ in non_holdback:
+      spend_name = spend_terms(experiment_type).label
+      subject = (
+          spend_name
+          if is_single
+          else f'{short_label(label)} {spend_name.lower()}'
+      )
+      share = format_percent(abs(amount) / market_bau, 0)
+      clauses.append(
+          f'{subject} of {self.short(abs(amount))} is {share} of it'
+      )
+    return f'{prefix} {"; ".join(clauses)}.'
+
 
 def goals_sentence(
     any_goal: bool, missed: Sequence[str], n_feasible: int, n: int
@@ -602,6 +643,7 @@ RECOMMENDED_SUBTITLE = (
     'Which design to run, why, and whether it meets your goals.'
 )
 RECOMMENDED_TITLE = 'Recommended design'
+DESIGN_CHECKS_TITLE = 'Design checks and next steps'
 DESIGN_REPORT_TITLE = 'GeoX experiment design'
 CHANCE_TILE_TITLE = 'Feasibility'
 CALENDAR_TITLE = 'When does the test run?'
@@ -856,8 +898,9 @@ def launch_plan_steps(
     chance: Optional[float] = None,
     currency_symbol: str = '',
     is_weekly: bool = False,
+    readout_step: Optional[str] = None,
 ) -> tuple[str, ...]:
-  """Returns numbered launch-plan steps for Card 1 executive overview."""
+  """Returns launch steps; `readout_step` overrides default (`''` omits)."""
   multi = len(cell_actions) > 1
   ctrl_label = _plural(n_control, 'control region')
   steps: list[str] = []
@@ -930,10 +973,13 @@ def launch_plan_steps(
         ' larger spend change, a longer test window, or relaxing your'
         ' statistical thresholds.'
     )
-  steps.append(
-      'After the test window finishes, review the post-test analysis readout'
-      ' to confirm incremental conversions and efficiency.'
-  )
+  if readout_step is None:
+    readout_step = (
+        'After the test window finishes, review the post-test analysis'
+        ' readout to confirm incremental conversions and efficiency.'
+    )
+  if readout_step:
+    steps.append(readout_step)
   return tuple(steps)
 
 
