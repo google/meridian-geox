@@ -20,8 +20,10 @@ import json
 from typing import Any
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import analysis_cards
+from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_test_utils
 from meridian_geox.visualizations import summarizer_base
 from meridian_geox.visualizations.templates import formatter
@@ -31,6 +33,45 @@ import pandas as pd
 def _extract_chart_specs(html: str) -> dict[str, Any]:
   marker = '<script type="application/json" id="geox-specs">'
   return json.loads(html.split(marker)[1].split('</script>')[0])
+
+
+def _make_map_config(
+    geos: list[str],
+    *,
+    region_name: str = 'United States',
+    names: dict[str, str] | None = None,
+    highlight_id: int | None = None,
+) -> tuple[maps.MapConfig, dict[str, str]]:
+  if region_name == 'Germany':
+    coords = (
+        (13.1, 52.3), (11.3, 48.0), (9.8, 53.4), (6.7, 50.8), (8.5, 50.0)
+    )
+  else:
+    coords = (
+        (-74.5, 40.5), (-118.5, 33.8), (-88.0, 41.5), (-122.5, 37.5),
+        (-97.0, 32.5), (-85.8, 38.0),
+    )
+  polygons = [
+      json.dumps({
+          'type': 'Polygon',
+          'coordinates': [
+              [[x, y], [x + 1, y], [x + 1, y + 1], [x, y + 1], [x, y]]
+          ],
+      })
+      for x, y in (coords[i % len(coords)] for i in range(len(geos)))
+  ]
+  labels = {geo: f'{region_name} Geo {i + 1}' for i, geo in enumerate(geos)}
+  if names:
+    labels.update(names)
+  table = pd.DataFrame({
+      'location': geos,
+      'geo_name': [labels[g] for g in geos],
+      'geometry_geojson': polygons,
+  })
+  cfg, meta = maps.map_config_from_table(
+      table, region_name=region_name, highlight_id=highlight_id
+  )
+  return cfg, dict(meta)
 
 
 def _row_chart_ids(blocks: tuple[formatter.Spec, ...]) -> list[list[str]]:
@@ -892,6 +933,496 @@ class AnalysisCardsTest(absltest.TestCase):
       analysis_cards.cumulative_effect_card(result, target_cpic={'cell1': 1.0})
     with self.assertRaisesRegex(ValueError, 'Unknown cell'):
       analysis_cards.cumulative_effect_card(
+          dataclasses.replace(
+              result, results={'cell_9': result.results['cell_1']}
+          )
+      )
+
+
+class RegionsSplitCardTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.geos = report_test_utils.locations(6)
+    self.single_design = report_test_utils.make_design(
+        self.geos, {'cell_1': self.geos[:2]}
+    )
+
+  def _render_regions_card(
+      self, result: api.AnalysisResult, **kwargs: Any
+  ) -> str:
+    summarizer = summarizer_base.BaseSummarizer(
+        geo_metadata=kwargs.get('geo_metadata'),
+        map_config=kwargs.get('map_config'),
+    )
+    return summarizer._render_html(
+        title='GeoX experiment analysis',
+        subtitle='',
+        chips=[summarizer._experiment_type_chip(result.analysis_config.design)],
+        cards=[analysis_cards.regions_split_card(result, **kwargs)],
+    )
+
+  def _map_and_legend(
+      self, blocks: tuple[formatter.Spec, ...]
+  ) -> tuple[formatter.ChartSpec, formatter.LegendSpec]:
+    row = blocks[1]
+    assert isinstance(row, formatter.RowSpec)
+    map_spec, legend = row.specs
+    assert isinstance(map_spec, formatter.ChartSpec)
+    assert isinstance(legend, formatter.LegendSpec)
+    return map_spec, legend
+
+  def test_single_cell_us_map_with_exclusions_and_outliers(self):
+    design = dataclasses.replace(
+        report_test_utils.make_design(self.geos[:5], {'cell_1': self.geos[:2]}),
+        excluded_geos={self.geos[5]},
+    )
+    us_names = dict(zip(self.geos, (
+        'New York, NY', 'Los Angeles, CA', 'Chicago, IL',
+        'San Francisco, CA', 'Dallas, TX', 'Louisville, KY',
+    )))
+    map_config, metadata = _make_map_config(self.geos, names=us_names)
+    data = report_test_utils.make_data(
+        self.geos, n_days=120, include_metrics=True
+    )
+    result = report_test_utils.make_analysis_result(
+        design, observed_days=30,
+        outlier_dates=[pd.Timestamp('2020-02-10')], exclude_outlier_dates=True,
+    )
+    card_spec, _ = analysis_cards.regions_split_card(
+        result, data=data, geo_metadata=metadata, map_config=map_config
+    )
+    self.assertEqual(
+        card_spec, formatter.CardSpec(id='geos', title='Regions split')
+    )
+
+    html = self._render_regions_card(
+        result, data=data, geo_metadata=metadata, map_config=map_config
+    )
+    specs = _extract_chart_specs(html)
+    self.assertCountEqual(specs.keys(), ['geos-map'])
+    self.assertEqual(specs['geos-map']['projection']['type'], 'albersUsa')
+    self.assertEqual(html.count('id="geox-resource-'), 1)
+    self.assertLess(
+        html.index('Excluded geos: Louisville, KY'),
+        html.index('Excluded dates: 2020-02-10'),
+    )
+    for snippet in (
+        'Regions split',
+        'Hover a region for its group and pretest conversions.',
+        (
+            'Outlier dates flagged by analysis data quality checks (excluded'
+            ' automatically): 2020-02-10'
+        ),
+        (
+            '→ Treatment: 2 geos with 28% of pretest conversions (largest,'
+            ' Los Angeles, CA, is 52% of the group); 3 control geos.'
+        ),
+    ):
+      self.assertIn(snippet, html)
+
+  def test_multicell_mercator_clean_run(self):
+    design = dataclasses.replace(
+        report_test_utils.make_design(
+            self.geos[:5],
+            {'cell_1': self.geos[:2], 'cell_2': self.geos[2:4]},
+            experiment_types={
+                'cell_1': api.ExperimentType.GO_DARK,
+                'cell_2': api.ExperimentType.HEAVY_UP,
+            },
+        ),
+        excluded_geos={self.geos[5]},
+    )
+    de_names = dict(zip(self.geos, (
+        'Berlin', 'Munich', 'Hamburg', 'Cologne', 'Frankfurt', 'Stuttgart',
+    )))
+    map_config, metadata = _make_map_config(
+        self.geos, region_name='Germany', names=de_names, highlight_id=276
+    )
+    data = report_test_utils.make_data(
+        self.geos, n_days=120, cells=2, include_metrics=True
+    )
+    result = report_test_utils.make_analysis_result(design, observed_days=30)
+    html = self._render_regions_card(
+        result, data=data, geo_metadata=metadata, map_config=map_config
+    )
+    self.assertNotIn('class="warning-text"', html)
+    map_json = _extract_chart_specs(html)['geos-map']
+    self.assertEqual(map_json['projection']['type'], 'mercator')
+    self.assertEqual(
+        map_json['layer'][1]['transform'][0]['filter'], 'datum.id == "276"'
+    )
+    for snippet in (
+        'per treatment group',
+        'Treatment 1 · ads paused',
+        'Treatment 2 · spend increased',
+        '→ Treatment 1: 2 geos with 28%',
+    ):
+      self.assertIn(snippet, html)
+
+  def test_filters_out_test_and_excluded_dates(self):
+    geos = self.geos[:4]
+    design = report_test_utils.make_design(geos, {'cell_1': geos[:1]})
+    map_config, metadata = _make_map_config(geos)
+    data = report_test_utils.make_data(geos, n_days=127, include_metrics=True)
+    data[api.CONVERSIONS] = 100.0
+    excluded_pretest = pd.Timestamp('2020-02-01')
+    spike_mask = (data[api.LOCATION] == geos[0]) & (
+        (data[api.DATE] == excluded_pretest)
+        | (data[api.DATE] >= pd.Timestamp('2020-03-25'))
+    )
+    data.loc[spike_mask, api.CONVERSIONS] = 10_000.0
+
+    base_result = report_test_utils.make_analysis_result(
+        design, observed_days=37, excluded_dates=[excluded_pretest]
+    )
+    result = dataclasses.replace(
+        base_result,
+        analysis_config=dataclasses.replace(
+            base_result.analysis_config,
+            pretest_end_date=pd.Timestamp('2020-03-20'),
+        ),
+    )
+    _, blocks = analysis_cards.regions_split_card(
+        result, data=data, geo_metadata=metadata, map_config=map_config
+    )
+    map_spec, legend = self._map_and_legend(blocks)
+    chart_dict = json.loads(map_spec.chart_json)
+    dataset = chart_dict['datasets'][next(iter(chart_dict['datasets']))]
+    self.assertEqual(
+        {r['location']: r['total_conversions'] for r in dataset},
+        {geo: 7_900.0 for geo in geos},
+    )
+    self.assertEqual(legend.items[0].share, '25%')
+
+    # Spend-only `data` override falls back to `design.data`.
+    pretest_only = data[data[api.DATE] <= pd.Timestamp('2020-03-20')].copy()
+    fb_result = dataclasses.replace(
+        result,
+        analysis_config=dataclasses.replace(
+            result.analysis_config,
+            design=dataclasses.replace(design, data=pretest_only),
+        ),
+    )
+    _, fb_blocks = analysis_cards.regions_split_card(
+        fb_result,
+        data=data[[api.DATE, api.LOCATION, api.SPEND]].copy(),
+        geo_metadata=metadata,
+        map_config=map_config,
+    )
+    fb_map, fb_legend = self._map_and_legend(fb_blocks)
+    self.assertEqual(fb_legend.items[0].share, '25%')
+    self.assertIn('with 25% of pretest conversions', fb_map.description or '')
+
+  def test_caller_data_keeps_design_only_excluded_dates(self):
+    geos = self.geos[:4]
+    design_only_excluded = pd.Timestamp('2020-02-02')
+    data = report_test_utils.make_data(geos, n_days=120, include_metrics=True)
+    data[api.CONVERSIONS] = 100.0
+    data.loc[
+        (data[api.LOCATION] == geos[0])
+        & (data[api.DATE] == design_only_excluded),
+        api.CONVERSIONS,
+    ] = 27_100.0
+    pretest_only = data[data[api.DATE] < pd.Timestamp('2020-03-31')].copy()
+    design = dataclasses.replace(
+        report_test_utils.make_design(
+            geos, {'cell_1': geos[:1]}, data=pretest_only
+        ),
+        excluded_dates={design_only_excluded},
+    )
+    map_config, metadata = _make_map_config(geos)
+    result = report_test_utils.make_analysis_result(design, observed_days=30)
+
+    _, blocks = analysis_cards.regions_split_card(
+        result, data=data, geo_metadata=metadata, map_config=map_config
+    )
+    map_spec, legend = self._map_and_legend(blocks)
+    self.assertEqual(legend.items[0].share, '57%')
+    self.assertIn('with 57% of pretest conversions', map_spec.description or '')
+
+    # Without caller data, fallback to design.data honors design.excluded_dates.
+    _, fallback_blocks = analysis_cards.regions_split_card(
+        result, geo_metadata=metadata, map_config=map_config
+    )
+    fb_map, fb_legend = self._map_and_legend(fallback_blocks)
+    self.assertEqual(fb_legend.items[0].share, '25%')
+    self.assertIn('with 25% of pretest conversions', fb_map.description or '')
+
+  @parameterized.named_parameters(
+      (
+          'auto_excluded_outlier',
+          (),
+          (5,),
+          True,
+          True,
+          ('Excluded geos: Louisville, KY', 'Excluded dates: 2020-02-14'),
+          (
+              'Outlier dates flagged by analysis data quality checks (excluded'
+              ' automatically): 2020-02-14'
+          ),
+          ['Louisville, KY'],
+      ),
+      ('assigned_geo_collision', (), (0, 2), False, True, (), None, []),
+      (
+          'flagged_only_outlier',
+          (),
+          (),
+          True,
+          False,
+          (),
+          (
+              'Outlier dates flagged by analysis data quality checks (not'
+              ' excluded from analysis): 2020-02-14'
+          ),
+          [],
+      ),
+      (
+          'merged_design_and_result_excluded',
+          (4,),
+          (5,),
+          False,
+          True,
+          ('Excluded geos: Louisville, KY, Nashville, TN',),
+          None,
+          ['Louisville, KY', 'Nashville, TN'],
+      ),
+  )
+  def test_outlier_and_excluded_dates_banners(
+      self,
+      design_excluded_idx: tuple[int, ...],
+      result_excluded_idx: tuple[int, ...],
+      with_outlier: bool,
+      exclude_outlier_dates: bool,
+      expected_infos: tuple[str, ...],
+      expected_warning: str | None,
+      expected_excluded_names: list[str],
+  ):
+    active_end = 4 if design_excluded_idx else 5
+    design = dataclasses.replace(
+        report_test_utils.make_design(
+            self.geos[:active_end], {'cell_1': self.geos[:2]}
+        ),
+        excluded_geos={self.geos[i] for i in design_excluded_idx},
+    )
+    map_config, metadata = _make_map_config(
+        self.geos,
+        names={self.geos[4]: 'Nashville, TN', self.geos[5]: 'Louisville, KY'},
+    )
+    result = report_test_utils.make_analysis_result(
+        design,
+        observed_days=30,
+        outlier_dates=[pd.Timestamp('2020-02-14')] if with_outlier else None,
+        exclude_outlier_dates=exclude_outlier_dates,
+        excluded_geos=[self.geos[i] for i in result_excluded_idx],
+    )
+    _, blocks = analysis_cards.regions_split_card(
+        result, geo_metadata=metadata, map_config=map_config
+    )
+    map_spec, legend = self._map_and_legend(blocks)
+    self.assertEqual(tuple(map_spec.infos or ()), expected_infos)
+    if expected_warning:
+      self.assertEqual(list(map_spec.warnings or ()), [expected_warning])
+    else:
+      self.assertIsNone(map_spec.warnings)
+    excluded = [item for item in legend.items if item.title == 'Excluded']
+    if expected_excluded_names:
+      self.assertLen(excluded, 1)
+      self.assertEqual(excluded[0].names, ', '.join(expected_excluded_names))
+    else:
+      self.assertEmpty(excluded)
+
+  def test_no_map_fallback(self):
+    design = dataclasses.replace(
+        report_test_utils.make_design(self.geos[:5], {'cell_1': self.geos[:2]}),
+        excluded_geos={self.geos[5]},
+    )
+    data = report_test_utils.make_data(
+        self.geos, n_days=120, include_metrics=True
+    )
+    result = report_test_utils.make_analysis_result(
+        design, observed_days=30,
+        outlier_dates=[pd.Timestamp('2020-02-10')], exclude_outlier_dates=True,
+    )
+    _, blocks = analysis_cards.regions_split_card(
+        result, data=data, geo_metadata={self.geos[5]: 'Louisville, KY'}
+    )
+    assert isinstance(blocks[0], formatter.CalloutSpec)
+    self.assertNotIn('Hover a region', blocks[0].text)
+    self.assertIsInstance(blocks[1], formatter.CalloutSpec)
+    self.assertEqual(
+        blocks[2:5],
+        (
+            formatter.CalloutSpec(
+                (
+                    'Outlier dates flagged by analysis data quality checks'
+                    ' (excluded automatically): 2020-02-10'
+                ),
+                tone='warning',
+            ),
+            formatter.TextSpec('Excluded geos: Louisville, KY', detail=True),
+            formatter.TextSpec('Excluded dates: 2020-02-10', detail=True),
+        ),
+    )
+    self.assertIsInstance(blocks[5], formatter.LegendSpec)
+    self.assertIsInstance(blocks[6], formatter.TextSpec)
+    assert isinstance(blocks[6], formatter.TextSpec)
+    self.assertTrue(blocks[6].takeaway)
+    html = self._render_regions_card(
+        result, data=data, geo_metadata={self.geos[5]: 'Louisville, KY'}
+    )
+    self.assertEqual(_extract_chart_specs(html), {})
+    self.assertIn('Map boundaries not configured', html)
+    self.assertIn(
+        '<p class="geox-takeaway" data-report-view="all_views">→ ', html
+    )
+
+  def test_partial_boundary_coverage_stacks_warnings(self):
+    geos = self.geos[:4]
+    design = report_test_utils.make_design(geos, {'cell_1': geos[:2]})
+    map_config, metadata = _make_map_config(geos[:3])
+    metadata[geos[3]] = 'San Francisco, CA'
+    result = report_test_utils.make_analysis_result(
+        design,
+        observed_days=30,
+        outlier_dates=[pd.Timestamp('2020-02-10')],
+        exclude_outlier_dates=True,
+    )
+    html = self._render_regions_card(
+        result, geo_metadata=metadata, map_config=map_config
+    )
+    self.assertEqual(html.count('<warnings>'), 2)
+    self.assertLess(
+        html.index(f'San Francisco, CA ({geos[3]}).'),
+        html.index('2020-02-10'),
+    )
+
+  def test_value_mode(self):
+    geos = self.geos[:4]
+    design = report_test_utils.make_design(geos, {'cell_1': geos[:2]})
+    map_config, metadata = _make_map_config(geos)
+    data = report_test_utils.make_data(geos, n_days=120, include_metrics=True)
+    result = report_test_utils.make_analysis_result(design, observed_days=30)
+    html = self._render_regions_card(
+        result,
+        data=data,
+        geo_metadata=metadata,
+        map_config=map_config,
+        response_is_value=True,
+    )
+    card_html = html.split('<card id="geos"')[1].split('</card>')[0]
+    self.assertNotIn('conversions', card_html.lower())
+    for snippet in (
+        'Hover a region for its group and pretest conversion value.',
+        '% of conversion value',
+        'of pretest conversion value',
+    ):
+      self.assertIn(snippet, card_html)
+    self.assertIn(
+        'Pretest conversion value',
+        json.dumps(_extract_chart_specs(html)['geos-map']),
+    )
+
+  @parameterized.named_parameters(
+      ('sdid_no_data', api.Methodology.SDID, 'none', 'SDID estimates'),
+      ('test_only_data', api.Methodology.SDID, 'test_only', 'SDID estimates'),
+      (
+          'mismatched_location_data',
+          api.Methodology.SDID,
+          'mismatched',
+          'SDID estimates',
+      ),
+      (
+          'missing_design_config',
+          None,
+          'none',
+          'The experiment estimates one pooled effect',
+      ),
+  )
+  def test_sdid_and_missing_design_config(
+      self,
+      methodology: api.Methodology | None,
+      data_mode: str,
+      expected_subject: str,
+  ):
+    geos = self.geos[:4]
+    base_cfg = self.single_design.design_config
+    assert base_cfg is not None
+    design = dataclasses.replace(
+        report_test_utils.make_design(geos, {'cell_1': geos[:2]}),
+        design_config=(
+            dataclasses.replace(base_cfg, methodology=methodology)
+            if methodology is not None
+            else None
+        ),
+        data=(
+            report_test_utils.make_data(geos, n_days=90, include_metrics=True)
+            if data_mode != 'none'
+            else None
+        ),
+    )
+    map_config, metadata = _make_map_config(geos)
+    base_result = report_test_utils.make_analysis_result(
+        dataclasses.replace(design, design_config=base_cfg), observed_days=30
+    )
+    result = dataclasses.replace(
+        base_result,
+        analysis_config=dataclasses.replace(
+            base_result.analysis_config, design=design
+        ),
+    )
+    start = result.analysis_config.analysis_start_date
+    override = None
+    if data_mode == 'test_only':
+      full = report_test_utils.make_analysis_data(design, observed_days=30)
+      override = full[full[api.DATE] >= start].copy()
+    elif data_mode == 'mismatched':
+      override = pd.DataFrame([{
+          api.DATE: start - pd.Timedelta(days=1),
+          api.LOCATION: '999999',
+          api.CONVERSIONS: 100.0,
+      }])
+    _, blocks = analysis_cards.regions_split_card(
+        result, data=override, geo_metadata=metadata, map_config=map_config
+    )
+    intro = blocks[0]
+    assert isinstance(intro, formatter.CalloutSpec)
+    self.assertIn(expected_subject, intro.text)
+    self.assertIn('Hover a region for its group.', intro.text)
+    map_spec, legend = self._map_and_legend(blocks)
+    self.assertTrue(all(item.share == 'n/a' for item in legend.items))
+    self.assertNotIn('of pretest conversions', map_spec.description or '')
+
+  def test_report_view_and_validation(self):
+    geos = self.geos[:4]
+    design = dataclasses.replace(
+        report_test_utils.make_design(geos, {'cell_1': geos[:2]}),
+        excluded_geos={self.geos[4]},
+    )
+    map_config, metadata = _make_map_config(self.geos[:5])
+    result = report_test_utils.make_analysis_result(
+        design,
+        observed_days=30,
+        outlier_dates=[pd.Timestamp('2020-02-10')],
+        exclude_outlier_dates=True,
+    )
+    for view in ('all_views', 'full_only', 'executive_only'):
+      for cfg in (map_config, None):
+        card_spec, blocks = analysis_cards.regions_split_card(
+            result, geo_metadata=metadata, map_config=cfg, report_view=view
+        )
+        self.assertEqual(card_spec.report_view, view)
+        for block in blocks:
+          self.assertEqual(block.report_view, view)
+          if isinstance(block, formatter.RowSpec):
+            for child in block.specs:
+              assert child is not None
+              self.assertEqual(child.report_view, view)
+
+    with self.assertRaisesRegex(ValueError, 'non-empty results'):
+      analysis_cards.regions_split_card(dataclasses.replace(result, results={}))
+    with self.assertRaisesRegex(ValueError, 'Unknown cell'):
+      analysis_cards.regions_split_card(
           dataclasses.replace(
               result, results={'cell_9': result.results['cell_1']}
           )

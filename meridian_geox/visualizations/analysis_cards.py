@@ -21,6 +21,7 @@ from meridian_geox import api
 from meridian_geox import util
 from meridian_geox.visualizations import analysis_charts
 from meridian_geox.visualizations import charts
+from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_text
 from meridian_geox.visualizations import summarizer_base
@@ -390,3 +391,132 @@ def cumulative_effect_card(
       report_view=report_view,
   )
   return card_spec, tuple(blocks)
+
+
+def regions_split_card(
+    result: api.AnalysisResult,
+    *,
+    data: pd.DataFrame | None = None,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+    map_config: maps.MapConfig | None = None,
+    response_is_value: bool = False,
+    report_view: formatter.ReportView = 'all_views',
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+  """Builds the Regions split card for an `AnalysisResult`.
+
+  Displays the geo assignment choropleth map (or a boundary setup note when
+  `map_config` is `None`), treatment and control group legends with pretest
+  conversion shares, and data-quality warnings or exclusion notes.
+
+  Args:
+    result: Output of `geox.analyze(...)` with non-empty `results`.
+    data: Optional input DataFrame supplying pretest conversion totals; falls
+      back to `design.data` when missing or lacking conversions.
+    geo_metadata: Optional `{location: geo_name}` mapping or DataFrame for
+      displaying geo names in legends, map tooltips, and takeaways.
+    map_config: Optional boundary configuration; `None` renders a setup callout
+      and legend without a map chart.
+    response_is_value: Treat conversions as monetary value.
+    report_view: View visibility (`'all_views'`, `'full_only'`, or
+      `'executive_only'`).
+
+  Returns:
+    `(card_spec, blocks)` ready for `formatter.create_card_html`.
+
+  Raises:
+    ValueError: If `result.results` is empty or `result.results` contains a
+      cell missing from `design.designs`.
+  """
+  if not result.results:
+    raise ValueError('result must contain non-empty results.')
+  design = result.analysis_config.design
+  for cell in sorted(result.results):
+    if cell not in design.designs:
+      raise ValueError(f'Unknown cell {cell!r}.')
+
+  exclusions = report_data.analysis_exclusions(result)
+  control_geos = {str(g) for g in design.control_geos}
+  assigned = set(control_geos)
+  for cell in design.designs.values():
+    assigned.update(str(g) for g in cell.treatment_geos)
+  design_excluded = {str(g) for g in design.excluded_geos}
+  extra_excluded = set(exclusions.excluded_geos) - design_excluded - assigned
+  if extra_excluded or design.excluded_dates:
+    effective_design = dataclasses.replace(
+        design,
+        excluded_geos=design_excluded | extra_excluded,
+        excluded_dates=set(),
+    )
+  else:
+    effective_design = design
+
+  pretest_data = report_data.analysis_pretest_data(result, data)
+  all_geos = assigned | design_excluded | extra_excluded
+  has_pretest_data = bool(
+      pretest_data is not None
+      and not pretest_data.empty
+      and pretest_data[api.LOCATION].astype(str).isin(all_geos).any()
+  )
+  splits = report_data.treatment_cell_splits(
+      effective_design, geo_metadata, data=pretest_data
+  )
+  text = report_text.AnalysisText(response_is_value=response_is_value)
+  takeaway = report_text.geo_map_takeaway(
+      [
+          (s.label, s.n_geos, s.share, s.largest_geo, s.largest_share)
+          for s in splits
+      ],
+      n_control=len(control_geos),
+      kpi=text.kpi,
+  )
+  methodology = (
+      effective_design.design_config.methodology
+      if effective_design.design_config is not None
+      else None
+  )
+  multi_cell = len(effective_design.designs) > 1
+  intro = formatter.CalloutSpec(
+      text.regions_split_intro(
+          methodology=methodology,
+          multi_cell=multi_cell,
+          has_map=map_config is not None,
+          has_pretest_data=has_pretest_data,
+      ),
+      tone='neutral',
+      report_view=report_view,
+  )
+  geo_blocks = summarizer_base.geo_assignment_blocks(
+      effective_design,
+      chart_id='geos-map',
+      framing=charts.Framing(
+          report_text.ANALYSIS_GEO_MAP_TITLE,
+          reading_guide=text.regions_split_guide(
+              methodology=methodology,
+              multi_cell=multi_cell,
+              has_pretest_data=has_pretest_data,
+          ),
+          takeaway=takeaway,
+      ),
+      geo_metadata=geo_metadata,
+      map_config=map_config,
+      data=pretest_data,
+      report_view=report_view,
+      response_is_value=response_is_value,
+      extra_warnings=(
+          report_text.outlier_dates_warning(
+              exclusions.outlier_dates,
+              excluded=exclusions.outlier_dates_excluded,
+          ),
+      ),
+      extra_infos=(
+          report_text.excluded_dates_note(exclusions.excluded_dates),
+      ),
+  )
+  return (
+      formatter.CardSpec(
+          id='geos',
+          title=report_text.REGIONS_SPLIT_TITLE,
+          report_view=report_view,
+      ),
+      (intro, *geo_blocks),
+  )
