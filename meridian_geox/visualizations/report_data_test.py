@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import copy
 import dataclasses
 import datetime
 import fractions
@@ -508,6 +509,82 @@ class SharedGeoAndSpendHelpersTest(parameterized.TestCase):
       missing = report_data.geo_split(invalid_design)
       self.assertIsNone(missing.treatment_share)
       self.assertIsNone(missing.cell_shares['Treatment 1 · ads paused'])
+
+    uppercase_coerced = pd.DataFrame({
+        'Date': [dates[0], dates[0], dates[0], dates[0], outlier],
+        'Location': ['501', '803', '602', '807', '501'],
+        'Conversions': pd.Series(
+            ['100.0', '250.0', 'bad', math.inf, '99999.0'], dtype=object
+        ),
+    })
+    coerced_split = report_data.geo_split(design, uppercase_coerced)
+    self.assertAlmostEqual(
+        cast(float, coerced_split.treatment_share), 100.0 / 350.0
+    )
+    self.assertAlmostEqual(
+        cast(float, coerced_split.cell_shares['Treatment 1 · ads paused']),
+        100.0 / 350.0,
+    )
+    self.assertAlmostEqual(
+        cast(float, coerced_split.cell_shares['Treatment 2 · spend increased']),
+        0.0,
+    )
+
+    negative_guard = pd.DataFrame({
+        'location': ['501', '803', '602', '807'],
+        'conversions': [150.0, 0.0, -50.0, 0.0],
+    })
+    guarded_split = report_data.geo_split(design, negative_guard)
+    self.assertAlmostEqual(cast(float, guarded_split.treatment_share), 1.0)
+    self.assertIsNone(guarded_split.cell_shares['Treatment 1 · ads paused'])
+    self.assertIsNone(
+        guarded_split.cell_shares['Treatment 2 · spend increased']
+    )
+
+    over_100_treatment = pd.DataFrame({
+        'location': ['501', '803', '602', '807'],
+        'conversions': [150.0, 0.0, 0.0, -50.0],
+    })
+    over_split = report_data.geo_split(design, over_100_treatment)
+    self.assertIsNone(over_split.treatment_share)
+    self.assertIsNone(over_split.cell_shares['Treatment 1 · ads paused'])
+
+  @parameterized.named_parameters(
+      ('zero', 0.0, 10.0, 0.0),
+      ('full', 10.0, 10.0, 1.0),
+      ('half', 5.0, 10.0, 0.5),
+      ('zero_total', 0.0, 0.0, None),
+      ('negative_total', 5.0, -10.0, None),
+      ('inf_total', 1.0, math.inf, None),
+      ('nan_total', 1.0, math.nan, None),
+      ('negative_part', -1.0, 10.0, None),
+      ('part_over_total', 11.0, 10.0, None),
+      ('nan_part', math.nan, 10.0, None),
+      ('inf_part', math.inf, 10.0, None),
+  )
+  def test_conversion_share(
+      self, part: float, total: float, expected: float | None
+  ):
+    self.assertEqual(report_data.conversion_share(part, total), expected)
+
+  def test_conversion_totals_by_geo_empty_and_exclusions(self):
+    self.assertEmpty(report_data.conversion_totals_by_geo(None))
+    self.assertEmpty(
+        report_data.conversion_totals_by_geo(
+            pd.DataFrame({'location': [], 'conversions': []})
+        )
+    )
+    df = pd.DataFrame({
+        'Date': ['2020-01-01', '2020-01-02'],
+        'Location': ['501', '501'],
+        'Conversions': ['12.5', '999.0'],
+    })
+    self.assertEqual(
+        report_data.conversion_totals_by_geo(
+            df, excluded_dates={pd.Timestamp('2020-01-02'), pd.NaT}
+        ),
+        {'501': 12.5},
+    )
 
   def test_spend_columns_discovery(self):
     single_cell_df = pd.DataFrame({'location': ['501'], 'spend': [10.0]})
@@ -3145,6 +3222,415 @@ class CumulativeSummaryTest(parameterized.TestCase):
       report_data.cumulative_efficiency_summary(
           self.metrics, self.window, target_cpic=0.0
       )
+
+
+class RegionsSplitAndAnalysisExclusionsTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.dates = pd.date_range('2020-01-01', periods=8)
+    self.base_design = report_test_utils.make_design(
+        ['501', '803', '602', '807'],
+        {'cell_1': ['501', '803'], 'cell_2': ['602']},
+    )
+
+  def _with_design(
+      self, result: api.AnalysisResult, **kwargs: Any
+  ) -> api.AnalysisResult:
+    return dataclasses.replace(
+        result,
+        analysis_config=dataclasses.replace(
+            result.analysis_config,
+            design=dataclasses.replace(result.analysis_config.design, **kwargs),
+        ),
+    )
+
+  def test_treatment_cell_splits_single_and_multicell(self):
+    d0 = self.dates[0]
+    single_data = pd.DataFrame({
+        'date': d0,
+        'location': ['501', '803', '602', '807'],
+        'conversions': [300.0, 300.0, 400.0, 1_000.0],
+    })
+    single_design = dataclasses.replace(
+        report_test_utils.make_design(
+            ['501', '803', '602'], {'cell_1': ['501', '803']}, data=single_data
+        ),
+        excluded_geos={'807'},
+    )
+    # Tie between '501' and '803' (300.0): 'Albany' beats 'Boston'.
+    self.assertEqual(
+        report_data.treatment_cell_splits(
+            single_design, {'501': 'Boston, MA', '803': 'Albany, NY'}
+        ),
+        (
+            report_data.TreatmentCellSplit(
+                'Treatment', 2, 0.3, 'Albany, NY', 0.5
+            ),
+        ),
+    )
+
+    multi_data = pd.DataFrame({
+        'Date': d0,
+        'Location': ['602', '501', '623', '803', '807'],
+        'Conversions': [200.0, 200.0, 100.0, 400.0, 100.0],
+    })
+    multi_design = dataclasses.replace(
+        report_test_utils.make_design(
+            ['602', '501', '623', '803'],
+            {'cell_2': ['623'], 'cell_1': ['602', '501']},
+            experiment_types={'cell_1': _GO_DARK, 'cell_2': _HEAVY_UP},
+            data=None,
+        ),
+        excluded_geos={'807'},
+    )
+    meta_df = pd.DataFrame(
+        {'location': ['803'], 'geo_name': ['Los Angeles, CA']}
+    )
+    orig_cols = list(multi_data.columns)
+    splits = report_data.treatment_cell_splits(
+        multi_design, geo_metadata=meta_df, data=multi_data
+    )
+    self.assertEqual(list(multi_data.columns), orig_cols)
+    # Unmapped equal conversions (200.0) break tie by ID ('501' < '602').
+    self.assertEqual(
+        splits,
+        (
+            report_data.TreatmentCellSplit(
+                'Treatment 1 · ads paused', 2, 0.4, '501', 0.5
+            ),
+            report_data.TreatmentCellSplit(
+                'Treatment 2 · spend increased', 1, 0.1, '623', 1.0
+            ),
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ('none_data', None, ()),
+      ('empty_df', {'location': [], 'conversions': []}, ()),
+      ('missing_conversions', {'location': ['501']}, ()),
+      ('missing_location', {'conversions': [10.0]}, ()),
+      (
+          'zero_and_non_finite',
+          {
+              'location': ['501', '803', '602', '807'],
+              'conversions': [0.0, math.nan, math.inf, -math.inf],
+          },
+          (),
+      ),
+      (
+          'all_dates_excluded',
+          {'date': ['2020-01-01'], 'location': ['501'], 'conversions': [9.0]},
+          ('2020-01-01',),
+      ),
+  )
+  def test_treatment_cell_splits_unavailable_shares(
+      self, raw_data: dict[str, Any] | None, excluded_dates: tuple[str, ...]
+  ):
+    design = dataclasses.replace(
+        self.base_design,
+        data=None if raw_data is None else pd.DataFrame(raw_data),
+        excluded_dates={pd.Timestamp(d) for d in excluded_dates},
+    )
+    split = report_data.TreatmentCellSplit
+    self.assertEqual(
+        report_data.treatment_cell_splits(design),
+        (
+            split('Treatment 1 · campaign on', 2, None, None, None),
+            split('Treatment 2 · campaign on', 1, None, '602', None),
+        ),
+    )
+    named = report_data.treatment_cell_splits(design, {'602': 'Chicago, IL'})
+    self.assertEqual(named[1].largest_geo, 'Chicago, IL')
+    self.assertIsNone(named[1].largest_share)
+
+  @parameterized.named_parameters(
+      (
+          'negative_and_nan_cell',
+          [-50.0, math.nan, 0.0, 200.0],
+          (None, None, None),
+          (0.0, '602', None),
+      ),
+      (
+          'string_object_conversions',
+          pd.Series(['100.0', 'inf', 'bad', '300.0'], dtype=object),
+          (0.25, '501', 1.0),
+          (0.0, '602', None),
+      ),
+      (
+          'negative_excluded_causes_cell_share_over_100',
+          [150.0, 0.0, 0.0, -50.0],
+          (None, '501', 1.0),
+          (0.0, '602', None),
+      ),
+      (
+          'negative_peer_causes_top_share_over_100',
+          [150.0, -50.0, 50.0, 50.0],
+          (0.5, None, None),
+          (0.25, '602', 1.0),
+      ),
+      (
+          'negative_control_makes_denominator_zero',
+          [60.0, 40.0, 50.0, -150.0],
+          (None, None, None),
+          (None, '602', None),
+      ),
+      (
+          'negative_single_geo_with_positive_denominator',
+          [100.0, 100.0, -10.0, 0.0],
+          (None, '501', 0.5),
+          (None, '602', None),
+      ),
+  )
+  def test_treatment_cell_splits_numeric_and_string_coercion(
+      self, conversions: Any, c1: Any, c2: Any
+  ):
+    frame = pd.DataFrame(
+        {'location': ['501', '803', '602', '807'], 'conversions': conversions}
+    )
+    splits = report_data.treatment_cell_splits(self.base_design, data=frame)
+    self.assertEqual(
+        (splits[0].share, splits[0].largest_geo, splits[0].largest_share), c1
+    )
+    self.assertEqual(
+        (splits[1].share, splits[1].largest_geo, splits[1].largest_share), c2
+    )
+
+  def test_treatment_cell_splits_excludes_dates_and_ignores_nat(self):
+    spike_data = pd.DataFrame({
+        'date': [self.dates[0]] * 4 + [self.dates[2]],
+        'location': ['501', '803', '602', '807', '501'],
+        'conversions': [40.0, 60.0, 100.0, 200.0, 99_999.0],
+    })
+    design = dataclasses.replace(
+        self.base_design,
+        excluded_dates=cast(set[pd.Timestamp], {self.dates[2], pd.NaT}),
+        data=spike_data,
+    )
+    splits = report_data.treatment_cell_splits(design)
+    self.assertEqual(
+        (splits[0].share, splits[0].largest_geo, splits[0].largest_share),
+        (0.25, '803', 0.6),
+    )
+
+  def _pretest_fixture(self) -> tuple[api.AnalysisResult, pd.DataFrame]:
+    geos = ['501', '803']
+    rows = [
+        {'Date': d, 'Location': g, 'Conversions': 100.0}
+        for d, g in itertools.product(self.dates, geos)
+    ]
+    rows.append({'Date': 'not-a-date', 'Location': '501', 'Conversions': 1.0})
+    design = dataclasses.replace(
+        report_test_utils.make_design(geos, {'cell_1': ['501']}),
+        excluded_dates={self.dates[0]},
+        data=pd.DataFrame(
+            {'date': self.dates[0], 'location': geos, 'conversions': 50.0}
+        ),
+    )
+    result = report_test_utils.make_analysis_result(
+        design,
+        test_start=self.dates[5],
+        analysis_end_date=self.dates[6],
+        excluded_dates={self.dates[1]},
+        outlier_dates={self.dates[2]},
+        exclude_outlier_dates=True,
+    )
+    return result, pd.DataFrame(rows)
+
+  def test_analysis_pretest_data_filters_window_washout_and_exclusions(self):
+    result, full_data = self._pretest_fixture()
+    washout_result = dataclasses.replace(
+        result,
+        analysis_config=dataclasses.replace(
+            result.analysis_config, pretest_end_date=self.dates[3]
+        ),
+    )
+    orig_cols = list(full_data.columns)
+    filtered = report_data.analysis_pretest_data(washout_result, full_data)
+    self.assertEqual(list(full_data.columns), orig_cols)
+    assert filtered is not None
+    # design.excluded_dates (dates[0]) is preserved when caller data is passed.
+    self.assertEqual(
+        set(pd.to_datetime(filtered['date'])), {self.dates[0], self.dates[3]}
+    )
+
+    no_washout = report_data.analysis_pretest_data(result, full_data)
+    assert no_washout is not None
+    self.assertEqual(
+        set(pd.to_datetime(no_washout['date'])),
+        {self.dates[0], self.dates[3], self.dates[4]},
+    )
+
+  @parameterized.named_parameters(
+      ('none_override', 'none', False, False, set()),
+      ('spend_only_override', 'spend', False, False, set()),
+      ('filtered_empty_no_fallback', 'test', True, False, set()),
+      ('none_design_config', 'none', True, True, {3}),
+      ('design_fallback_excludes_design_dates', 'none', False, True, {3}),
+      ('missing_source_returns_none', 'no_data', True, False, None),
+  )
+  def test_analysis_pretest_data_fallbacks(
+      self,
+      mode: str,
+      clean_design: bool,
+      drop_cfg: bool,
+      expected_days: set[int] | None,
+  ):
+    result, _ = self._pretest_fixture()
+    if clean_design:
+      if mode == 'no_data':
+        d_data = None
+      else:
+        d_data = pd.DataFrame({
+            'date': [self.dates[3]],
+            'location': ['501'],
+            'conversions': [50.0],
+        })
+      cfg = result.analysis_config.design.design_config
+      result = self._with_design(
+          result,
+          excluded_dates=set(),
+          design_config=None if drop_cfg else cfg,
+          data=d_data,
+      )
+    elif drop_cfg:
+      d_data = pd.DataFrame({
+          'date': [self.dates[0], self.dates[3]],
+          'location': ['501', '501'],
+          'conversions': [50.0, 50.0],
+      })
+      result = self._with_design(result, data=d_data)
+    overrides = {
+        'none': None,
+        'no_data': None,
+        'spend': pd.DataFrame(
+            {'date': [self.dates[0]], 'location': ['501'], 'spend': [10.0]}
+        ),
+        'test': pd.DataFrame({
+            'date': [self.dates[5]],
+            'location': ['501'],
+            'conversions': [100.0],
+        }),
+    }
+    out = report_data.analysis_pretest_data(result, overrides[mode])
+    if expected_days is None:
+      self.assertIsNone(out)
+    else:
+      assert out is not None
+      expected = {self.dates[i] for i in expected_days}
+      self.assertEqual(set(pd.to_datetime(out['date'])), expected)
+
+  def test_analysis_pretest_data_nat_date_free_and_unexcluded_outliers(self):
+    result, full_data = self._pretest_fixture()
+    cfg = copy.copy(result.analysis_config)
+    object.__setattr__(cfg, 'pretest_end_date', pd.NaT)
+    nat_out = report_data.analysis_pretest_data(
+        dataclasses.replace(result, analysis_config=cfg), full_data
+    )
+    assert nat_out is not None
+    self.assertEqual(
+        set(pd.to_datetime(nat_out['date'])),
+        {self.dates[0], self.dates[3], self.dates[4]},
+    )
+
+    date_free = pd.DataFrame(
+        {'Location': ['501', '803'], 'Conversions': [12.0, 34.0]}
+    )
+    df_out = report_data.analysis_pretest_data(result, date_free)
+    assert df_out is not None
+    self.assertEqual(list(df_out.columns), ['location', 'conversions'])
+    self.assertLen(df_out, 2)
+
+    kept_res = report_test_utils.make_analysis_result(
+        self._with_design(result, excluded_dates=set()).analysis_config.design,
+        test_start=self.dates[5],
+        analysis_end_date=self.dates[6],
+        excluded_dates={self.dates[1]},
+        outlier_dates={self.dates[2]},
+        exclude_outlier_dates=False,
+    )
+    kept_out = report_data.analysis_pretest_data(kept_res, full_data)
+    assert kept_out is not None
+    kept_dates = set(pd.to_datetime(kept_out['date']))
+    self.assertIn(self.dates[2], kept_dates)
+    self.assertNotIn(self.dates[1], kept_dates)
+
+  @parameterized.named_parameters(
+      ('empty', False, (), (), (), True, (), (), (), False),
+      (
+          'combines_and_ignores_design_dates',
+          True,
+          ('807', '623'),
+          (pd.Timestamp('2020-01-05'), datetime.date(2020, 1, 5), '2020-01-03'),
+          ('2020-01-10', pd.Timestamp('2020-01-05')),
+          True,
+          ('623', '807'),
+          (3, 5, 10),
+          (5, 10),
+          True,
+      ),
+      (
+          'outliers_flagged_only',
+          True,
+          (),
+          ('2020-01-03',),
+          ('2020-01-10',),
+          False,
+          ('807',),
+          (3,),
+          (10,),
+          False,
+      ),
+  )
+  def test_analysis_exclusions(
+      self,
+      with_design: bool,
+      excluded_geos: tuple[str, ...],
+      excluded_dates: tuple[Any, ...],
+      outlier_dates: tuple[Any, ...],
+      exclude_outliers: bool,
+      expected_geos: tuple[str, ...],
+      expected_excluded_days: tuple[int, ...],
+      expected_outlier_days: tuple[int, ...],
+      expected_outliers_excluded: bool,
+  ):
+    design = report_test_utils.make_design(
+        ['501', '803', '602'], {'cell_1': ['501']}
+    )
+    if with_design:
+      design = dataclasses.replace(
+          design,
+          excluded_geos={'807'},
+          excluded_dates={pd.Timestamp('2020-01-01')},
+          quality_check_result=api.QualityCheckResult(
+              api.QualityCheckConfig(),
+              pd.DataFrame(),
+              outlier_dates={pd.Timestamp('2020-01-02')},
+          ),
+      )
+    result = report_test_utils.make_analysis_result(
+        design,
+        excluded_geos=excluded_geos,
+        excluded_dates=excluded_dates or None,
+        outlier_dates=outlier_dates or None,
+        exclude_outlier_dates=exclude_outliers,
+    )
+    if with_design:
+      result = dataclasses.replace(
+          result,
+          excluded_dates=cast(
+              set[pd.Timestamp], {*result.excluded_dates, pd.NaT}
+          ),
+      )
+    self.assertEqual(
+        report_data.analysis_exclusions(result),
+        report_data.AnalysisExclusions(
+            expected_geos,
+            tuple(datetime.date(2020, 1, d) for d in expected_excluded_days),
+            tuple(datetime.date(2020, 1, d) for d in expected_outlier_days),
+            expected_outliers_excluded,
+        ),
+    )
 
 
 if __name__ == '__main__':

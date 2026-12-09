@@ -18,11 +18,11 @@ These helpers build small but realistic `DesignSet` and `AnalysisResult`
 objects without running the (slow) design and analysis pipelines.
 """
 
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 import dataclasses
 import datetime
 import json
-from typing import cast
+from typing import Any, cast
 
 import jax.numpy as jnp
 from meridian_geox import api
@@ -354,6 +354,10 @@ def make_analysis_result(
     test_start: pd.Timestamp | None = None,
     analysis_end_date: pd.Timestamp | None = None,
     alpha: float | None = None,
+    excluded_geos: Collection[str] | None = None,
+    excluded_dates: Collection[Any] | None = None,
+    outlier_dates: Collection[Any] | None = None,
+    exclude_outlier_dates: bool = True,
 ) -> api.AnalysisResult:
   """Returns an `AnalysisResult` with a constant per-period effect per cell."""
   design_config = design.design_config
@@ -377,10 +381,12 @@ def make_analysis_result(
   end_date = (
       test_dates[-1] if analysis_end_date is None else analysis_end_date
   )
+  config_excluded_dates = {pd.Timestamp(d) for d in (excluded_dates or ())}
   config = api.AnalysisConfig(
       design=design,
       analysis_start_date=test_start,
       analysis_end_date=end_date,
+      excluded_dates=config_excluded_dates,
       alpha=design_config.alpha if alpha is None else alpha,
   )
   all_dates = pre_dates.append(test_dates)
@@ -482,7 +488,26 @@ def make_analysis_result(
         icpd=icpd_estimate,
         cumulative_icpd=cumulative_icpd,
     )
-  return api.AnalysisResult(results=results, analysis_config=config)
+  result_excluded_dates = set(config_excluded_dates)
+  quality_check_result = None
+  if outlier_dates is not None:
+    outlier_ts = {pd.Timestamp(d) for d in outlier_dates}
+    quality_check_result = api.QualityCheckResult(
+        quality_check_config=api.QualityCheckConfig(
+            exclude_outlier_dates=exclude_outlier_dates
+        ),
+        quality_metrics=pd.DataFrame(),
+        outlier_dates=outlier_ts,
+    )
+    if exclude_outlier_dates:
+      result_excluded_dates.update(outlier_ts)
+  return api.AnalysisResult(
+      results=results,
+      analysis_config=config,
+      excluded_geos=set(excluded_geos or ()),
+      excluded_dates=result_excluded_dates,
+      quality_check_result=quality_check_result,
+  )
 
 
 def make_analysis_data(

@@ -511,23 +511,35 @@ class GeoSplit:
   cell_shares: Mapping[str, float | None]
 
 
+def conversion_totals_by_geo(
+    data: pd.DataFrame | None,
+    excluded_dates: Collection[Any] = (),
+) -> Mapping[str, float]:
+  """Returns finite total conversions per location after excluding dates."""
+  if data is None:
+    return {}
+  frame = _lower_columns(data)
+  if api.LOCATION not in frame.columns or api.CONVERSIONS not in frame.columns:
+    return {}
+  cleaned_dates = [d for d in excluded_dates if not pd.isna(d)]
+  frame = _filter_excluded_dates(frame, cleaned_dates)
+  conversions = pd.to_numeric(frame[api.CONVERSIONS], errors='coerce')
+  conversions = conversions.where(np.isfinite(conversions), 0.0)
+  grouped = conversions.groupby(frame[api.LOCATION].astype(str)).sum()
+  return {str(loc): float(val) for loc, val in grouped.items()}
+
+
+def conversion_share(part: float, total: float) -> float | None:
+  """Returns `part / total` when finite in `[0, 1]`, or `None` otherwise."""
+  if math.isfinite(total) and total > 0.0 and 0.0 <= part <= total:
+    return part / total
+  return None
+
+
 def geo_split(design: api.Design, data: pd.DataFrame | None = None) -> GeoSplit:
   """Computes group geo counts and conversion shares for a design."""
   source = data if data is not None else design.data
-  totals: dict[str, float] = {}
-  if (
-      source is not None
-      and api.LOCATION in source.columns
-      and api.CONVERSIONS in source.columns
-  ):
-    frame = _filter_excluded_dates(source, design.excluded_dates)
-    grouped = frame.groupby(frame[api.LOCATION].astype(str))[
-        api.CONVERSIONS
-    ].sum()
-    totals = {
-        str(location): float(conversions)
-        for location, conversions in grouped.items()
-    }
+  totals = conversion_totals_by_geo(source, design.excluded_dates)
 
   treatment_geos: set[str] = set()
   cell_counts: list[tuple[str, int]] = []
@@ -536,28 +548,97 @@ def geo_split(design: api.Design, data: pd.DataFrame | None = None) -> GeoSplit:
     geos = {str(geo) for geo in design.designs[cell].treatment_geos}
     treatment_geos.update(geos)
     cell_counts.append((label, len(geos)))
-    cell_conversions[label] = sum(totals.get(geo, 0.0) for geo in geos)
+    cell_conversions[label] = math.fsum(totals.get(geo, 0.0) for geo in geos)
 
   control_geos = {str(geo) for geo in design.control_geos}
   excluded_geos = {str(geo) for geo in design.excluded_geos}
   all_design_geos = treatment_geos | control_geos | excluded_geos
-  total_conversions = sum(totals.get(geo, 0.0) for geo in all_design_geos)
-  denominator = total_conversions if total_conversions > 0 else None
+  total_conversions = math.fsum(
+      totals.get(geo, 0.0) for geo in all_design_geos
+  )
+  treatment_conversions = math.fsum(
+      totals.get(geo, 0.0) for geo in treatment_geos
+  )
   return GeoSplit(
       n_treatment=len(treatment_geos),
       n_control=len(control_geos),
       n_excluded=len(excluded_geos),
-      treatment_share=(
-          sum(totals.get(geo, 0.0) for geo in treatment_geos) / denominator
-          if denominator is not None
-          else None
+      treatment_share=conversion_share(
+          treatment_conversions, total_conversions
       ),
       cell_counts=tuple(cell_counts),
       cell_shares=types.MappingProxyType({
-          label: conversions / denominator if denominator is not None else None
+          label: conversion_share(conversions, total_conversions)
           for label, conversions in cell_conversions.items()
       }),
   )
+
+
+@dataclasses.dataclass(frozen=True)
+class TreatmentCellSplit:
+  """Conversion share and largest geo summary for one treatment cell."""
+
+  label: str
+  n_geos: int
+  share: float | None
+  largest_geo: str | None
+  largest_share: float | None
+
+
+def treatment_cell_splits(
+    design: api.Design,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+    *,
+    data: pd.DataFrame | None = None,
+) -> tuple[TreatmentCellSplit, ...]:
+  """Summarizes geo count, conversion share, and top geo per treatment cell."""
+  names = normalize_geo_metadata(geo_metadata)
+  source = data if data is not None else design.data
+  totals = conversion_totals_by_geo(source, design.excluded_dates)
+  labels = group_labels(design)
+  cell_locs = {
+      cell: {str(geo) for geo in design.designs[cell].treatment_geos}
+      for cell in labels
+  }
+  all_geos = (
+      {str(geo) for geo in design.control_geos}
+      | {str(geo) for geo in design.excluded_geos}
+      | set().union(*cell_locs.values())
+  )
+  denominator = math.fsum(totals.get(geo, 0.0) for geo in all_geos)
+
+  splits: list[TreatmentCellSplit] = []
+  for cell, label in labels.items():
+    locs = cell_locs[cell]
+    cell_total = math.fsum(totals.get(loc, 0.0) for loc in locs)
+    share = conversion_share(cell_total, denominator)
+    largest_geo: str | None = None
+    largest_share: float | None = None
+    if len(locs) == 1:
+      only_loc = next(iter(locs))
+      largest_geo = names.get(only_loc, only_loc)
+      if denominator > 0.0:
+        largest_share = conversion_share(cell_total, cell_total)
+    elif denominator > 0.0 and cell_total > 0.0:
+      top_loc = min(
+          locs,
+          key=lambda loc: (-totals.get(loc, 0.0), names.get(loc, loc)),
+      )
+      top_total = totals.get(top_loc, 0.0)
+      candidate_share = conversion_share(top_total, cell_total)
+      if candidate_share is not None:
+        largest_geo = names.get(top_loc, top_loc)
+        largest_share = candidate_share
+    splits.append(
+        TreatmentCellSplit(
+            label=label,
+            n_geos=len(locs),
+            share=share,
+            largest_geo=largest_geo,
+            largest_share=largest_share,
+        )
+    )
+  return tuple(splits)
 
 
 def spend_columns(
@@ -2532,4 +2613,84 @@ def cumulative_efficiency_summary(
       final_icpd=final_icpd,
       target_icpd=target_icpd,
       meets_target=meets_target,
+  )
+
+
+def analysis_pretest_data(
+    result: api.AnalysisResult,
+    data: pd.DataFrame | None = None,
+) -> pd.DataFrame | None:
+  """Returns pretest conversion rows honoring washout and exclusions."""
+  config = result.analysis_config
+  design = config.design
+  source: pd.DataFrame | None = None
+  from_design_data = False
+  for candidate, is_design_data in ((data, False), (design.data, True)):
+    if candidate is not None:
+      lowered = _lower_columns(candidate)
+      if {api.LOCATION, api.CONVERSIONS}.issubset(lowered.columns):
+        source = lowered
+        from_design_data = is_design_data
+        break
+  if source is None:
+    return None
+  if api.DATE in source.columns:
+    dates = pd.to_datetime(source[api.DATE], errors='coerce')
+    if not pd.isna(config.pretest_end_date):
+      keep = dates <= pd.Timestamp(config.pretest_end_date)
+    else:
+      keep = dates < pd.Timestamp(config.analysis_start_date)
+    raw_excluded = (
+        (*result.excluded_dates, *config.excluded_dates, *design.excluded_dates)
+        if from_design_data
+        else (*result.excluded_dates, *config.excluded_dates)
+    )
+    excluded = [d for d in raw_excluded if not pd.isna(d)]
+    if excluded:
+      keep &= ~dates.isin(pd.to_datetime(excluded))
+    source = source[keep]
+  return source
+
+
+def _normalized_dates(dates: Iterable[Any]) -> tuple[datetime.date, ...]:
+  """Returns sorted unique `datetime.date` values, skipping `NaT`."""
+  parsed = (pd.Timestamp(d) for d in dates if not pd.isna(d))
+  return tuple(sorted({ts.date() for ts in parsed if not pd.isna(ts)}))
+
+
+@dataclasses.dataclass(frozen=True)
+class AnalysisExclusions:
+  """Geos and dates excluded or flagged in an `AnalysisResult`."""
+
+  excluded_geos: tuple[str, ...] = ()
+  excluded_dates: tuple[datetime.date, ...] = ()
+  outlier_dates: tuple[datetime.date, ...] = ()
+  outlier_dates_excluded: bool = False
+
+
+def analysis_exclusions(result: api.AnalysisResult) -> AnalysisExclusions:
+  """Returns deduplicated sorted excluded geos, dates, and outlier dates."""
+  design = result.analysis_config.design
+  excluded_geos = tuple(
+      sorted(
+          {str(geo) for geo in design.excluded_geos}
+          | {str(geo) for geo in result.excluded_geos}
+      )
+  )
+  excluded_dates = _normalized_dates(
+      (*result.excluded_dates, *result.analysis_config.excluded_dates)
+  )
+  quality_result = result.quality_check_result
+  outlier_dates = _normalized_dates(
+      quality_result.outlier_dates if quality_result is not None else ()
+  )
+  outlier_dates_excluded = bool(
+      quality_result is not None
+      and quality_result.quality_check_config.exclude_outlier_dates
+  )
+  return AnalysisExclusions(
+      excluded_geos=excluded_geos,
+      excluded_dates=excluded_dates,
+      outlier_dates=outlier_dates,
+      outlier_dates_excluded=outlier_dates_excluded,
   )
