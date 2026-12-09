@@ -21,6 +21,7 @@ objects without running the (slow) design and analysis pipelines.
 from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
+import json
 from typing import cast
 
 import jax.numpy as jnp
@@ -53,6 +54,35 @@ def locations(n_geos: int) -> list[str]:
   if not 0 < n_geos <= len(DMA_CODES):
     raise ValueError(f'n_geos must be in [1, {len(DMA_CODES)}], got {n_geos}.')
   return [str(200000 + int(code)) for code in DMA_CODES[:n_geos]]
+
+
+def boundary_table(geos: Sequence[str]) -> pd.DataFrame:
+  """Returns a boundary table with a 1° square per geo over the US.
+
+  Squares go in rows of 10 from 120°W, 30°N, with clockwise rings as
+  Vega-Lite expects, and geos are named `Geo <location>`.
+
+  Args:
+    geos: Locations of the geos.
+  """
+  rows = []
+  for i, geo in enumerate(geos):
+    lon, lat = -120.0 + 2.0 * (i % 10), 30.0 + 2.0 * (i // 10)
+    ring = [
+        [lon, lat],
+        [lon, lat + 1.0],
+        [lon + 1.0, lat + 1.0],
+        [lon + 1.0, lat],
+        [lon, lat],
+    ]
+    rows.append({
+        'location': geo,
+        'geo_name': f'Geo {geo}',
+        'geometry_geojson': json.dumps(
+            {'type': 'Polygon', 'coordinates': [ring]}
+        ),
+    })
+  return pd.DataFrame(rows)
 
 
 def make_data(
