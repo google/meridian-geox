@@ -14,7 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
-{% from "macros.html.jinja" import scope %}
+{% from "macros.html.jinja" import scope, render_button %}
 {% set icons = {'pass': '✓', 'warn': '⚠', 'fail': '✗', 'info': 'ℹ'} %}
 <div {{ scope(report_view, candidate) }}>
   {% if title|default %}<h3>{{ title }}</h3>{% endif %}
@@ -26,6 +26,6 @@ limitations under the License.
   </ul>
   {% endif %}
   {% for item in paragraphs|default([]) %}
-  <p{% if css_class|default %} class="{{ css_class }}"{% endif %}>{% if item.label|default %}<strong>{{ item.label }}</strong>: {% endif %}{{ item.text }}</p>
+  <p{% if css_class|default %} class="{{ css_class }}"{% endif %}>{% if item.label|default %}<strong>{{ item.label }}</strong>: {% endif %}{{ item.text }}{% for button in item.buttons|default([], true) %} {{ render_button(button, 'geox-button-inline') }}{% endfor %}</p>
   {% endfor %}
 </div>

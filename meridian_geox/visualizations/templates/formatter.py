@@ -392,16 +392,21 @@ class ParagraphSpec:
   Attributes:
     text: Paragraph body text.
     label: Optional bold label prefix rendered before the paragraph text.
+    buttons: Optional inline action buttons rendered after the paragraph text.
   """
 
   text: str
   label: str | None = None
+  buttons: Sequence['Button'] = ()
 
   def __post_init__(self):
     if not isinstance(self.text, str):
       raise ValueError(
           f'Paragraph text must be a string, got {type(self.text).__name__}.'
       )
+    object.__setattr__(
+        self, 'buttons', _typed_tuple(self.buttons, Button, 'Paragraph buttons')
+    )
 
 
 def _as_check_spec(item: Any) -> CheckSpec:
@@ -415,9 +420,11 @@ def _as_check_spec(item: Any) -> CheckSpec:
 
 def _as_paragraph_spec(item: Any) -> ParagraphSpec:
   """Normalizes a `ParagraphSpec`, mapping, or object to `ParagraphSpec`."""
+  buttons = _field_value(item, 'buttons')
   return ParagraphSpec(
       text=_field_value(item, 'text'),
       label=_field_value(item, 'label'),
+      buttons=() if buttons is None else buttons,
   )
 
 
@@ -430,7 +437,7 @@ class SectionSpec(_Scoped):
     checks: Checklist entries (`CheckSpec`, mapping with `status`/`text` and
       optional `detail`, or object with matching attributes).
     paragraphs: Paragraph entries (`ParagraphSpec`, mapping with `text` and
-      optional `label`, or object with matching attributes).
+      optional `label`/`buttons`, or object with matching attributes).
     css_class: Optional CSS class applied to rendered paragraphs.
   """
 

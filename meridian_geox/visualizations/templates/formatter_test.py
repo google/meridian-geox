@@ -1480,6 +1480,42 @@ class TextAndSectionTest(absltest.TestCase):
           checks={'status': 'pass', 'text': 'Single'}  # type: ignore[arg-type]
       )
 
+  def test_section_paragraph_buttons_render_and_validate(self):
+    html = _render([
+        formatter.SectionSpec(
+            title='Next steps',
+            paragraphs=[
+                formatter.ParagraphSpec(
+                    '1. Save ID:',
+                    buttons=[
+                        formatter.Button(
+                            'Copy design ID', 'd-<1>', action='copy'
+                        ),
+                        formatter.Button('Download CSV', 'a,b', 'out.csv'),
+                    ],
+                )
+            ],
+        )
+    ])
+    self.assertIn(
+        '<p>1. Save ID: <button type="button" class="geox-button'
+        ' geox-button-inline" data-copy-text="d-&lt;1&gt;"'
+        ' aria-live="polite">Copy design ID</button>',
+        html,
+    )
+    self.assertIn('download="out.csv">Download CSV</a>', html)
+    none_buttons = _render([
+        formatter.CustomBlockSpec(
+            'section.html.jinja',
+            {'paragraphs': [{'text': 'Plain', 'buttons': None}]},
+        )
+    ])
+    self.assertIn('<p>Plain</p>', none_buttons)
+    with self.assertRaisesRegex(TypeError, 'Paragraph buttons'):
+      formatter.SectionSpec(
+          paragraphs=[{'text': '1.', 'buttons': ['not a button']}]
+      )
+
 
 if __name__ == '__main__':
   absltest.main()
