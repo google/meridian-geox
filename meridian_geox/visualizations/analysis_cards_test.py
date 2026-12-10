@@ -14,9 +14,14 @@
 
 """Tests for GeoX analysis HTML card builders."""
 
+from collections.abc import Sequence
+import csv
 import dataclasses
 import datetime
+import itertools
 import json
+import math
+import re
 from typing import Any
 
 from absl.testing import absltest
@@ -24,7 +29,9 @@ from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import analysis_cards
 from meridian_geox.visualizations import maps
+from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+from meridian_geox.visualizations import report_text
 from meridian_geox.visualizations import summarizer_base
 from meridian_geox.visualizations.templates import formatter
 import pandas as pd
@@ -1426,6 +1433,397 @@ class RegionsSplitCardTest(parameterized.TestCase):
           dataclasses.replace(
               result, results={'cell_9': result.results['cell_1']}
           )
+      )
+
+
+_ICPD = report_text.AnalysisText().words.icpd_metric
+_GO_DARK_HEAVY_UP = {
+    'cell_1': api.ExperimentType.GO_DARK,
+    'cell_2': api.ExperimentType.HEAVY_UP,
+}
+
+
+def _stats(blocks: Sequence[formatter.Spec]) -> list[formatter.StatsSpec]:
+  """Tiles of all stats sections in `blocks`, in order."""
+  sections = [b for b in blocks if isinstance(b, formatter.StatsSectionSpec)]
+  return list(itertools.chain.from_iterable(b.stats for b in sections))
+
+
+def _analysis_result(design: api.Design, **kwargs: Any) -> api.AnalysisResult:
+  """A result whose iCPD is 0.5 per unit of spend, signed like the lift."""
+  lift = kwargs.get('lift', 1_000.0)
+  kwargs.setdefault('icpd', math.copysign(0.5, lift) if lift else None)
+  return report_test_utils.make_analysis_result(design, **kwargs)
+
+
+class ExecutiveSummaryCardTest(absltest.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    geos = report_test_utils.locations(10)
+    self.design = report_test_utils.make_design(geos, {'cell_1': geos[:3]})
+
+  def _executive(
+      self, result, data=None, response_is_value=False
+  ) -> tuple[str, str]:
+    """Text of the rendered Executive summary card (tags removed) and page."""
+    design = result.analysis_config.design
+    goals = report_data.default_goals(design, report_data.DesignGoals())
+    text = report_text.AnalysisText(
+        response_is_value, '$', target_cpic=goals.target_cpic,
+        period_unit=(
+            'week' if report_data.analysis_window(result).is_weekly else 'day'
+        ),
+    )
+    card = analysis_cards.executive_summary_card(
+        result,
+        report_data.cell_readouts(result, data, None, response_is_value),
+        text=text,
+    )
+    html = summarizer_base.BaseSummarizer()._render_html(
+        title='GeoX experiment analysis', subtitle='', chips=[], cards=[card]
+    )
+    start = html.index('<card id="executive"')
+    end = html.find('<card ', start + 1)
+    card_html = html[start:end if end > 0 else None]
+    return ' '.join(re.sub(r'<[^>]+>', ' ', card_html).split()), html
+
+  def test_executive_complete(self):
+    text, html = self._executive(
+        _analysis_result(self.design),
+        data=report_test_utils.make_analysis_data(self.design),
+    )
+    for expected in (
+        ('Test objective: Measure incremental conversions from a 30-day'
+         ' holdback test (Mar 31 – Apr 29, 2020 + 7-day cooldown) across 3'
+         ' treatment and 7 control regions.'),
+        ('Your Holdback campaign drove ~1.0k incremental conversions, at $2.00'
+         ' incremental CPA'),
+        ('Suggested next step: Incremental CPA ($2.00) is above your $1.00'
+         ' target. Use these findings and confidence intervals to inform'
+         ' future budget decisions and MMM calibration. Learn more'),
+        ('Did it drive extra conversions? YES A statistically significant lift'
+         ' in conversions.'),
+        'Extra conversions 1.0k 90% CI: 600 – 1.4k over 37 analysed days',
+        'Lift 3.3% 90% CI: 2.0% – 4.7% vs. expected without the change',
+        ('Cost per extra conversion $2.00 90% CI: $1.43 – $3.33 above your'
+         ' $1.00 target'),
+        'Campaign spend (implied) $2.0k implied by the estimates, no interval',
+        'iCPA = campaign spend ÷ extra conversions.',
+        ('ℹ Observed spend during the test ℹ Treatment daily spend rose +50%'
+         ' vs. pretest while control stayed flat. Observed from input spend'
+         ' data; verify against your original test plan.'),
+        ('Estimates (90% CI in brackets) Show confidence intervals and'
+         ' p-values'),
+        'Key metrics first. Download CSV',
+        'Metric Estimate p-value',
+        'Lift 3.33% [2.00%, 4.67%] 0.010',
+        f'{_ICPD} 0.5 [0.3, 0.7] 0.010',
+        ('Includes ~811 extra conversions during the 30-day test (90% CI: 451'
+         ' – 1.2k) and ~189 delayed conversions captured in the 7-day'
+         ' cooldown'),
+    ):
+      self.assertIn(expected, text)
+    self.assertIn('How many extra conversions did the campaign drive?', html)
+    self.assertEqual(html.count('<stats-section'), 2)  # v3: 3 + 2 tiles.
+    # style.css colours card 1 by these tones (YES: banner and verdict tile;
+    # the iCPA above the target: its detail line).
+    self.assertIn('geox-callout geox-tone-success', html)
+    self.assertIn('<stats class="geox-tone-success">', html)
+    self.assertIn('<stats-detail class="geox-detail-tone-error">', html)
+    # Bold 'iCPA' (the callout title) and the unverified note as a detail.
+    self.assertIn('<div class="geox-callout-title">iCPA</div>', html)
+    self.assertIn('<p class="geox-detail">Observed from input spend data', html)
+
+  def test_executive_icpd_edge_cases(self):
+    result = _analysis_result(self.design)
+    text, _ = self._executive(report_test_utils.with_degenerate_icpd(result))
+    self.assertIn(f'{_ICPD} — not estimable 0.500', text)
+    icpd = api.Estimate(0.5, 0.3, math.inf, 0.1, 0.01)  # One-sided test.
+    text, _ = self._executive(dataclasses.replace(result, results={
+        c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
+    }))
+    self.assertIn(f'{_ICPD} 0.5 [0.3, ∞] 0.010', text)
+    self.assertIn('Cost per extra conversion $2.00 90% CI: $0.00 – $3.33', text)
+
+  def test_executive_needs_review(self):
+    text, _ = self._executive(_analysis_result(
+        self.design, lift=-1_000, half_width=100
+    ))
+    self.assertIn(
+        'Needs review · your Holdback campaign showed a statistically'
+        ' significant decrease of ~1.0k conversions', text
+    )
+    self.assertIn('NEEDS REVIEW A statistically significant decrease', text)
+
+  def test_executive_too_early(self):
+    text, _ = self._executive(
+        _analysis_result(self.design, observed_days=14)
+    )
+    for expected in (
+        '(Mar 31 – Apr 29, 2020; interim readout, day 14 of 30)',
+        ('Too early to call · ~1.0k estimated incremental conversions so far,'
+         ' at $2.00 incremental CPA'),
+        ('Suggested next step: Wait until the planned test end (2020-04-29)'
+         ' and re-run analyze() before making budget decisions or calibrating'
+         ' your MMM. Results cover 14 of 30 planned test days and may change.'),
+        'TOO EARLY Day 14 of 30: a significant lift so far.',
+        ('The analysis window covers 14 of the 30 planned test days. Re-run'
+         ' analyze() with analysis_end_date on or after 2020-04-29 for the'
+         ' full result.'),
+    ):
+      self.assertIn(expected, text)
+
+  def test_executive_no_lift(self):
+    text, _ = self._executive(_analysis_result(
+        self.design, lift=100, half_width=400
+    ))
+    for expected in (
+        ('No statistically significant incremental conversions detected for'
+         ' your Holdback campaign'),
+        ('The estimated effect is not statistically significant, so the data'
+         ' are consistent with no effect. Lifts larger than about 1.7% are'
+         ' unlikely (the top of the 90% CI); smaller effects cannot be ruled'
+         ' out. Suggested next step: Use this bound to inform future budget'
+         ' decisions, or plan a larger spend change, longer test, or more'
+         ' treatment regions to detect smaller effects.'),
+        'NO No statistically significant effect.',
+        '90% CI: -300 – 500 not statistically significant',
+        'Cost per extra conversion — needs a significant lift',
+        'No spend data was passed',
+    ):
+      self.assertIn(expected, text)
+
+  def test_executive_multicell(self):
+    geos = report_test_utils.locations(10)
+    design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:2], 'cell_2': geos[2:4]}, _GO_DARK_HEAVY_UP,
+        target_budget=None,
+    )
+    result = _analysis_result(design)
+    text, html = self._executive(
+        result, data=report_test_utils.make_analysis_data(design)
+    )
+    for expected in (
+        'from a 30-day 2-cell geo test',
+        ('Treatment 1 ads drove ~1.0k incremental conversions, $2.00 iCPA;'
+         ' Treatment 2 drove ~1.0k incremental conversions, $2.00 iCPA'),
+        ('Suggested next step: Compare each cell’s incremental efficiency'
+         ' against your targets'),
+        'Treatment 1: extra conversions? YES',
+        ('Treatment 1: Lift 3.3% 90% CI: 2.0% – 4.7% share of treatment-geo'
+         ' conversions driven by ads'),
+        ('Treatment 2: Lift 3.3% 90% CI: 2.0% – 4.7% vs. expected without the'
+         ' change'),
+        ('✓ Treatment 1: Treatment daily spend fell 100% vs. pretest while'
+         ' control stayed flat (planned 100% reduction).'),
+        ('✓ Treatment 2: Treatment daily spend changed +100% vs. pretest'
+         ' while control stayed flat (planned +100%).'),
+        'Cell Metric Estimate p-value',
+    ):
+      self.assertIn(expected, text)
+    self.assertRegex(html, r'campaign drive\? (—|\\u2014) Treatment 2')
+    self.assertEqual(html.count('<stats-section'), 4)
+    issue_geo = sorted(design.designs['cell_1'].treatment_geos)[0]
+    text, html = self._executive(result, report_test_utils.make_analysis_data(
+        design, spend_issue_geo=issue_geo
+    ))
+    # A YES with a spend anomaly gets the amber (warning) banner.
+    self.assertIn('geox-callout geox-tone-warning', html)
+    for expected in (
+        ('MMM calibration. ⚠ Observed spend anomaly in Treatment 1; review'
+         ' &#34;Observed spend during the test&#34; below before acting on'
+         ' this.'),
+        ('YES A statistically significant lift in conversions. ⚠ Observed'
+         ' spend anomaly (see below).'),
+        '⚠ Observed spend during the test',
+        '⚠ Treatment 1: Treatment daily spend fell',
+        f'overall, but some treatment geos kept spending. ⚠ 1 treatment geo'
+        f' kept spending: {issue_geo}.',
+    ):
+      self.assertIn(expected, text)
+
+  def test_executive_value(self):
+    result = _analysis_result(self.design)
+    text, _ = self._executive(result, response_is_value=True)
+    for expected in (
+        'Measure incremental conversion value',
+        ('Your Holdback campaign drove ~$1.0k incremental conversion value, at'
+         ' 0.50 incremental ROAS'),
+        'Return per unit of spend 0.50',
+        'iROAS = incremental conversion value ÷ campaign spend.',
+    ):
+      self.assertIn(expected, text)
+
+    self.assertIn('Incremental conversion value $1,000 [$600, $1,400]', text)
+    self.assertEqual(text.count('iROAS (incremental'), 1)  # No iCPD row.
+    self.assertIn('Conversion value in treatment geos', _)
+
+  def test_estimates_table_csv_and_target(self):
+    result = _analysis_result(self.design)
+    bau = api.DescriptiveMetrics(estimated_bau_spend=5_000.0)
+    result = dataclasses.replace(result, results={
+        cell: dataclasses.replace(metrics, descriptive_metrics=bau)
+        for cell, metrics in result.results.items()
+    })
+    (r,) = readouts = report_data.cell_readouts(result)
+    text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.5)
+    _, blocks = analysis_cards.executive_summary_card(
+        result, readouts, text=text
+    )
+    (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+    (buttons,) = [b for b in blocks if isinstance(b, formatter.ButtonsSpec)]
+    self.assertEqual((table.report_view, buttons.report_view),
+                     ('full_only', 'full_only'))
+    fmt = report_text.format_number
+    self.assertEqual([list(row) for row in table.row_values], [
+        [text.words.efficiency_metric, '$2.00 [$1.43, $3.33]', '0.010'],
+        ['Incremental conversions', '1,000 [600, 1,400]', '0.010'],
+        ['Lift', '3.33% [2.00%, 4.67%]', '0.010'],
+        [_ICPD, '0.5 [0.3, 0.7]', '0.010'],
+        ['Campaign spend', '$2.0k', '—'],
+        ['Observed conversions (treatment geos)', fmt(r.observed_total), '—'],
+        ['Counterfactual conversions', fmt(r.counterfactual_total), '—'],
+        ['Estimated BAU spend (treatment + control geos)', '$5.0k', '—'],
+    ])
+    rows = list(csv.DictReader(buttons.buttons[0].payload.splitlines()))
+    self.assertEqual(
+        list(rows[0]), ['cell', 'metric', 'estimate', 'lower', 'upper',
+                        'p_value'],
+    )
+    by_metric = {row['metric']: row for row in rows}
+    self.assertEqual(
+        [float(by_metric['incremental'][k])
+         for k in ('estimate', 'lower', 'upper', 'p_value')],
+        [1_000.0, 600.0, 1_400.0, 0.01],
+    )
+    self.assertEqual(float(by_metric['estimated_bau_spend']['estimate']), 5e3)
+    self.assertEqual(
+        [row['metric'] for row in rows][:4],
+        ['icpa', 'incremental', 'lift', 'icpd'],
+    )
+    # The explicit target: the iCPA is above it (error tone colours the line).
+    stats = _stats(blocks)
+    efficiency = stats[3]
+    self.assertEqual(
+        (efficiency.detail, efficiency.tone, efficiency.detail_tone),
+        ('above your $1.50 target', 'neutral', 'error'),
+    )
+    self.assertEqual(
+        (stats[0].stat, stats[0].tone, stats[0].detail_tone),
+        ('YES', 'success', 'neutral'),
+    )
+
+  def test_value_mode_degenerate_iroas_and_csv(self):
+    result = report_test_utils.with_degenerate_icpd(
+        _analysis_result(self.design)
+    )
+    lift = api.Estimate(1_000, -math.inf, 1_400, 1.0, 0.01)
+    result = dataclasses.replace(result, results={
+        cell: dataclasses.replace(metrics, lift=lift)
+        for cell, metrics in result.results.items()
+    })
+    readouts = report_data.cell_readouts(result, response_is_value=True)
+    _, blocks = analysis_cards.executive_summary_card(
+        result, readouts, text=report_text.AnalysisText(True, '$')
+    )
+    (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+    # The iROAS row stays first, even when it is not estimable.
+    self.assertEqual(
+        list(table.row_values[0][:2]),
+        [report_text.AnalysisText(True).words.efficiency_metric,
+         '— not estimable'],
+    )
+    self.assertEqual(
+        sum('iROAS' in str(row[0]) for row in table.row_values), 1
+    )
+    (buttons,) = [b for b in blocks if isinstance(b, formatter.ButtonsSpec)]
+    rows = list(csv.DictReader(buttons.buttons[0].payload.splitlines()))
+    metrics = [row['metric'] for row in rows]
+    self.assertNotIn('icpd', metrics)
+    self.assertNotIn('icpa', metrics)
+    incremental = rows[metrics.index('incremental')]
+    # An unbounded side is blank, not a quoted "'-inf".
+    self.assertEqual((incremental['lower'], incremental['upper']),
+                     ('', '1400'))
+
+  def test_icpd_text(self):
+    self.assertEqual(
+        [analysis_cards._icpd_text(v)
+         for v in (2.7729, 0.04853, 1.234e-5, 1234.0, -1234.0, 999.4,
+                   math.inf, math.nan)],
+        ['2.77', '0.0485', '0.0000123', '1,234', '-1,234', '999', '∞', 'n/a'],
+    )
+
+  def test_weekly_tile_detail_and_default_args(self):
+    geos = report_test_utils.locations(10)
+    design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:3]}, time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=4),
+    )
+    result = _analysis_result(design)
+    window = report_data.analysis_window(result)
+    _, blocks = analysis_cards.executive_summary_card(result)
+    stats = _stats(blocks)
+    self.assertEqual(
+        stats[1].detail, f'over {window.observed_periods} analysed weeks'
+    )
+
+  def test_value_amounts_edge_cases(self):
+    result = _analysis_result(self.design)
+    lift = api.Estimate(-0.004, -100, math.inf, 1.0, 0.4)
+    result = dataclasses.replace(result, results={
+        cell: dataclasses.replace(metrics, lift=lift)
+        for cell, metrics in result.results.items()
+    })
+    (r,) = report_data.cell_readouts(result, response_is_value=True)
+    readouts = [dataclasses.replace(r, observed_total=math.nan)]
+    text = report_text.AnalysisText(True, '$')
+    _, blocks = analysis_cards.executive_summary_card(
+        result, readouts, text=text
+    )
+    (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+    rows = {row[0]: row[1] for row in table.row_values}
+    # A negative that rounds to zero has no sign; inf and NaN are spelled out.
+    self.assertEqual(rows['Incremental conversion value'], '$0 [-$100, ∞]')
+    self.assertEqual(rows['Observed conversion value (treatment geos)'], 'n/a')
+
+  def test_weekly_calendar_ends_and_missing_totals(self):
+    geos = report_test_utils.locations(10)
+    design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:3]}, time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=4),
+    )
+    result = _analysis_result(design)
+    window = report_data.analysis_window(result)
+    last_day = window.start + datetime.timedelta(days=window.planned_days - 1)
+    self.assertNotEqual(last_day, window.planned_end)
+    text, _ = self._executive(result)
+    self.assertIn(f'({report_text.date_range(window.start, last_day)}', text)
+    # Weekly counts get week units, even from a text left at days.
+    day_card = analysis_cards.executive_summary_card(
+        result, text=report_text.AnalysisText()
+    )
+    day_text = summarizer_base.BaseSummarizer()._render_html(
+        title='', subtitle='', chips=[], cards=[day_card]
+    )
+    for rendered in (text, day_text):
+      self.assertIn('-week holdback test', rendered)
+      self.assertIn('analysed weeks', rendered)
+      self.assertNotIn('analysed days', rendered)
+    empty = dataclasses.replace(result, results={
+        cell: dataclasses.replace(
+            metrics, counterfactual_conversions=(
+                metrics.counterfactual_conversions.iloc[:0]
+            ),
+        )
+        for cell, metrics in result.results.items()
+    })
+    _, html = self._executive(empty)
+    self.assertNotIn('effect-cell_1', html)
+    with self.assertRaises(ValueError):
+      analysis_cards.executive_summary_card(
+          result, [], text=report_text.AnalysisText()
       )
 
 

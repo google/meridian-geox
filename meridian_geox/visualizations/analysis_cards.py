@@ -14,8 +14,11 @@
 
 """Card builders for the GeoX analysis HTML report."""
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 import dataclasses
+import datetime
+import math
+import types
 
 from meridian_geox import api
 from meridian_geox import util
@@ -519,4 +522,426 @@ def regions_split_card(
           report_view=report_view,
       ),
       (intro, *geo_blocks),
+  )
+
+
+# Banner and verdict tile tone of each verdict; style.css colours card 1 by
+# these tones as in v3 (blue, grey, teal and amber banners).
+_RESULT_TONE: Mapping[report_data.Verdict, formatter.Tone] = (
+    types.MappingProxyType({
+        report_data.Verdict.YES: 'success',
+        report_data.Verdict.NO: 'neutral',
+        report_data.Verdict.TOO_EARLY: 'info',
+        report_data.Verdict.NEEDS_REVIEW: 'warning',
+    })
+)
+
+
+# Detail tone of the iCPA tile by `AnalysisText.meets_target()`: green within
+# the target, red above it and none without a target.
+_GOAL_TONE: Mapping[bool | None, formatter.Tone | None] = (
+    types.MappingProxyType({True: 'success', False: 'error', None: None})
+)
+
+
+def _cell_result(r: report_data.CellReadout) -> report_text.CellResult:
+  """What the Executive summary says about one cell."""
+  return report_text.CellResult(
+      label=r.label,
+      experiment_type=r.check.experiment_type,
+      effect=r.effect,
+      lift=r.metrics.lift.point_estimate,
+      percent_upper=r.metrics.percent_lift.upper_bound,
+      efficiency=r.efficiency_value,
+      # status: True passed, False warned, None could not be judged.
+      anomaly=bool(r.check.issue_geos) or r.check.status not in (True, None),
+  )
+
+
+def _tiles(
+    r: report_data.CellReadout,
+    text: report_text.AnalysisText,
+    level: float,
+    multi: bool,
+    window: report_data.AnalysisWindow,
+) -> list[formatter.StatsSectionSpec]:
+  """Tile rows as in v3: verdict, extra, lift; then iCPA and implied spend."""
+  cell = _cell_result(r)
+  prefix = f'{r.label}: ' if multi else ''
+  lift, pct = r.metrics.lift, r.metrics.percent_lift
+  title, verdict = text.verdict_tile(
+      cell, multi, (window.test_days, window.planned_days)
+  )
+  extra_detail = text.extra_detail(r.effect, window.observed_periods)
+  lift_detail = report_text.LIFT_DETAIL
+  if r.check.experiment_type == api.ExperimentType.GO_DARK:
+    lift_detail = report_text.GO_DARK_LIFT_DETAIL.format(text.kpi)
+
+  def percent(value: float) -> str:
+    return report_text.format_percent(value, 1)
+
+  def ci(fmt, lower: float, upper: float) -> str:
+    return report_text.ci_line(level, lower, upper, fmt)
+
+  tiles = [
+      formatter.StatsSpec(
+          title,
+          r.verdict.value,
+          detail=verdict,
+          tone=_RESULT_TONE[r.verdict],
+          detail_tone='neutral',
+      ),
+      formatter.StatsSpec(
+          prefix + f'Extra {text.kpi}',
+          text.count(lift.point_estimate),
+          note=ci(text.count, lift.lower_bound, lift.upper_bound),
+          detail=extra_detail,
+      ),
+      formatter.StatsSpec(
+          prefix + 'Lift',
+          percent(pct.point_estimate),
+          note=ci(percent, pct.lower_bound, pct.upper_bound),
+          detail=lift_detail,
+      ),
+  ]
+  if r.efficiency is not None and r.significant:
+    point, lower, upper = r.efficiency
+    tiles.append(formatter.StatsSpec(
+        prefix + text.words.efficiency_tile,
+        # More decimals when 2 would make a missed target read as met.
+        text.efficiency_vs_target(point),
+        note=ci(text.efficiency, lower, upper),
+        detail=text.target_phrase(point) or text.words.label,
+        detail_tone=_GOAL_TONE[text.meets_target(point)],
+    ))
+  elif r.efficiency is not None:
+    tiles.append(formatter.StatsSpec(
+        prefix + text.words.efficiency_tile, '—',
+        detail=report_text.EFFICIENCY_NOT_ESTIMABLE,
+    ))
+  if r.spend is not None:
+    terms = report_text.spend_terms(r.check.experiment_type)
+    tiles.append(formatter.StatsSpec(
+        prefix + f'{terms.label} (implied)',
+        text.short(abs(r.spend)),
+        detail=report_text.IMPLIED_SPEND_DETAIL,
+    ))
+  rows = [formatter.StatsSectionSpec(tiles[:3])]
+  if tiles[3:]:
+    rows.append(formatter.StatsSectionSpec(tiles[3:]))
+  return rows
+
+
+def _estimate_rows(
+    readouts: Sequence[report_data.CellReadout],
+    text: report_text.AnalysisText,
+) -> tuple[list[str], list[list[str]]]:
+  """(column headers, rows) of the analyst estimates table, a row per metric."""
+  multi = len(readouts) > 1
+  rows: list[list[str]] = []
+
+  def interval(values: Sequence[str]) -> str:
+    return f'{values[0]} [{values[1]}, {values[2]}]'
+
+  def bounds(estimate: api.Estimate) -> tuple[float, float, float]:
+    return estimate.point_estimate, estimate.lower_bound, estimate.upper_bound
+
+  def amount(value: float) -> str:
+    return text.lift(value, signed=False)
+
+  def add(
+      r: report_data.CellReadout, name: str, estimate: str, p: str = '—'
+  ) -> None:
+    rows.append(([r.label] if multi else []) + [name, estimate, p])
+
+  for r in readouts:
+    metrics = r.metrics
+    p_value = f'{metrics.lift.p_value:.3f}'
+    # In value mode the iROAS (= iCPD) row stays first, even when it is not
+    # estimable.
+    if r.efficiency is not None or (
+        text.response_is_value and metrics.icpd is not None
+    ):
+      shown = '— not estimable'
+      if r.efficiency is not None and r.significant:
+        shown = interval([text.efficiency(v) for v in r.efficiency])
+      add(r, text.words.efficiency_metric, shown, p_value)
+    add(r, f'Incremental {text.kpi}', interval(
+        [amount(v) for v in bounds(metrics.lift)]
+    ), p_value)
+    pct = metrics.percent_lift
+    add(r, 'Lift', interval(
+        [report_text.format_percent(v, 2) for v in bounds(pct)]
+    ), f'{pct.p_value:.3f}')
+    icpd = metrics.icpd
+    if icpd is not None and not text.response_is_value:
+      point, low, high = bounds(icpd)
+      shown = '— not estimable'
+      if report_data.icpd_usable(icpd):
+        shown = interval([_icpd_text(v) for v in (point, *sorted((low, high)))])
+      add(r, text.words.icpd_metric, shown, f'{icpd.p_value:.3f}')
+    if r.spend is not None:
+      terms = report_text.spend_terms(r.check.experiment_type)
+      add(r, terms.label, text.short(abs(r.spend)))
+    add(r, f'Observed {text.kpi} (treatment geos)',
+        amount(r.observed_total))
+    add(r, f'Counterfactual {text.kpi}', amount(r.counterfactual_total))
+    bau = _bau_spend(metrics)
+    if bau is not None:
+      add(r, _BAU_LABEL, text.short(bau))
+  columns = (['Cell'] if multi else []) + ['Metric', 'Estimate', 'p-value']
+  return columns, rows
+
+
+def _icpd_text(value: float) -> str:
+  """An iCPD to 3 significant digits as in v3 ('2.77', '0.0485').
+
+  Small values that would print in scientific notation ('1.23e-05') get
+  plain decimals instead ('0.0000123'), values from 1,000 up get whole numbers
+  with separators ('1,234'), and non-finite values read '∞' or 'n/a'.
+
+  Args:
+    value: The iCPD or one of its bounds.
+
+  Returns:
+    The formatted iCPD.
+  """
+  if not math.isfinite(value):
+    return report_text.format_number(value)
+  if abs(value) >= 1000:
+    return report_text.format_number(value, 0)
+  text = f'{value:.3g}'
+  if 'e' in text:
+    # icpd_digits() keeps the first significant digit; two more give three.
+    return report_text.format_number(value, report_text.icpd_digits(value) + 2)
+  return text
+
+
+_BAU_LABEL = 'Estimated BAU spend (treatment + control geos)'
+
+
+def _bau_spend(metrics: api.AnalysisMetrics) -> float | None:
+  """Estimated business-as-usual spend of the cell's arms, if reported."""
+  descriptive = metrics.descriptive_metrics
+  return None if descriptive is None else descriptive.estimated_bau_spend
+
+
+def _estimates_csv(
+    readouts: Sequence[report_data.CellReadout], response_is_value: bool
+) -> str:
+  """Raw, unrounded estimates for the CSV download, a row per metric.
+
+  Rows follow the estimates table: the efficiency row is 'icpa' (or 'iroas'
+  in value mode, which replaces 'icpd'), and a non-usable iCPD is left out.
+  Non-finite values (e.g. an unbounded CI side) are left blank.
+
+  Args:
+    readouts: Readout of each cell.
+    response_is_value: Whether conversions are monetary value.
+
+  Returns:
+    The CSV text.
+  """
+  columns = ['cell', 'metric', 'estimate', 'lower', 'upper', 'p_value']
+  rows = []
+
+  def add(r, metric, *values):
+    values = [
+        v if v is None or math.isfinite(v) else None for v in values
+    ]
+    rows.append(dict(zip(columns, (r.label, metric, *values))))
+
+  for r in readouts:
+    m = r.metrics
+    if r.efficiency is not None and r.significant:
+      add(r, 'iroas' if response_is_value else 'icpa', *r.efficiency,
+          m.lift.p_value)
+    estimates: list[tuple[str, api.Estimate | None]] = [
+        ('incremental', m.lift), ('lift', m.percent_lift)
+    ]
+    if not response_is_value and report_data.icpd_usable(m.icpd):
+      estimates.append(('icpd', m.icpd))
+    for name, e in estimates:
+      if e is not None:
+        add(r, name, e.point_estimate, e.lower_bound, e.upper_bound,
+            e.p_value)
+    if r.spend is not None:
+      add(r, 'implied_spend', abs(r.spend))
+    add(r, 'observed_total', r.observed_total)
+    add(r, 'counterfactual_total', r.counterfactual_total)
+    if (bau := _bau_spend(m)) is not None:
+      add(r, 'estimated_bau_spend', bau)
+  return formatter.to_csv(rows, columns)
+
+
+def executive_summary_card(
+    result: api.AnalysisResult,
+    readouts: Sequence[report_data.CellReadout] | None = None,
+    *,
+    text: report_text.AnalysisText | None = None,
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+  """Builds Card 1 (`Executive summary`) of the analysis readout.
+
+  Args:
+    result: Output of `geox.analyze(...)`.
+    readouts: Readout of each cell, from `report_data.cell_readouts`
+      (default: computed from `result`, without spend checks).
+    text: Number formats and wording of the readout (default: conversions,
+      no currency symbol). Its `period_unit` is set from the result (days or
+      weeks), so period counts and units always match.
+
+  Returns:
+    `(card_spec, blocks)` ready for `BaseSummarizer._render_html(...)`.
+
+  Raises:
+    ValueError: If `readouts` is empty.
+  """
+  window = report_data.analysis_window(result)
+  period_unit = 'week' if window.is_weekly else 'day'
+  if text is None:
+    text = report_text.AnalysisText(period_unit=period_unit)
+  elif text.period_unit != period_unit:
+    text = dataclasses.replace(text, period_unit=period_unit)
+  if readouts is None:
+    readouts = report_data.cell_readouts(
+        result, response_is_value=text.response_is_value
+    )
+  if not readouts:
+    raise ValueError('executive_summary_card() needs at least one readout.')
+  # Last calendar day of the planned test (weekly periods end 6 days after
+  # their date).
+  planned_last = window.start + datetime.timedelta(days=window.planned_days - 1)
+  level = report_data.confidence_level(result)
+  v = report_data.Verdict
+  multi = len(readouts) > 1
+  cells = [_cell_result(r) for r in readouts]
+  # The most cautious cell verdict wins.
+  verdicts = {r.verdict for r in readouts}
+  overall = next(
+      (c for c in (v.TOO_EARLY, v.NEEDS_REVIEW) if c in verdicts),
+      v.YES if verdicts <= {v.YES} else v.NO,
+  )
+  title, body = text.banner(
+      cells, level, (window.test_days, window.planned_days), planned_last,
+  )
+  # A spend anomaly needs a look before acting on the result.
+  tone = _RESULT_TONE[overall]
+  if overall != v.TOO_EARLY and any(c.anomaly for c in cells):
+    tone = _RESULT_TONE[v.NEEDS_REVIEW]
+  blocks: list[formatter.Spec] = [
+      formatter.CalloutSpec(
+          body,
+          title=title,
+          tone=tone,
+          links=[('Learn more', report_text.DOCS_INTRO_TO_ANALYSIS)],
+      ),
+  ]
+  for r in readouts:
+    blocks.extend(_tiles(r, text, level, multi, window))
+  if not window.complete:
+    blocks.append(formatter.CalloutSpec(
+        text.incomplete_note(
+            min(window.observed_periods, window.planned_periods),
+            window.planned_periods, planned_last,
+        ),
+        tone='info',
+    ))
+  # The callout title carries the bold 'iCPA' (style.css shows it inline).
+  if any(r.efficiency is not None for r in readouts):
+    label, _, formula = text.formula(
+        None if multi else readouts[0].check.experiment_type
+    ).partition(' ')
+    blocks.append(formatter.CalloutSpec(formula, title=label, tone='info'))
+  icons = {True: '✓', False: '⚠', None: 'ℹ'}
+  check_status: dict[bool | None, formatter.CheckStatus] = {
+      True: 'pass', False: 'warn', None: 'info'
+  }
+  statuses = [r.check.status for r in readouts]
+  if False in statuses:
+    icon = icons[False]
+  else:
+    icon = icons[True] if all(statuses) else icons[None]
+  checks = []
+  for r in readouts:
+    first, *rest = text.execution_lines(
+        r.check.experiment_type,
+        r.check.has_spend,
+        (r.check.treatment_change, r.check.control_change),
+        r.check.planned_change,
+        r.check.issue_geos,
+    )
+    prefix = f'{r.label}: ' if multi else ''
+    checks += [formatter.CheckSpec(check_status[r.check.status], line)
+               for line in (prefix + first, *rest)]
+  blocks.append(formatter.SectionSpec(
+      f'{icon} {report_text.EXECUTION_TITLE}', checks=checks
+  ))
+  # A small note under the spend lines (style.css joins it to their box).
+  if any(r.check.has_spend and r.check.planned_change is None
+         for r in readouts):
+    blocks.append(
+        formatter.TextSpec(report_text.UNVERIFIED_SPEND_NOTE, detail=True)
+    )
+  columns, rows = _estimate_rows(readouts, text)
+  blocks.append(formatter.TableSpec(
+      id='',
+      title=f'Estimates ({level:.0%} CI in brackets)',
+      column_headers=columns,
+      row_values=rows,
+      description=report_text.ESTIMATES_NOTE,
+      collapsed_summary=report_text.ESTIMATES_TOGGLE,
+      report_view='full_only',
+  ))
+  blocks.append(formatter.ButtonsSpec(
+      [formatter.Button(
+          'Download CSV',
+          _estimates_csv(readouts, text.response_is_value),
+          'geox_estimates.csv',
+      )],
+      report_view='full_only',
+  ))
+  # One cell per row: side by side, two cells' totals did not fit.
+  for r, cell in zip(readouts, cells):
+    totals = (r.observed_total, r.counterfactual_total)
+    if not all(math.isfinite(t) for t in totals):
+      continue
+    chart = analysis_charts.effect_totals_chart(
+        result, r.cell, response_is_value=text.response_is_value,
+        currency_symbol=text.currency_symbol,
+    )
+    if chart is None:
+      continue
+    framing = charts.Framing(
+        text.totals_title(r.label if multi else None),
+        reading_guide=text.totals_guide(r.check.experiment_type),
+        takeaway=text.totals_takeaway(cell, totals, r.metrics.lift, level),
+    )
+    blocks.append(
+        summarizer_base.chart_spec(f'effect-{r.cell}', chart, framing)
+    )
+    if r.split is not None:
+      split = r.split
+      note = text.cooldown_note(
+          (split.test_effect, split.test_lower, split.test_upper),
+          split.cooldown_effect,
+          (window.planned_periods, window.cooldown_periods),
+          report_text.date_range(window.cooldown_start, window.cooldown_end),
+          level,
+      )
+      blocks.append(
+          formatter.TextSpec(f'{r.label}: {note}' if multi else note)
+      )
+  split = report_data.geo_split(result.analysis_config.design)
+  objective = text.test_objective(
+      [r.check.experiment_type for r in readouts],
+      (split.n_treatment, split.n_control),
+      window.start,
+      (window.test_days, window.planned_days),
+      window.cooldown_periods * window.interval_days,
+  )
+  return (
+      formatter.CardSpec(
+          'executive', report_text.EXECUTIVE_SUMMARY_TITLE, subtitle=objective
+      ),
+      tuple(blocks),
   )

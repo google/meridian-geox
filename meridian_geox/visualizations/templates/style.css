@@ -279,3 +279,52 @@ stats stats-detail.geox-detail-tone-info, stats stats-detail.geox-detail-tone-su
 .geox-badge.geox-tone-success { background: var(--geox-green-light); color: #137333; }
 .geox-badge.geox-tone-warning { background: var(--geox-yellow-light); color: var(--geox-yellow); }
 .geox-badge.geox-tone-error { background: var(--geox-red-light); color: #c5221f; }
+
+/* Analysis report, card 1 (Executive summary): the v3 look. Every rule is
+   scoped to card#executive, so other cards and the design report are
+   unchanged. Verdict tones: success = YES, neutral = NO, info = TOO EARLY,
+   warning = NEEDS REVIEW (or YES with a spend anomaly). */
+card#executive card-blocks > div:first-child > .geox-callout {
+  background: #e8f0fe; border-left: 6px solid #1967d2; border-radius: 8px;
+  font-size: 15px; line-height: 22px; margin: 8px 0 22px; padding: 18px 22px;
+}
+card#executive card-blocks > div:first-child > .geox-callout.geox-tone-neutral { background: #f1f3f4; border-left-color: var(--geox-muted); }
+card#executive card-blocks > div:first-child > .geox-callout.geox-tone-info { background: #e4f7fb; border-left-color: #12b5cb; }
+card#executive card-blocks > div:first-child > .geox-callout.geox-tone-warning { background: var(--geox-yellow-light); border-left-color: #f9ab00; }
+card#executive card-blocks > div:first-child .geox-callout-title {
+  color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif;
+  font-size: 22px; font-weight: 400; line-height: 30px; margin-bottom: 6px;
+}
+/* Tiles: two rows per cell (3 + 2) on the same three columns. */
+card#executive stats-section { grid-template-columns: repeat(3, minmax(0, 240px)); justify-content: start; }
+card#executive stats { max-width: 240px; }
+card#executive stats-note { margin-top: 2px; }
+/* Verdict tile (tone + grey detail_tone): bold value, teal 'TOO EARLY'. */
+card#executive stats:has(> stats-detail.geox-detail-tone-neutral) stat { font-weight: 500; }
+card#executive stats.geox-tone-info stat { color: #007b83; }
+/* iCPA tile (detail_tone only): v3's lighter green, regular weight. */
+card#executive stats-detail.geox-detail-tone-success { color: #34a853; }
+card#executive stats-detail.geox-detail-tone-success, card#executive stats-detail.geox-detail-tone-error { font-size: 15px; font-weight: 400; }
+/* "Observed spend during the test": a grey box with bulleted lines. */
+card#executive card-blocks > div:has(> h3) {
+  background: #f1f3f4; border-radius: 8px; margin: 16px 0; padding: 10px 16px;
+}
+card#executive card-blocks > div:has(> h3) h3 { font-family: inherit; font-size: 15px; font-weight: 500; margin: 0 0 4px; }
+card#executive card-blocks > div:has(> h3) .geox-checks { margin: 0; }
+card#executive card-blocks > div:has(> h3) .geox-checks li { font-size: 15px; padding: 2px 0; }
+/* The efficiency formula callout: its title is the bold 'iCPA' inline. */
+card#executive card-blocks > div:not(:first-child) > .geox-callout > .geox-callout-title { display: inline; font-weight: 700; }
+card#executive card-blocks > div:not(:first-child) > .geox-callout > .geox-callout-title + div { display: inline; }
+/* The "Observed from input spend data" note closes the spend box. */
+card#executive card-blocks > div:has(> h3):has(+ div > p.geox-detail) { border-radius: 8px 8px 0 0; margin-bottom: 0; }
+card#executive card-blocks > div:has(> h3) + div > p.geox-detail {
+  background: #f1f3f4; border-radius: 0 0 8px 8px; color: #80868b;
+  margin: 0 0 16px; padding: 0 16px 10px;
+}
+/* Takeaway: guide text colour, starting at the first panel's y-axis. */
+card#executive chart-description.geox-takeaway { color: #3c4043; padding-left: 84px; }
+/* Post-test note directly under its chart. */
+card#executive chart + p { color: var(--geox-muted); font-size: 13px; line-height: 19px; margin: -6px 0 12px; }
+@media print {
+  card#executive card-blocks > div:has(> h3) { break-inside: avoid; }
+}
