@@ -385,6 +385,389 @@ class DesignCardsTest(absltest.TestCase):
       design_cards.recommended_design_card(
           empty, goals=report_data.DesignGoals()
       )
+    with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
+      design_cards.design_checks_card(empty, goals=report_data.DesignGoals())
+
+  def _checks_for(
+      self, blocks: Sequence[formatter.Spec], design_id: str
+  ) -> tuple[formatter.CheckSpec, ...]:
+    for block in blocks:
+      if isinstance(block, formatter.RowSpec) and block.candidate == design_id:
+        return tuple(cast(formatter.SectionSpec, block.specs[0]).checks)
+    raise AssertionError(f'No Design checks section for {design_id}.')
+
+  def _map_config(
+      self, geos: Sequence[str], names: Sequence[str] | None = None
+  ) -> tuple[maps.MapConfig, Mapping[str, str]]:
+    poly = '{"type":"Polygon","coordinates":[[[0,0],[1,0],[1,1],[0,0]]]}'
+    table = pd.DataFrame({
+        'location': list(geos),
+        'geo_name': list(names) if names is not None else list(geos),
+        'geometry_geojson': [poly] * len(geos),
+    })
+    return maps.map_config_from_table(table, region_name='Test Region')
+
+  def _qc(
+      self,
+      *,
+      outlier_geos: set[str] | None = None,
+      outlier_dates: set[pd.Timestamp] | None = None,
+      exclude_geos_no_response: bool = True,
+      exclude_outlier_dates: bool = True,
+  ) -> api.QualityCheckResult:
+    return api.QualityCheckResult(
+        quality_check_config=api.QualityCheckConfig(
+            exclude_geos_no_response=exclude_geos_no_response,
+            exclude_outlier_dates=exclude_outlier_dates,
+        ),
+        quality_metrics=pd.DataFrame(),
+        outlier_geos=set(outlier_geos or ()),
+        outlier_dates=set(outlier_dates or ()),
+    )
+
+  def test_design_checks_card_holdback_checks_map_and_copy_id(self):
+    check = formatter.CheckSpec
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    design_set = report_test_utils.with_metric(design_set, 'cell_1', 'r2', 0.72)
+    first_id, first_design = report_test_utils.first_design(design_set)
+    # Trigger failing AA, missed goals, outlier geos, excluded dates, and map
+    # coverage with >5 missing geos to exercise truncation.
+    design_set.designs[first_id] = dataclasses.replace(
+        first_design,
+        data=cast(pd.DataFrame, first_design.data).assign(conversions=50.0),
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, first_design.design_config),
+            min_r2=0.85,
+            alpha=0.05,
+        ),
+        designs={
+            'cell_1': dataclasses.replace(
+                first_design.designs['cell_1'], p_value=0.04, budget=15_000.0
+            )
+        },
+        excluded_geos={'geo010', 'geo011'},
+        excluded_dates={pd.Timestamp('2020-01-05'), pd.Timestamp('2020-01-06')},
+        constraints=dataclasses.replace(
+            cast(api.Constraints, first_design.constraints),
+            excluded_geos={'geo010'},
+        ),
+        quality_check_result=self._qc(
+            outlier_geos={'geo010', 'geo011'},
+            outlier_dates={pd.Timestamp('2020-01-05')},
+        ),
+    )
+
+    map_config, metadata = self._map_config(
+        report_test_utils.locations(3), ['Alpha', 'Beta', 'Gamma']
+    )
+    metadata = {
+        loc: f'Region {loc}' for loc in report_test_utils.locations(12)[3:]
+    } | dict(metadata)
+    metadata['geo010'] = 'Excluded City'
+
+    goals = report_data.DesignGoals(
+        target_mde=0.01, target_budget=12_000.0, target_cpic=1.0
+    )
+    summaries = report_data.design_summaries(design_set, goals)
+    schedule = report_data.design_schedule(
+        '2020-04-01', datetime.timedelta(days=30), ramp_days=5, cooldown_days=7
+    )
+    card = design_cards.design_checks_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        schedule=schedule,
+        currency_symbol='$',
+        geo_metadata=metadata,
+        map_config=map_config,
+    )
+    card_spec, blocks = card
+    self.assertEqual(
+        (card_spec.id, card_spec.report_view), ('design-details', 'full_only')
+    )
+
+    second_id = next(s.design_id for s in summaries if s.design_id != first_id)
+    first_checks = self._checks_for(blocks, first_id)
+    self.assertContainsSubset(
+        [
+            check(
+                'warn',
+                'Control geos predict treatment geos less closely than'
+                ' required.',
+                'R² 0.72; minimum 0.85',
+            ),
+            check('warn', 'MDE 1.5% vs. goal 1.0%'),
+            check('warn', 'Campaign spend $15.0k vs. budget goal $12.0k'),
+            check('info', 'Excluded by you: Excluded City'),
+            # geo010 is excluded by the user, so only geo011 remains flagged.
+            check('warn', '1 geo flagged by data quality checks', 'geo011'),
+            check('warn', '2 pretest dates excluded'),
+        ],
+        first_checks,
+    )
+    aa_check = next(c for c in first_checks if c.status == 'fail')
+    self.assertIn('already differed', aa_check.text)
+    self.assertEqual(aa_check.detail, 'AA p-value 0.04; passes at ≥ 0.05')
+    info_texts = [c.text for c in first_checks if c.status == 'info']
+    self.assertTrue(
+        any('If $12.0k were a national budget' in t for t in info_texts)
+    )
+    self.assertTrue(
+        any(t.startswith('Treatment geos hold') for t in info_texts)
+    )
+    map_check = next(
+        c for c in first_checks if 'matched a boundary polygon' in c.text
+    )
+    self.assertEqual(
+        (map_check.status, map_check.text),
+        ('warn', '3 of 14 geos matched a boundary polygon'),
+    )
+    self.assertIn('Excluded City (geo010)', map_check.detail or '')
+    self.assertIn('and 6 more', map_check.detail or '')
+    self.assertFalse(
+        any(
+            'pretest date' in c.text and 'flagged' in c.text
+            for c in first_checks
+        )
+    )
+
+    second_checks = self._checks_for(blocks, second_id)
+    self.assertIn(
+        check('pass', 'Campaign spend $10.5k vs. budget goal $12.0k'),
+        second_checks,
+    )
+    self.assertTrue(
+        any(
+            c.status == 'pass'
+            and c.detail == 'AA p-value 0.50; passes at ≥ 0.1'
+            for c in second_checks
+        )
+    )
+
+    html = _render_card(card, default_candidate=summaries[0].design_id)
+    self.assertIn(f'data-candidate="{first_id}"', html)
+    self.assertIn(f'data-candidate="{second_id}"', html)
+    self.assertIn(
+        f'<p>1. Save the design ID of {summaries[0].name}:'
+        ' <button type="button" class="geox-button geox-button-inline"'
+        f' data-copy-text="{first_id}" aria-live="polite">Copy design'
+        ' ID</button></p>',
+        html,
+    )
+    self.assertIn(
+        'Then run analyze() with an AnalysisConfig using this design,'
+        ' analysis_start_date=&#39;2020-04-01&#39;, and'
+        ' analysis_end_date=&#39;2020-05-07&#39;.',
+        html,
+    )
+
+  def test_design_checks_card_multicell_undated_and_clean_pretest(self):
+    check = formatter.CheckSpec
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+        target_budget=None,
+    )
+    design_set = report_test_utils.with_metric(design_set, 'cell_1', 'r2', 0.92)
+    design_set = report_test_utils.with_metric(design_set, 'cell_2', 'r2', 0.94)
+    first_id, first_design = report_test_utils.first_design(design_set)
+    # Remove constraints so manual_excluded falls back to design.excluded_geos.
+    design_set.designs[first_id] = dataclasses.replace(
+        first_design,
+        data=cast(pd.DataFrame, first_design.data).assign(
+            conversions=50.0, spend_cell_1=100.0, spend_cell_2=100.0
+        ),
+        constraints=None,
+        excluded_geos={'geo011'},
+        excluded_dates=set(),
+    )
+    card = design_cards.design_checks_card(
+        design_set,
+        goals=report_data.DesignGoals(target_mde=0.05, target_cpic=0.5),
+        cooldown_days=7,
+        currency_symbol='€',
+        geo_metadata={'geo011': 'Kassel'},
+    )
+    checks = self._checks_for(card[1], first_id)
+    self.assertContainsSubset(
+        [
+            check(
+                'pass',
+                'Control geos predict treatment-geo conversions closely before'
+                ' the test.',
+                'R² 0.92; minimum 0.8',
+            ),
+            check('pass', 'MDE 1.7% vs. goal 5.0%'),
+            check('pass', 'Meets target iCPA goal (€0.50)'),
+            check('info', 'Excluded by you: Kassel'),
+            check('pass', 'No pretest dates excluded'),
+        ],
+        checks,
+    )
+    self.assertTrue(
+        any(
+            c.status == 'info'
+            and c.text.startswith(
+                'The whole market spends about €36.0k over 30 days'
+            )
+            for c in checks
+        )
+    )
+    html = _render_card(card, default_candidate=first_id)
+    self.assertIn('Incremental spend', html)
+    self.assertIn(
+        'Then run analyze() with an AnalysisConfig using this design,'
+        ' analysis_start_date, and analysis_end_date.',
+        html,
+    )
+    self.assertNotIn('matched a boundary polygon', html)
+
+  def test_design_checks_card_cell_budget_and_non_finite_fallbacks(self):
+    check = formatter.CheckSpec
+    holdback_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[api.ExperimentType.HOLDBACK, api.ExperimentType.HOLDBACK],
+        target_budget=12_000.0,
+    )
+    did, cand_design = report_test_utils.first_design(holdback_set)
+    holdback_set.designs[did] = dataclasses.replace(
+        cand_design,
+        designs={
+            'cell_1': dataclasses.replace(
+                cand_design.designs['cell_1'],
+                budget=6_000.0,
+                minimum_detectable_effect=float('nan'),
+                p_value=float('nan'),
+            ),
+            'cell_2': dataclasses.replace(
+                cand_design.designs['cell_2'], budget=5_000.0
+            ),
+        },
+    )
+    goals = report_data.DesignGoals(
+        target_mde=0.05,
+        target_budget=12_000.0,
+        cell_budgets={'cell_1': 5_000.0, 'cell_2': 7_000.0},
+    )
+    card = design_cards.design_checks_card(
+        holdback_set, goals=goals, currency_symbol='$'
+    )
+    callouts = [b for b in card[1] if isinstance(b, formatter.CalloutSpec)]
+    self.assertEqual(callouts[0].title, 'Incremental spend')
+    self.assertContainsSubset(
+        [
+            check(
+                'warn',
+                'Campaign spend $11.0k exceeds a cell budget (total goal'
+                ' $12.0k)',
+            ),
+            check('warn', 'MDE could not be evaluated.'),
+            check(
+                'warn',
+                'Pre-test AA check could not be evaluated.',
+                'AA p-value n/a; passes at ≥ 0.1',
+            ),
+        ],
+        self._checks_for(card[1], did),
+    )
+
+    # Non-finite holdback spend emits a budget warning instead of hiding.
+    holdback_set.designs[did].designs['cell_1'] = dataclasses.replace(
+        holdback_set.designs[did].designs['cell_1'], budget=float('nan')
+    )
+    nan_checks = self._checks_for(
+        design_cards.design_checks_card(
+            holdback_set,
+            goals=report_data.DesignGoals(target_budget=12_000.0),
+            currency_symbol='$',
+        )[1],
+        did,
+    )
+    self.assertIn(
+        check('warn', 'Campaign spend could not be evaluated.'), nan_checks
+    )
+
+  def test_design_checks_card_zero_bau_missed_cpic_and_quality_flags(self):
+    check = formatter.CheckSpec
+    heavy_set = report_test_utils.make_design_set(
+        n_candidates=1, types=[api.ExperimentType.HEAVY_UP], target_budget=None
+    )
+    heavy_set = report_test_utils.with_metric(
+        heavy_set, 'cell_1', 'r2', float('nan')
+    )
+    hid, heavy_design = report_test_utils.first_design(heavy_set)
+    heavy_set.designs[hid] = dataclasses.replace(
+        heavy_design,
+        data=cast(pd.DataFrame, heavy_design.data).assign(spend=0.0),
+        constraints=None,
+        excluded_geos={'geo011'},
+        quality_check_result=self._qc(
+            outlier_geos={'geo011'},
+            outlier_dates={pd.Timestamp('2020-01-05')},
+            exclude_geos_no_response=False,
+            exclude_outlier_dates=False,
+        ),
+    )
+    heavy_checks = self._checks_for(
+        design_cards.design_checks_card(
+            heavy_set,
+            goals=report_data.DesignGoals(target_cpic=99.0),
+            currency_symbol='$',
+            geo_metadata={'geo011': 'Kassel'},
+        )[1],
+        hid,
+    )
+    self.assertContainsSubset(
+        [
+            check(
+                'warn',
+                'Pretest fit could not be evaluated.',
+                'R² n/a; minimum 0.8',
+            ),
+            check('warn', 'Misses target iCPA goal ($99.00)'),
+            check('info', 'Excluded by you: Kassel'),
+            check('warn', '1 pretest date flagged by data quality checks'),
+        ],
+        heavy_checks,
+    )
+    for absent in (
+        'The whole market spends',
+        'geo flagged',
+        'No pretest dates excluded',
+    ):
+      self.assertFalse(any(absent in c.text for c in heavy_checks))
+
+    # Auto-excluded outlier geos (constraints=None) show as flagged, and full
+    # map coverage renders a passing check with no missing detail.
+    heavy_set.designs[hid] = dataclasses.replace(
+        heavy_set.designs[hid],
+        quality_check_result=self._qc(outlier_geos={'geo011'}),
+    )
+    all_geos = sorted(report_data.design_geos(heavy_set.designs[hid]))
+    full_map, _ = self._map_config(all_geos)
+    auto_checks = self._checks_for(
+        design_cards.design_checks_card(
+            heavy_set,
+            goals=report_data.DesignGoals(),
+            geo_metadata={'geo011': 'Kassel'},
+            map_config=full_map,
+        )[1],
+        hid,
+    )
+    self.assertContainsSubset(
+        [
+            check(
+                'pass',
+                f'{len(all_geos)} of {len(all_geos)} geos matched a boundary'
+                ' polygon',
+            ),
+            check('warn', '1 geo flagged by data quality checks', 'Kassel'),
+        ],
+        auto_checks,
+    )
+    self.assertFalse(any('Excluded by you' in c.text for c in auto_checks))
 
 
 class DataQualityCardTest(parameterized.TestCase):

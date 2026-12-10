@@ -250,6 +250,44 @@ class DesignSummarizerTest(absltest.TestCase):
     html = design_summarizer.DesignSummarizer().summarize(design_set)
     self.assertNotIn('id="quality"', html)
 
+  def test_summarize_includes_design_checks_card_with_copy_id(self):
+    geos = report_test_utils.locations(4)
+    table = pd.DataFrame({
+        'location': geos,
+        'geo_name': ['New York', 'Los Angeles', 'Chicago', 'San Francisco'],
+        'geometry_geojson': [
+            json.dumps({
+                'type': 'Polygon',
+                'coordinates': [[[i, 0], [i + 1, 0], [i + 1, 1], [i, 0]]],
+            })
+            for i in range(4)
+        ],
+    })
+    map_config, metadata = maps.map_config_from_table(
+        table, region_name='United States'
+    )
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, n_geos=4, target_budget=12_000.0
+    )
+    design_set = report_test_utils.with_metric(design_set, 'cell_1', 'r2', 0.85)
+    first_id, _ = report_test_utils.first_design(design_set)
+    summarizer = design_summarizer.DesignSummarizer(
+        geo_metadata=metadata,
+        map_config=map_config,
+        currency_symbol='$',
+    )
+    html = summarizer.summarize(
+        design_set,
+        target_mde=0.025,
+        target_budget=12_000.0,
+        test_start='2020-04-01',
+    )
+    self.assertIn('id="design-details"', html)
+    self.assertIn('Design checks and next steps', html)
+    self.assertIn(f'data-copy-text="{first_id}"', html)
+    self.assertIn('Copy design ID', html)
+    self.assertIn('4 of 4 geos matched a boundary polygon', html)
+    self.assertNotIn('missing:', html)
 
 if __name__ == '__main__':
   absltest.main()

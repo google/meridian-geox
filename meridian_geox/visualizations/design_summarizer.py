@@ -193,6 +193,17 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         cooldown_days=cooldown_days,
         currency_symbol=self._currency_symbol,
     )
+    card_4 = design_cards.design_checks_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        schedule=schedule,
+        ramp_days=ramp_days,
+        cooldown_days=cooldown_days,
+        currency_symbol=self._currency_symbol,
+        geo_metadata=self._geo_metadata,
+        map_config=self._map_config,
+    )
     card_6 = design_cards.data_quality_card(
         recommended_design,
         names=self._geo_metadata,
@@ -203,6 +214,6 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         title=report_text.DESIGN_REPORT_TITLE,
         subtitle='',
         chips=chips,
-        cards=[card_1, card_6],
+        cards=[card_1, card_4, card_6],
         default_candidate=recommended_summary.design_id,
     )
