@@ -50,6 +50,10 @@ _PLAN_TOLERANCE = 0.25
 # Absolute relative spend change at or below which a shift is treated as flat.
 _FLAT_SPEND_THRESHOLD = 0.005
 _NORMAL = statistics.NormalDist()
+_SENSITIVITY_POINTS = 81
+_SENSITIVITY_MDE_SCALE = 2.2
+_SENSITIVITY_GOAL_SCALE = 1.35
+_SENSITIVITY_RISING_SHARE = 0.8
 
 
 @dataclasses.dataclass(frozen=True)
@@ -990,6 +994,35 @@ def design_schedule(
   )
 
 
+@dataclasses.dataclass(frozen=True)
+class _NormalPowerParams:
+  """Validated normal-approximation power parameters for a design."""
+
+  target_power: float
+  z_crit: float
+  z_sum: float
+
+
+def _normal_power_params(
+    design: api.Design,
+) -> _NormalPowerParams | None:
+  """Returns validated normal power parameters for `design`, or `None`."""
+  config = design.design_config
+  alpha = float(config.alpha) if config is not None else _DEFAULT_ALPHA
+  power = float(config.power) if config is not None else _DEFAULT_POWER
+  test_type = config.test_type if config is not None else api.TestType.TWO_SIDED
+  if not (0 < alpha < 1 and 0 < power < 1):
+    return None
+  tail = alpha / 2 if test_type == api.TestType.TWO_SIDED else alpha
+  if not 0 < tail < 1:
+    return None
+  z_crit = -_NORMAL.inv_cdf(tail)
+  z_sum = z_crit + _NORMAL.inv_cdf(power)
+  if not 0 < z_sum < math.inf:
+    return None
+  return _NormalPowerParams(target_power=power, z_crit=z_crit, z_sum=z_sum)
+
+
 def conclusive_chance(
     summary: CandidateSummary, design: api.Design, goals: DesignGoals
 ) -> float | None:
@@ -997,27 +1030,117 @@ def conclusive_chance(
   if goals.target_cpic is None or not 0 < goals.target_cpic < math.inf:
     return None
   spends = _cell_spends(summary.cells, goals)
-  config = design.design_config
-  alpha = float(config.alpha) if config is not None else _DEFAULT_ALPHA
-  power = float(config.power) if config is not None else _DEFAULT_POWER
-  test_type = config.test_type if config is not None else api.TestType.TWO_SIDED
-  if not spends or not (0 < alpha < 1 and 0 < power < 1):
-    return None
-  tail = alpha / 2 if test_type == api.TestType.TWO_SIDED else alpha
-  z_crit = _NORMAL.inv_cdf(1.0 - tail)
-  z_sum = z_crit + _NORMAL.inv_cdf(power)
-  if not 0 < z_sum < math.inf:
+  params = _normal_power_params(design)
+  if not spends or params is None:
     return None
 
   holdback_cpics = _holdback_cpics(design) if goals.cpic_from_design else {}
   chances: list[float] = []
   for cell, spend in spends:
-    se_abs = cell.mde_abs / z_sum
+    se_abs = cell.mde_abs / params.z_sum
     if not 0 < se_abs < math.inf:
       return None
     cpic = holdback_cpics.get(cell.cell, goals.target_cpic)
-    chances.append(float(_NORMAL.cdf((spend / cpic) / se_abs - z_crit)))
+    chances.append(
+        float(_NORMAL.cdf((spend / cpic) / se_abs - params.z_crit))
+    )
   return min(chances)
+
+
+@dataclasses.dataclass(frozen=True)
+class SensitivityCurve:
+  """Detection power curve over true relative campaign lifts.
+
+  Attributes:
+    mde: Worst-case relative MDE across cells (fraction, e.g. 0.05 is 5%).
+    target_power: Configured target power in `(0, 1)`.
+    target_mde: Optional relative MDE goal in `(0, 1)`.
+    meets_mde: Whether `mde` meets `target_mde`, or `None` without a goal.
+    x_max: Positive upper lift bound of the curve domain.
+    points: Sorted `(lift, power)` pairs over `[0, x_max]` holding directional
+      confirmation probability (starting at `alpha / 2` for two-sided tests or
+      `alpha` for one-sided tests at `lift = 0`) and including exact `(mde,
+      target_power)`.
+  """
+
+  mde: float
+  target_power: float
+  target_mde: float | None
+  meets_mde: bool | None
+  x_max: float
+  points: tuple[tuple[float, float], ...]
+
+
+def sensitivity_curve(
+    summary: CandidateSummary,
+    design: api.Design,
+    goals: DesignGoals = DesignGoals(),
+) -> SensitivityCurve | None:
+  """Computes detection power across relative campaign lifts for a candidate.
+
+  Uses the same normal-approximation power model as `conclusive_chance` anchored
+  at `summary.max_mde` (worst-case cell MDE) and the design's configured
+  `alpha`, `power`, and `test_type`.
+
+  Args:
+    summary: Candidate summary providing `max_mde`.
+    design: Experiment design providing `alpha`, `power`, and `test_type`.
+    goals: Optional design goals providing `target_mde`.
+
+  Returns:
+    A `SensitivityCurve`, or `None` if `max_mde` or statistical parameters are
+    missing or invalid.
+  """
+  mde = float(summary.max_mde)
+  params = _normal_power_params(design)
+  if not 0 < mde < math.inf or params is None:
+    return None
+  se_rel = mde / params.z_sum
+  target_mde = goals.target_mde
+  rising_max = _SENSITIVITY_MDE_SCALE * mde
+  x_max = rising_max
+  if target_mde is not None:
+    x_max = max(x_max, _SENSITIVITY_GOAL_SCALE * target_mde)
+  if not (0 < se_rel < math.inf and 0 < x_max < math.inf):
+    return None
+  if x_max > rising_max:
+    rising_n = round(_SENSITIVITY_POINTS * _SENSITIVITY_RISING_SHARE)
+    tail_n = _SENSITIVITY_POINTS - rising_n
+    raw_grid = [rising_max * (i / (rising_n - 1)) for i in range(rising_n)] + [
+        x_max
+        if i == tail_n
+        else rising_max + (x_max - rising_max) * (i / tail_n)
+        for i in range(1, tail_n + 1)
+    ]
+  else:
+    raw_grid = [
+        x_max * (i / (_SENSITIVITY_POINTS - 1))
+        for i in range(_SENSITIVITY_POINTS)
+    ]
+  grid = [
+      lift
+      for lift in raw_grid
+      if not math.isclose(lift, mde, rel_tol=1e-12, abs_tol=0.0)
+  ]
+  lifts = sorted((*grid, mde))
+  points = tuple(
+      (
+          lift,
+          params.target_power
+          if lift == mde
+          else float(_NORMAL.cdf(lift / se_rel - params.z_crit)),
+      )
+      for lift in lifts
+  )
+  meets_mde = None if target_mde is None else mde <= target_mde
+  return SensitivityCurve(
+      mde=mde,
+      target_power=params.target_power,
+      target_mde=target_mde,
+      meets_mde=meets_mde,
+      x_max=x_max,
+      points=points,
+  )
 
 
 def national_budget_scope(

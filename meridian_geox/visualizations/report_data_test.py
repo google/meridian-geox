@@ -18,6 +18,7 @@ import datetime
 import fractions
 import itertools
 import math
+import statistics
 import types
 from typing import Any, cast
 
@@ -3515,6 +3516,140 @@ class DesignScheduleAndChanceTest(parameterized.TestCase):
     dup_df = pd.DataFrame([['1', 'a', 'b']], columns=['location', 'zip', 'zip'])
     with self.assertRaisesRegex(ValueError, 'duplicate'):
       report_data.index_targeting_map(dup_df)
+
+  def test_sensitivity_curve(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    _, design = report_test_utils.first_design(design_set)
+    goals = report_data.DesignGoals(target_mde=0.05)
+    summary = report_data.design_summaries(design_set, goals)[0]
+    curve = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(summary, design, goals),
+    )
+    self.assertAlmostEqual(curve.mde, summary.max_mde)
+    self.assertAlmostEqual(curve.target_power, 0.8)
+    self.assertAlmostEqual(cast(float, curve.target_mde), 0.05)
+    self.assertTrue(curve.meets_mde)
+    self.assertAlmostEqual(
+        curve.x_max, max(2.2 * curve.mde, 1.35 * 0.05), places=9
+    )
+    self.assertAlmostEqual(curve.points[0][0], 0.0)
+    self.assertAlmostEqual(curve.points[0][1], 0.05, places=6)
+    self.assertAlmostEqual(curve.points[-1][0], curve.x_max)
+    # Exact (mde, target_power) point is included and curve is non-decreasing.
+    mde_points = [
+        p for lift, p in curve.points if math.isclose(lift, curve.mde)
+    ]
+    self.assertLen(mde_points, 1)
+    self.assertEqual(mde_points[0], curve.target_power)
+    powers = [p for _, p in curve.points]
+    self.assertEqual(powers, sorted(powers))
+    # Verify an interior normal-approximation CDF point and grid boundaries.
+    normal = statistics.NormalDist()
+    z_crit = -normal.inv_cdf(0.05)
+    se_rel = curve.mde / (z_crit + normal.inv_cdf(0.8))
+    interior_lift, interior_power = curve.points[10]
+    self.assertAlmostEqual(
+        interior_power, normal.cdf(interior_lift / se_rel - z_crit), places=6
+    )
+
+    # design_config=None falls back to default alpha=0.1, power=0.8, two-sided.
+    no_cfg = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(
+            summary, dataclasses.replace(design, design_config=None)
+        ),
+    )
+    self.assertAlmostEqual(no_cfg.points[0][1], 0.05, places=6)
+    self.assertAlmostEqual(no_cfg.target_power, 0.8)
+
+    # Tiny alpha stays finite via -inv_cdf(tail); subnormal tail returns None.
+    tiny_alpha = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config), alpha=1e-20
+        ),
+    )
+    tiny_curve = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(summary, tiny_alpha),
+    )
+    self.assertAlmostEqual(tiny_curve.points[0][1], 5e-21)
+    underflow_alpha = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config),
+            alpha=math.nextafter(0.0, 1.0),
+        ),
+    )
+    self.assertIsNone(report_data.sensitivity_curve(summary, underflow_alpha))
+
+    # Exact mde == target_mde meets the goal.
+    exact_goal = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(
+            summary, design, report_data.DesignGoals(target_mde=curve.mde)
+        ),
+    )
+    self.assertTrue(exact_goal.meets_mde)
+
+    # One-sided alpha=0.1 starts at 0.1 at lift=0; without goal x_max=2.2*mde.
+    one_sided = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config),
+            test_type=api.TestType.ONE_SIDED,
+            power=0.85,
+        ),
+    )
+    no_goal_curve = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(summary, one_sided),
+    )
+    self.assertAlmostEqual(no_goal_curve.points[0][1], 0.1, places=6)
+    self.assertAlmostEqual(no_goal_curve.target_power, 0.85)
+    self.assertIsNone(no_goal_curve.target_mde)
+    self.assertIsNone(no_goal_curve.meets_mde)
+    self.assertAlmostEqual(no_goal_curve.x_max, 2.2 * curve.mde)
+
+    # Missed goal marks meets_mde=False and scales x_max by 2.2*mde.
+    tight_goals = report_data.DesignGoals(target_mde=0.005)
+    missed = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(summary, design, tight_goals),
+    )
+    self.assertFalse(missed.meets_mde)
+    self.assertAlmostEqual(missed.x_max, 2.2 * curve.mde)
+
+    # Large target_mde concentrates most grid points over the rising S-curve.
+    wide_goals = report_data.DesignGoals(target_mde=0.5)
+    wide = cast(
+        report_data.SensitivityCurve,
+        report_data.sensitivity_curve(summary, design, wide_goals),
+    )
+    self.assertAlmostEqual(wide.x_max, 1.35 * 0.5, places=9)
+    self.assertEqual(wide.points[-1][0], wide.x_max)
+    rising_points = [lift for lift, _ in wide.points if 0.0 < lift < wide.mde]
+    self.assertGreaterEqual(len(rising_points), 20)
+
+    # Invalid MDE or statistical parameters return None.
+    for bad_mde in (
+        float('nan'),
+        0.0,
+        1e308,
+        math.nextafter(0.0, 1.0),
+    ):
+      bad_summary = dataclasses.replace(summary, max_mde=bad_mde)
+      self.assertIsNone(
+          report_data.sensitivity_curve(bad_summary, design, goals)
+      )
+    bad_power = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config), alpha=0.1, power=0.04
+        ),
+    )
+    self.assertIsNone(report_data.sensitivity_curve(summary, bad_power, goals))
 
 
 _EFFECT = report_text.Effect

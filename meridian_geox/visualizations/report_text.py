@@ -720,6 +720,14 @@ RECOMMENDED_SUBTITLE = (
     'Which design to run, why, and whether it meets your goals.'
 )
 RECOMMENDED_TITLE = 'Recommended design'
+EXECUTIVE_VISUALS_TITLE = 'Where the test runs and what it can detect'
+EXECUTIVE_VISUALS_INTRO = (
+    'Matched treatment and control regions run side by side while the'
+    ' sensitivity curve shows the smallest campaign lift this design can'
+    ' reliably confirm.'
+)
+GEO_MAP_TITLE = 'Where does the test run?'
+SENSITIVITY_TITLE = 'What lift size can this test reliably detect?'
 DESIGN_CHECKS_TITLE = 'Design checks and next steps'
 CANDIDATE_DETAILS_TITLE = 'Candidate details and export'
 CANDIDATES_TABLE_TITLE = 'All candidate designs (ranked)'
@@ -1122,6 +1130,81 @@ def candidates_table_description(
         ' filter by group before uploading to your ad platform.'
     )
   return ' '.join(parts)
+
+
+def sensitivity_pair_digits(
+    mde: float,
+    target_mde: Optional[float] = None,
+    *,
+    meets_mde: Optional[bool] = None,
+) -> int:
+  """Returns percent digits for an MDE/goal pair so a miss never looks tied."""
+  digits = 1
+  if (
+      target_mde is not None
+      and 0 < target_mde < math.inf
+      and math.isfinite(mde)
+  ):
+    met = (mde <= target_mde) if meets_mde is None else meets_mde
+    while (
+        not met
+        and digits < 4
+        and mde > target_mde
+        and format_percent(mde, digits) == format_percent(target_mde, digits)
+    ):
+      digits += 1
+  return digits
+
+
+def sensitivity_takeaway(
+    mde: float,
+    target_power: float,
+    target_mde: Optional[float] = None,
+    meets_mde: Optional[bool] = None,
+) -> str:
+  """Returns the takeaway sentence under the detection sensitivity curve."""
+  has_goal = target_mde is not None and 0 < target_mde < math.inf
+  digits = sensitivity_pair_digits(mde, target_mde, meets_mde=meets_mde)
+  base = (
+      f'Reliably confirms lifts of {format_percent(mde, digits)} or larger'
+      f' ({format_percent(target_power, 0)} chance)'
+  )
+  if not has_goal:
+    return base + '.'
+  met = (mde <= target_mde) if meets_mde is None else meets_mde
+  verb = 'meeting' if met else 'missing'
+  return (
+      f'{base}, {verb} your {format_percent(target_mde, digits)}'
+      ' sensitivity goal.'
+  )
+
+
+def geo_map_reading_guide(*, has_pretest_data: bool = True) -> str:
+  """Returns the reading guide for the design geo-assignment map."""
+  suffix = ' and pretest conversions' if has_pretest_data else ''
+  return (
+      'Colours show which geos get the change (treatment), stay as they are'
+      ' (control) or are left out (excluded). The experiment estimates one'
+      ' pooled effect per treatment group, so there is no per-geo lift. Hover a'
+      f' geo for its group{suffix}.'
+  )
+
+
+def sensitivity_reading_guide(
+    mde: float,
+    target_power: float,
+    target_mde: Optional[float] = None,
+    meets_mde: Optional[bool] = None,
+) -> str:
+  """Returns the plain-language reading guide for the sensitivity curve."""
+  digits = sensitivity_pair_digits(mde, target_mde, meets_mde=meets_mde)
+  return (
+      'The blue curve shows how likely this geo test is to confirm a true'
+      ' campaign lift of each size. Once the lift reaches'
+      f' {format_percent(mde, digits)} or higher (inside the green ≥'
+      f' {format_percent(target_power, 0)} zone), the test is well-powered to'
+      ' separate ad impact from everyday market variation.'
+  )
 
 
 _CI_LINE = '{level:.0%} CI: {lower} – {upper}'

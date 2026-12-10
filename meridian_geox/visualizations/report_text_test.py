@@ -1230,6 +1230,69 @@ class DesignCardCopyTest(parameterized.TestCase):
     self.assertIn('Geos CSV:', desc_minimal)
     self.assertNotIn('Targeting CSV:', desc_minimal)
 
+  def test_executive_visuals_copy_helpers(self):
+    self.assertEqual(
+        report_text.sensitivity_takeaway(0.0126, 0.8, 0.025, True),
+        'Reliably confirms lifts of 1.3% or larger (80% chance), meeting your'
+        ' 2.5% sensitivity goal.',
+    )
+    self.assertEqual(
+        report_text.sensitivity_takeaway(0.025, 0.8, 0.025),
+        'Reliably confirms lifts of 2.5% or larger (80% chance), meeting your'
+        ' 2.5% sensitivity goal.',
+    )
+    self.assertEqual(
+        report_text.sensitivity_takeaway(0.01, 0.8, 0.025, meets_mde=False),
+        'Reliably confirms lifts of 1.0% or larger (80% chance), missing your'
+        ' 2.5% sensitivity goal.',
+    )
+    self.assertEqual(
+        report_text.sensitivity_takeaway(0.032, 0.8, 0.025),
+        'Reliably confirms lifts of 3.2% or larger (80% chance), missing your'
+        ' 2.5% sensitivity goal.',
+    )
+    self.assertEqual(
+        report_text.sensitivity_takeaway(0.0254, 0.8, 0.025),
+        'Reliably confirms lifts of 2.54% or larger (80% chance), missing your'
+        ' 2.50% sensitivity goal.',
+    )
+    for invalid_goal in (float('inf'), 0.0, -0.05):
+      self.assertEqual(
+          report_text.sensitivity_takeaway(0.02, 0.85, invalid_goal),
+          'Reliably confirms lifts of 2.0% or larger (85% chance).',
+      )
+    self.assertEqual(
+        report_text.sensitivity_takeaway(0.02, 0.85),
+        'Reliably confirms lifts of 2.0% or larger (85% chance).',
+    )
+    self.assertEqual(
+        report_text.sensitivity_reading_guide(0.0126, 0.8),
+        'The blue curve shows how likely this geo test is to confirm a true'
+        ' campaign lift of each size. Once the lift reaches 1.3% or higher'
+        ' (inside the green ≥ 80% zone), the test is well-powered to separate'
+        ' ad impact from everyday market variation.',
+    )
+    self.assertIn(
+        'Once the lift reaches 2.54% or higher',
+        report_text.sensitivity_reading_guide(0.0254, 0.8, 0.025),
+    )
+    self.assertIn(
+        'Once the lift reaches 2.5% or higher',
+        report_text.sensitivity_reading_guide(
+            0.0254, 0.8, 0.025, meets_mde=True
+        ),
+    )
+    self.assertTrue(
+        report_text.geo_map_reading_guide().endswith(
+            'Hover a geo for its group and pretest conversions.'
+        )
+    )
+    self.assertTrue(
+        report_text.geo_map_reading_guide(has_pretest_data=False).endswith(
+            'Hover a geo for its group.'
+        )
+    )
+
 
 class AnalysisTextTest(parameterized.TestCase):
 
