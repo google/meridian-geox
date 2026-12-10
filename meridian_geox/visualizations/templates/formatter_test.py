@@ -1853,6 +1853,54 @@ class TextAndSectionTest(absltest.TestCase):
     with self.assertRaisesRegex(ValueError, 'Badge tone'):
       formatter.Badge('Bad', tone=cast(Any, 'bogus'))
 
+  def test_chart_legends_render_and_validate(self):
+    legends = [
+        formatter.LegendSpec(
+            [formatter.LegendItem('#1A73E8', 'Treatment', 2, '50%', 'NYC')],
+            candidate='d1',
+        )
+    ]
+    spec = formatter.ChartSpec(
+        'map-chart',
+        _SIMPLE_CHART,
+        description='Takeaway line',
+        reading_guide='How to read guide',
+        legends=legends,
+    )
+    legends.append(formatter.LegendSpec([], candidate='d2'))
+    self.assertLen(spec.legends, 1)
+
+    html = _render([
+        spec,
+        formatter.CustomBlockSpec(
+            template='chart.html.jinja',
+            params={
+                'id': 'raw-chart',
+                'description': None,
+                'candidate_descriptions': None,
+                'errors': None,
+                'warnings': None,
+                'infos': None,
+                'reading_guide': None,
+                'css_class': '',
+            },
+        ),
+    ])
+    embed_idx = html.index('<chart-embed id="map-chart"></chart-embed>')
+    legend_idx = html.index('<ul class="geox-legend">')
+    footer_idx = html.index('<div class="geox-chart-footer">')
+    guide_idx = html.index('<div class="geox-guide-inline">')
+    self.assertLess(embed_idx, legend_idx)
+    self.assertLess(legend_idx, footer_idx)
+    self.assertLess(footer_idx, guide_idx)
+    self.assertIn('data-candidate="d1"', html[embed_idx:footer_idx])
+    self.assertIn('<chart-embed id="raw-chart"></chart-embed>', html)
+
+    with self.assertRaisesRegex(TypeError, 'Chart legends'):
+      _chart_spec(legends=cast(Any, ['not a legend']))
+    with self.assertRaisesRegex(TypeError, 'Chart legends'):
+      _chart_spec(legends=cast(Any, 'not a sequence'))
+
 
 if __name__ == '__main__':
   absltest.main()

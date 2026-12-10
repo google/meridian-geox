@@ -1073,6 +1073,308 @@ class DesignCardsTest(absltest.TestCase):
           min_buttons[0][1].filename, f'geox_design_{expected_tag}.csv'
       )
 
+  def test_executive_visuals_card_with_map_and_multicandidate(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    design_ids = list(design_set.designs)
+    first_design = design_set.designs[design_ids[0]]
+    all_geos = sorted(report_data.design_geos(first_design))
+    # Leave out one geo to trigger missing-polygon warning, and mark one
+    # excluded geo identically across both candidates.
+    excluded_geo = all_geos[-1]
+    missing_poly_geo = all_geos[-2]
+    for idx, design_id in enumerate(design_ids):
+      design = design_set.designs[design_id]
+      trt = {all_geos[0], all_geos[1 + idx]}
+      ctrl = set(all_geos) - trt - {excluded_geo}
+      data = cast(pd.DataFrame, design.data).copy()
+      data['conversions'] = [
+          500.0 if str(loc) == all_geos[1 + idx] else 100.0
+          for loc in data['location']
+      ]
+      design_set.designs[design_id] = dataclasses.replace(
+          design,
+          designs={
+              'cell_1': dataclasses.replace(
+                  design.designs['cell_1'], treatment_geos=trt
+              )
+          },
+          control_geos=ctrl,
+          excluded_geos={excluded_geo},
+          data=data,
+      )
+
+    poly_geos = [g for g in all_geos if g != missing_poly_geo]
+    map_config, geo_meta = self._map_config(
+        poly_geos, [f'City {g}' for g in poly_geos]
+    )
+    meta_df = pd.DataFrame({
+        'location': all_geos,
+        'geo_name': [geo_meta.get(g, f'Missing {g}') for g in all_geos],
+    })
+    goals = report_data.DesignGoals(target_mde=0.05)
+    summaries = report_data.design_summaries(design_set, goals)
+    card_spec, blocks = design_cards.executive_visuals_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        geo_metadata=meta_df,
+        map_config=map_config,
+    )
+    self.assertEqual(
+        (card_spec.id, card_spec.report_view),
+        ('executive-visuals', 'executive_only'),
+    )
+    row = next(b for b in blocks if isinstance(b, formatter.RowSpec))
+    self.assertIn(
+        f'1 geo has no matching boundary polygon and will be omitted from the'
+        f' map: Missing {missing_poly_geo} ({missing_poly_geo}).',
+        cast(Sequence[str], row.warnings),
+    )
+    self.assertEqual(row.infos, (f'Excluded geos: City {excluded_geo}',))
+    map_spec = cast(formatter.ChartSpec, row.specs[0])
+    self.assertEqual(map_spec.id, 'exec-geo-map')
+    self.assertIsNone(map_spec.description)
+    cand_descs = cast(Mapping[str, str], map_spec.candidate_descriptions)
+    self.assertEqual(
+        set(cand_descs), {summaries[0].design_id, summaries[1].design_id}
+    )
+    n_ctrl = len(all_geos) - 3
+    self.assertIn(f'City {all_geos[1]}', cand_descs[design_ids[0]])
+    self.assertIn(f'{n_ctrl} control geos.', cand_descs[design_ids[0]])
+    sens_specs = [cast(formatter.ChartSpec, s) for s in row.specs[1:]]
+    self.assertEqual(
+        [s.candidate for s in sens_specs], [s.design_id for s in summaries]
+    )
+    self.assertEqual(
+        [l.candidate for l in map_spec.legends],
+        [s.design_id for s in summaries],
+    )
+    self.assertEmpty([b for b in blocks if isinstance(b, formatter.LegendSpec)])
+
+    html = _render_card(
+        (card_spec, blocks), default_candidate=summaries[0].design_id
+    )
+    chart_specs = _extract_chart_specs(html)
+    self.assertEqual(
+        list(chart_specs),
+        ['exec-geo-map', 'exec-sensitivity-1', 'exec-sensitivity-2'],
+    )
+    self.assertNotIn('subtitle', chart_specs['exec-sensitivity-1']['title'])
+    self.assertIn('meeting your 5.0% sensitivity goal.', html)
+    map_embed_idx = html.index('<chart-embed id="exec-geo-map"></chart-embed>')
+    map_legend_idx = html.index('<ul class="geox-legend">', map_embed_idx)
+    map_guide_idx = html.index('<div class="geox-guide-inline">', map_embed_idx)
+    self.assertLess(map_embed_idx, map_legend_idx)
+    self.assertLess(map_legend_idx, map_guide_idx)
+
+    # Full polygon coverage emits no warning; >= 6 excluded geos truncate at 5;
+    # disjoint pretest data omits "and pretest conversions" from the map guide;
+    # narrow miss aligns decimals across takeaway and reading guide.
+    full_map, full_meta = self._map_config(
+        all_geos, [f'City {g}' for g in all_geos]
+    )
+    many_excl = set(all_geos[-6:])
+    unrelated_data = pd.DataFrame({
+        'date': [pd.Timestamp('2024-01-01')],
+        'location': ['unrelated_geo'],
+        'conversions': [100.0],
+    })
+    full_set = dataclasses.replace(
+        design_set,
+        designs={
+            design_ids[0]: dataclasses.replace(
+                design_set.designs[design_ids[0]],
+                control_geos=set(all_geos)
+                - {all_geos[0], all_geos[1]}
+                - many_excl,
+                excluded_geos=many_excl,
+                data=unrelated_data,
+            )
+        },
+        design_metrics=design_set.design_metrics[
+            design_set.design_metrics['design_id'] == design_ids[0]
+        ],
+    )
+    narrow_goal = report_data.DesignGoals(target_mde=0.025)
+    narrow_summary = dataclasses.replace(
+        summaries[0], max_mde=0.0254, meets_mde=False
+    )
+    _, full_blocks = design_cards.executive_visuals_card(
+        full_set,
+        goals=narrow_goal,
+        summaries=[narrow_summary],
+        geo_metadata=full_meta,
+        map_config=full_map,
+    )
+    full_row = next(b for b in full_blocks if isinstance(b, formatter.RowSpec))
+    self.assertIsNone(full_row.warnings)
+    full_info = cast(Sequence[str], full_row.infos)[0]
+    self.assertIn('and 1 more', full_info)
+    full_map_spec = cast(formatter.ChartSpec, full_row.specs[0])
+    self.assertTrue(
+        cast(str, full_map_spec.reading_guide).endswith(
+            'Hover a geo for its group.'
+        )
+    )
+    full_sens_spec = cast(formatter.ChartSpec, full_row.specs[1])
+    self.assertIn('2.54%', cast(str, full_sens_spec.description))
+    self.assertIn('2.54%', cast(str, full_sens_spec.reading_guide))
+
+    # Differing excluded_geos emit per-candidate TextSpecs; single takeaway uses
+    # shared description; NaN MDE keeps legends inside map_spec with no extra
+    # top-level LegendSpecs.
+    design_set.designs[design_ids[1]] = dataclasses.replace(
+        design_set.designs[design_ids[1]], excluded_geos=set()
+    )
+    nan_summaries = [
+        dataclasses.replace(s, max_mde=float('nan')) for s in summaries
+    ]
+    _, mixed_blocks = design_cards.executive_visuals_card(
+        design_set,
+        goals=report_data.DesignGoals(),
+        summaries=[nan_summaries[0]],
+        geo_metadata=meta_df,
+        map_config=map_config,
+    )
+    mixed_row = next(
+        b for b in mixed_blocks if isinstance(b, formatter.RowSpec)
+    )
+    shared_map = cast(formatter.ChartSpec, mixed_row.specs[0])
+    self.assertLen(mixed_row.specs, 2)
+    fallback_callout = cast(formatter.CalloutSpec, mixed_row.specs[1])
+    self.assertEqual(fallback_callout.tone, 'warning')
+    self.assertEqual(fallback_callout.candidate, design_ids[0])
+    self.assertIn('MDE could not be evaluated', fallback_callout.text)
+    self.assertIsNotNone(shared_map.description)
+    self.assertIsNone(shared_map.candidate_descriptions)
+    self.assertLen(shared_map.legends, 1)
+    self.assertEmpty(
+        [b for b in mixed_blocks if isinstance(b, formatter.LegendSpec)]
+    )
+
+    _, diff_excl_blocks = design_cards.executive_visuals_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        geo_metadata=meta_df,
+        map_config=map_config,
+    )
+    diff_row = next(
+        b for b in diff_excl_blocks if isinstance(b, formatter.RowSpec)
+    )
+    self.assertIsNone(diff_row.infos)
+    excl_texts = [
+        b for b in diff_excl_blocks if isinstance(b, formatter.TextSpec)
+    ]
+    self.assertLen(excl_texts, 1)
+    self.assertEqual(excl_texts[0].candidate, design_ids[0])
+
+  def test_executive_visuals_card_without_map_and_edge_cases(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2,
+        types=[api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+        target_budget=None,
+    )
+    design_ids = list(design_set.designs)
+    shared_ctrl = set.intersection(
+        *({str(g) for g in d.control_geos} for d in design_set.designs.values())
+    )
+    excluded = sorted(shared_ctrl)[-1]
+    for did in design_ids:
+      design_set.designs[did] = dataclasses.replace(
+          design_set.designs[did],
+          control_geos=set(design_set.designs[did].control_geos) - {excluded},
+          excluded_geos={excluded},
+      )
+    goals = report_data.DesignGoals(target_mde=0.005)
+    # summaries=None computes summaries internally; shared excluded_geos emit
+    # an unscoped detail TextSpec when map_config is None.
+    card = design_cards.executive_visuals_card(design_set, goals=goals)
+    shared_notes = [
+        b
+        for b in card[1]
+        if isinstance(b, formatter.TextSpec)
+        and b.detail
+        and b.candidate is None
+    ]
+    self.assertLen(shared_notes, 1)
+    self.assertIn(f'Excluded geos: {excluded}', shared_notes[0].text)
+    html = _render_card(card, default_candidate=design_ids[0])
+    self.assertIn('Map boundaries not configured', html)
+    self.assertIn(
+        'Pass map_config and geo_metadata from map_config_from_table(...)', html
+    )
+    self.assertIn('<ul class="geox-legend">', html)
+    self.assertIn('missing your 0.5% sensitivity goal.', html)
+    chart_specs = _extract_chart_specs(html)
+    self.assertEqual(
+        list(chart_specs),
+        ['exec-sensitivity-1', 'exec-sensitivity-2'],
+    )
+    self.assertIn(
+        'Least-sensitive cell',
+        chart_specs['exec-sensitivity-1']['title']['subtitle'],
+    )
+
+    # Differing excluded_geos without a map emit candidate-scoped TextSpecs.
+    design_set.designs[design_ids[1]] = dataclasses.replace(
+        design_set.designs[design_ids[1]], excluded_geos=set()
+    )
+    diff_card = design_cards.executive_visuals_card(design_set, goals=goals)
+    cand_notes = [
+        b
+        for b in diff_card[1]
+        if isinstance(b, formatter.TextSpec) and b.detail
+    ]
+    self.assertLen(cand_notes, 1)
+    self.assertEqual(cand_notes[0].candidate, design_ids[0])
+
+    # Non-finite MDE renders a candidate-scoped warning callout beside legends,
+    # and tied multi-cell MDEs list all bottleneck cells in the subtitle.
+    summaries = report_data.design_summaries(design_set, goals)
+    tied_cells = {
+        k: dataclasses.replace(v, mde=0.04)
+        for k, v in summaries[0].cells.items()
+    }
+    tied_summary = dataclasses.replace(
+        summaries[0], cells=tied_cells, max_mde=0.04
+    )
+    nan_summary = dataclasses.replace(summaries[1], max_mde=float('nan'))
+    mixed_card = design_cards.executive_visuals_card(
+        design_set,
+        goals=report_data.DesignGoals(),
+        summaries=[tied_summary, nan_summary],
+    )
+    mixed_row = next(
+        b for b in mixed_card[1] if isinstance(b, formatter.RowSpec)
+    )
+    callouts = [
+        b for b in mixed_row.specs if isinstance(b, formatter.CalloutSpec)
+    ]
+    self.assertLen(callouts, 1)
+    self.assertEqual(callouts[0].candidate, nan_summary.design_id)
+    self.assertIn('MDE could not be evaluated', callouts[0].text)
+    mixed_html = _render_card(
+        mixed_card, default_candidate=tied_summary.design_id
+    )
+    mixed_specs = _extract_chart_specs(mixed_html)
+    self.assertEqual(list(mixed_specs), ['exec-sensitivity-1'])
+    self.assertEqual(
+        mixed_specs['exec-sensitivity-1']['title']['subtitle'],
+        'Least-sensitive cells: '
+        + ', '.join(c.label for c in tied_cells.values()),
+    )
+    self.assertIn('Map boundaries not configured', mixed_html)
+    self.assertIn('<ul class="geox-legend">', mixed_html)
+
+    with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
+      design_cards.executive_visuals_card(
+          api.DesignSet(designs={}, design_metrics=pd.DataFrame()),
+          goals=report_data.DesignGoals(),
+      )
+
 
 class DataQualityCardTest(parameterized.TestCase):
 

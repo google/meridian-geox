@@ -21,6 +21,7 @@ limitations under the License.
   {% include "findings.html.jinja" %}
   <div class="geox-chart-content">
     <chart-embed id="{{ id }}"></chart-embed>
+    {% for legend in (legends|default(none) or ()) %}{{ legend }}{% endfor %}
     {% if description or candidate_descriptions or reading_guide %}
       {{ takeaway_footer(id, candidate_descriptions, description, reading_guide) }}
     {% endif %}

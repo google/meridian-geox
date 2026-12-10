@@ -1524,3 +1524,193 @@ def candidate_details_card(
       ),
       tuple(blocks),
   )
+
+
+def executive_visuals_card(
+    design_set: api.DesignSet,
+    *,
+    goals: report_data.DesignGoals,
+    summaries: Sequence[report_data.CandidateSummary] | None = None,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+    map_config: maps.MapConfig | None = None,
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+  """Builds Card 2 (`Where the test runs and what it can detect`)."""
+  ranked = list(
+      summaries
+      if summaries is not None
+      else report_data.design_summaries(design_set, goals)
+  )
+  if not ranked:
+    raise ValueError('design_set must contain at least one scored candidate.')
+
+  names = report_data.normalize_geo_metadata(geo_metadata)
+  designs_by_id = {
+      summary.design_id: design_set.designs[summary.design_id]
+      for summary in ranked
+  }
+  takeaways: dict[str, str] = {}
+  excluded_by_candidate: list[tuple[str, str | None]] = []
+  legends: list[formatter.LegendSpec] = []
+  sensitivity_blocks: list[formatter.Spec] = []
+
+  for summary in ranked:
+    design = designs_by_id[summary.design_id]
+    if map_config is not None:
+      cell_splits = report_data.treatment_cell_splits(design, names)
+      takeaways[summary.design_id] = report_text.geo_map_takeaway(
+          [
+              (c.label, c.n_geos, c.share, c.largest_geo, c.largest_share)
+              for c in cell_splits
+          ],
+          n_control=len({str(g) for g in design.control_geos}),
+      )
+    excluded_note = None
+    if design.excluded_geos:
+      excluded_list = summarizer_base.format_geo_list(
+          design.excluded_geos, names, max_items=5
+      )
+      excluded_note = f'Excluded geos: {excluded_list}'
+    excluded_by_candidate.append((summary.design_id, excluded_note))
+    legends.append(
+        maps.assignment_legend(design, names, candidate=summary.design_id)
+    )
+    curve = report_data.sensitivity_curve(summary, design, goals)
+    if curve is not None:
+      subtitle = None
+      if len(summary.cells) > 1:
+        bottlenecks = [
+            c.label
+            for c in summary.cells.values()
+            if math.isfinite(c.mde)
+            and math.isclose(c.mde, curve.mde, rel_tol=1e-9, abs_tol=0.0)
+        ]
+        if len(bottlenecks) == 1:
+          subtitle = f'Least-sensitive cell: {bottlenecks[0]}'
+        elif bottlenecks:
+          subtitle = f'Least-sensitive cells: {", ".join(bottlenecks)}'
+      framing = charts.Framing(
+          title=report_text.SENSITIVITY_TITLE,
+          subtitle=subtitle,
+          reading_guide=report_text.sensitivity_reading_guide(
+              curve.mde,
+              curve.target_power,
+              curve.target_mde,
+              curve.meets_mde,
+          ),
+          takeaway=report_text.sensitivity_takeaway(
+              curve.mde,
+              curve.target_power,
+              curve.target_mde,
+              curve.meets_mde,
+          ),
+      )
+      sensitivity_blocks.append(
+          summarizer_base.chart_spec(
+              f'exec-sensitivity-{summary.rank}',
+              design_charts.sensitivity_curve_chart(curve),
+              framing,
+              candidate=summary.design_id,
+          )
+      )
+    else:
+      sensitivity_blocks.append(
+          formatter.CalloutSpec(
+              title=report_text.SENSITIVITY_TITLE,
+              text=(
+                  'Sensitivity curve unavailable: MDE could not be evaluated'
+                  ' for this candidate.'
+              ),
+              tone='warning',
+              candidate=summary.design_id,
+          )
+      )
+
+  unique_excluded = {note for _, note in excluded_by_candidate}
+  if len(unique_excluded) == 1:
+    shared_excluded = next(iter(unique_excluded))
+    candidate_excluded_notes: list[formatter.Spec] = []
+  else:
+    shared_excluded = None
+    candidate_excluded_notes = [
+        formatter.TextSpec(note, detail=True, candidate=cand_id)
+        for cand_id, note in excluded_by_candidate
+        if note is not None
+    ]
+
+  blocks: list[formatter.Spec] = [
+      formatter.CalloutSpec(report_text.EXECUTIVE_VISUALS_INTRO, tone='neutral')
+  ]
+  if map_config is None:
+    blocks.append(
+        formatter.CalloutSpec(
+            title='Map boundaries not configured',
+            text=(
+                'Pass map_config and geo_metadata from'
+                ' map_config_from_table(...) to render the region boundary map.'
+            ),
+        )
+    )
+    blocks.append(formatter.RowSpec([*legends, *sensitivity_blocks]))
+    if shared_excluded is not None:
+      blocks.append(formatter.TextSpec(shared_excluded, detail=True))
+    blocks.extend(candidate_excluded_notes)
+  else:
+    map_chart = maps.assignment_map(
+        designs_by_id,
+        map_config,
+        names,
+        selected_design_id=ranked[0].design_id,
+    )
+    all_locations = set().union(
+        *(report_data.design_geos(d) for d in designs_by_id.values())
+    )
+    missing_warning = summarizer_base.missing_boundaries_warning(
+        all_locations, map_config, names
+    )
+    warnings = [missing_warning] if missing_warning else None
+    has_pretest = any(
+        not report_data.design_geos(d).isdisjoint(
+            report_data.conversion_totals_by_geo(d.data, d.excluded_dates)
+        )
+        for d in designs_by_id.values()
+    )
+    map_guide = report_text.geo_map_reading_guide(has_pretest_data=has_pretest)
+    unique_takeaways = set(takeaways.values())
+    if len(unique_takeaways) == 1:
+      map_framing = charts.Framing(
+          title=report_text.GEO_MAP_TITLE,
+          reading_guide=map_guide,
+          takeaway=next(iter(unique_takeaways)),
+      )
+      candidate_descriptions = None
+    else:
+      map_framing = charts.Framing(
+          title=report_text.GEO_MAP_TITLE,
+          reading_guide=map_guide,
+      )
+      candidate_descriptions = takeaways
+    map_spec = summarizer_base.chart_spec(
+        'exec-geo-map',
+        map_chart,
+        map_framing,
+        candidate_descriptions=candidate_descriptions,
+        legends=legends,
+    )
+    infos = [shared_excluded] if shared_excluded else None
+    blocks.append(
+        formatter.RowSpec(
+            [map_spec, *sensitivity_blocks],
+            warnings=warnings,
+            infos=infos,
+        )
+    )
+    blocks.extend(candidate_excluded_notes)
+
+  return (
+      formatter.CardSpec(
+          id='executive-visuals',
+          title=report_text.EXECUTIVE_VISUALS_TITLE,
+          report_view='executive_only',
+      ),
+      tuple(blocks),
+  )

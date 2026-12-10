@@ -127,7 +127,10 @@ class DesignSummarizerTest(absltest.TestCase):
     )
     self.assertIn('Incremental spend', html)
     self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target iCPA €6.50', html)
-    self.assertEqual(_extract_chart_specs(html), {})
+    self.assertEqual(
+        list(_extract_chart_specs(html)),
+        ['exec-sensitivity-1', 'exec-sensitivity-2'],
+    )
 
   def test_summarize_default_goals_and_unscored_leading_design(self):
     holdback_set = report_test_utils.make_design_set(
@@ -324,6 +327,38 @@ class DesignSummarizerTest(absltest.TestCase):
       design_summarizer.DesignSummarizer(
           targeting_map=pd.DataFrame({'postal_code': ['10001']})
       )
+
+  def test_summarize_includes_executive_visuals_card(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    geos = report_test_utils.locations(12)
+    map_config, geo_metadata = maps.map_config_from_table(
+        report_test_utils.boundary_table(geos), region_name='United States'
+    )
+    html_with_map = design_summarizer.DesignSummarizer(
+        currency_symbol='$', geo_metadata=geo_metadata, map_config=map_config
+    ).summarize(design_set, target_mde=0.05, target_budget=12_000.0)
+    self.assertIn('id="executive-visuals"', html_with_map)
+    self.assertIn('Where the test runs and what it can detect', html_with_map)
+    self.assertIn('exec-geo-map', html_with_map)
+    self.assertIn('exec-sensitivity-1', html_with_map)
+    self.assertIn(f'Geo {geos[0]}', html_with_map)
+    self.assertLess(
+        html_with_map.index('id="scenario"'),
+        html_with_map.index('id="executive-visuals"'),
+    )
+    self.assertLess(
+        html_with_map.index('id="executive-visuals"'),
+        html_with_map.index('id="design-details"'),
+    )
+
+    html_no_map = design_summarizer.DesignSummarizer().summarize(
+        design_set, target_mde=0.05
+    )
+    self.assertIn('id="executive-visuals"', html_no_map)
+    self.assertIn('Map boundaries not configured', html_no_map)
+    self.assertIn('exec-sensitivity-1', html_no_map)
 
 
 if __name__ == '__main__':

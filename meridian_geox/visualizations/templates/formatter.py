@@ -219,6 +219,8 @@ class ChartSpec(_Scoped):
     candidate_descriptions: Takeaway of each design by design ID, shown above
       `description`, for charts that follow the design selection; only the
       selected design's takeaway shows.
+    legends: Optional legends shown under the chart, above its takeaway and
+      reading guide.
   """
 
   id: str
@@ -230,10 +232,14 @@ class ChartSpec(_Scoped):
   reading_guide: str | None = None
   css_class: str = ''
   candidate_descriptions: Mapping[str, str] | None = None
+  legends: Sequence['LegendSpec'] = ()
 
   def __post_init__(self):
     _freeze_findings(self, 'Chart')
     _freeze_candidate_descriptions(self, 'Chart')
+    object.__setattr__(
+        self, 'legends', _typed_tuple(self.legends, LegendSpec, 'Chart legends')
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -922,6 +928,9 @@ def _create_spec_html(
   }
   if isinstance(spec, ChartSpec):
     params['id'] = page.register_chart(spec)
+    params['legends'] = [
+        _create_spec_html(template_env, page, legend) for legend in spec.legends
+    ]
   elif isinstance(spec, TableSpec):
     page.register_id(spec.id)
   elif isinstance(spec, StatsSectionSpec):
