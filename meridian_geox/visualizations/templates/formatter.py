@@ -31,6 +31,7 @@ import math
 import os
 import re
 import string
+import types
 from typing import Any, Literal, get_args
 
 import jinja2
@@ -111,6 +112,20 @@ def _freeze_findings(
       object.__setattr__(spec, name, _findings_tuple(values, f'{owner} {name}'))
 
 
+def _freeze_candidate_descriptions(
+    spec: 'ChartSpec | TableSpec', owner: str
+) -> None:
+  """Stores the per-design takeaways of `spec` as a validated read-only map."""
+  if spec.candidate_descriptions is not None:
+    object.__setattr__(
+        spec,
+        'candidate_descriptions',
+        _candidate_texts(
+            spec.candidate_descriptions, f'{owner} candidate_descriptions'
+        ),
+    )
+
+
 def _field_value(item: Any, name: str) -> Any:
   """Reads key or attribute `name` from a mapping or object."""
   return (
@@ -135,6 +150,21 @@ def _validate_http_links(
     if not url.startswith(('https://', 'http://')):
       raise ValueError(f'{owner} links must be http(s) URLs, got {url!r}.')
   return normalized
+
+
+def _candidate_texts(
+    texts: Mapping[str, str], owner: str
+) -> Mapping[str, str]:
+  """Returns a read-only copy of per-design texts, checking they're strings."""
+  if not isinstance(texts, Mapping) or not all(
+      isinstance(key, str) and isinstance(value, str)
+      for key, value in texts.items()
+  ):
+    raise TypeError(f'{owner} must map design IDs to strings.')
+  # The page can never select an empty design ID, so its text would never show.
+  if '' in texts:
+    raise ValueError(f'{owner} must not have an empty design ID.')
+  return types.MappingProxyType(dict(texts))
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
@@ -186,6 +216,9 @@ class ChartSpec(_Scoped):
     reading_guide: "How to read" text: a popover in the Full report, inline
       otherwise.
     css_class: Extra CSS class of the chart frame.
+    candidate_descriptions: Takeaway of each design by design ID, shown above
+      `description`, for charts that follow the design selection; only the
+      selected design's takeaway shows.
   """
 
   id: str
@@ -196,9 +229,11 @@ class ChartSpec(_Scoped):
   infos: Sequence['str | Finding'] | None = None
   reading_guide: str | None = None
   css_class: str = ''
+  candidate_descriptions: Mapping[str, str] | None = None
 
   def __post_init__(self):
     _freeze_findings(self, 'Chart')
+    _freeze_candidate_descriptions(self, 'Chart')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -243,6 +278,9 @@ class TableSpec(_Scoped):
     row_buttons: Optional inline action buttons per row rendered in a trailing
       column.
     row_buttons_header: Header text for the `row_buttons` column.
+    candidate_descriptions: Takeaway of each design by design ID, shown above
+      `description`; only the selected design's takeaway shows.
+    reading_guide: "How to read" text, as for charts; needs an `id`.
   """
 
   column_headers: Sequence[str]
@@ -259,6 +297,8 @@ class TableSpec(_Scoped):
   collapsed_summary: str | None = None
   row_buttons: Sequence[Sequence['Button']] | None = None
   row_buttons_header: str = 'Export'
+  candidate_descriptions: Mapping[str, str] | None = None
+  reading_guide: str | None = None
 
   def __post_init__(self):
     headers = _sequence_tuple(self.column_headers, 'Table column_headers')
@@ -306,6 +346,9 @@ class TableSpec(_Scoped):
         _validate_tone(tone, 'Table row')
     if self.selectable and self.row_ids is None:
       raise ValueError('Selectable tables need row_ids.')
+    if self.reading_guide and not self.id:
+      raise ValueError('Tables with a reading_guide need an id.')
+    _freeze_candidate_descriptions(self, 'Table')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -879,6 +922,8 @@ def _create_spec_html(
   }
   if isinstance(spec, ChartSpec):
     params['id'] = page.register_chart(spec)
+  elif isinstance(spec, TableSpec):
+    page.register_id(spec.id)
   elif isinstance(spec, StatsSectionSpec):
     params['stats'] = _create_stats_htmls(template_env, spec.stats)
   elif isinstance(spec, RowSpec):
@@ -904,17 +949,26 @@ class _Page:
   def __init__(self):
     self.charts: dict[str, Any] = {}
     self.resources: dict[str, str] = {}
+    # Element IDs of the page's charts and tables.
+    self.ids: set[str] = set()
+
+  def register_id(self, element_id: str) -> None:
+    """Reserves a non-empty chart or table element ID on the page."""
+    if not element_id:
+      return
+    if element_id in self.ids:
+      raise ValueError(f'Duplicate element id {element_id!r}.')
+    self.ids.add(element_id)
 
   def register_chart(self, spec: ChartSpec) -> str:
     """Stores a chart and returns its page-unique element ID."""
     chart_id = spec.id
-    if chart_id in self.charts:
-      raise ValueError(f'Duplicate chart id {chart_id!r}.')
     if not chart_id:
       n = len(self.charts) + 1
-      while f'geox-chart-{n}' in self.charts:
+      while f'geox-chart-{n}' in self.ids:
         n += 1
       chart_id = f'geox-chart-{n}'
+    self.register_id(chart_id)
     self.charts[chart_id] = self.hoist(json.loads(spec.chart_json))
     return chart_id
 

@@ -676,10 +676,26 @@ class CreateSummaryHtmlTest(absltest.TestCase):
   def test_duplicate_chart_id_raises(self):
     env = formatter.create_template_env()
     chart = formatter.ChartSpec('same', _SIMPLE_CHART)
-    with self.assertRaisesRegex(ValueError, 'Duplicate chart id'):
+    with self.assertRaisesRegex(ValueError, 'Duplicate element id'):
       formatter.create_card_html(
           env, formatter.CardSpec('c', 'C'), [chart, chart]
       )
+
+  def test_duplicate_table_id_raises(self):
+    chart = formatter.ChartSpec('same', _SIMPLE_CHART)
+    table = formatter.TableSpec(['a'], [['1']], id='same')
+    for specs in ([table, table], [chart, table], [table, chart]):
+      with self.subTest(kinds=[type(spec).__name__ for spec in specs]):
+        env = formatter.create_template_env()
+        with self.assertRaisesRegex(ValueError, "Duplicate element id 'same'"):
+          formatter.create_card_html(env, formatter.CardSpec('c', 'C'), specs)
+
+  def test_auto_chart_id_skips_table_ids(self):
+    html = _render([
+        formatter.TableSpec(['a'], [['1']], id='geox-chart-1'),
+        _chart_spec(),
+    ])
+    self.assertIn('<chart-embed id="geox-chart-2">', html)
 
   def test_reused_env_resets_after_create_summary_html(self):
     env = formatter.create_template_env()
@@ -876,6 +892,35 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     self.assertIn("SELECTION_SIGNAL = 'geox_selected_design'", html)
     self.assertIn('.vega-bindings', html)
     self.assertNotIn('innerHTML', html)
+
+  def test_table_reading_guide(self):
+    html = _render([
+        formatter.TableSpec(
+            ['Option'],
+            [['1']],
+            id='ranked',
+            selectable=True,
+            row_ids=['a'],
+            candidate_descriptions={'a': 'Takeaway'},
+            reading_guide='Read <this>',
+        )
+    ])
+    for expected in (
+        '<div class="geox-chart-footer">',
+        'aria-controls="ranked-tip">ⓘ How to read</button>',
+        '<span class="geox-guide-pop" id="ranked-tip">Read &lt;this&gt;</span>',
+        (
+            '<div class="geox-guide-inline"><strong>How to read:</strong>'
+            ' Read &lt;this&gt;</div>'
+        ),
+        'chart-table table.geox-selectable { border-collapse: separate;',
+        # The cells carry the selected fill, inside the rounded corners.
+        '.geox-selectable tr.geox-selected td { background:',
+    ):
+      self.assertIn(expected, html)
+    self.assertLess(
+        html.index('→ Takeaway'), html.index('aria-controls="ranked-tip"')
+    )
 
   def test_write_html(self):
     tmp = self.enter_context(tempfile.TemporaryDirectory())
@@ -1106,12 +1151,7 @@ class SpecValidationTest(parameterized.TestCase):
       formatter.StatsSpec('Title', '10', tone='fail')  # type: ignore[arg-type]
 
 
-class TableSpecTest(absltest.TestCase):
-
-  def _table(self, **kwargs):
-    return formatter.TableSpec(
-        ['a'], [['1'], ['2']], title='T', id='t', **kwargs
-    )
+class TableSpecTest(parameterized.TestCase):
 
   def test_valid(self):
     headers = ['a']
@@ -1127,30 +1167,125 @@ class TableSpecTest(absltest.TestCase):
     self.assertEqual(table.row_values, (('1',), ('2',)))
     self.assertEqual(table.row_ids, ('x', 'y'))
 
-  def test_row_lengths_must_match(self):
-    with self.assertRaisesRegex(ValueError, 'column_headers'):
-      formatter.TableSpec(['a', 'b'], [['1']])
-    with self.assertRaisesRegex(ValueError, 'row_ids'):
-      self._table(row_ids=['x'])
-    with self.assertRaisesRegex(ValueError, 'row_tones'):
-      self._table(row_tones=['info'])
+  @parameterized.named_parameters(
+      (
+          'row_shorter_than_headers',
+          dict(column_headers=['a', 'b'], row_values=[['1']]),
+          'column_headers',
+      ),
+      ('too_few_row_ids', dict(row_ids=['x']), 'row_ids'),
+      ('too_few_row_tones', dict(row_tones=['info']), 'row_tones'),
+      ('selectable_without_row_ids', dict(selectable=True), 'row_ids'),
+      (
+          'reading_guide_without_id',
+          dict(id='', reading_guide='Read'),
+          'reading_guide need an id',
+      ),
+      (
+          'unsupported_first_tone',
+          dict(row_tones=['warn', 'info']),
+          'Unsupported Table row tone',
+      ),
+      (
+          'unsupported_last_tone',
+          dict(row_tones=['info', 'warn']),
+          'Unsupported Table row tone',
+      ),
+  )
+  def test_rejects_invalid_values(self, overrides, message):
+    kwargs = dict(
+        column_headers=['a'], row_values=[['1'], ['2']], title='T', id='t'
+    )
+    with self.assertRaisesRegex(ValueError, message):
+      formatter.TableSpec(**(kwargs | overrides))
 
-  def test_selectable_needs_row_ids(self):
-    with self.assertRaisesRegex(ValueError, 'row_ids'):
-      self._table(selectable=True)
+  @parameterized.named_parameters(
+      ('string_headers', dict(column_headers='ab', row_values=[['1', '2']])),
+      ('string_rows', dict(column_headers=['a'], row_values='1')),
+      ('string_row', dict(column_headers=['a', 'b'], row_values=['12'])),
+      (
+          'string_warnings',
+          dict(column_headers=['a'], row_values=[['1']], warnings='Failed'),
+      ),
+  )
+  def test_rejects_scalar_sequences(self, kwargs):
+    with self.assertRaisesRegex(TypeError, 'sequence of items'):
+      formatter.TableSpec(**cast(Any, kwargs))
 
-  def test_rejects_invalid_row_tones_and_scalar_sequences(self):
-    for bad_tones in (['warn', 'info'], ['info', 'warn']):
-      with self.assertRaisesRegex(ValueError, 'Unsupported Table row tone'):
-        self._table(row_tones=cast(Any, bad_tones))
-    with self.assertRaisesRegex(TypeError, 'sequence of items'):
-      formatter.TableSpec(cast(Any, 'ab'), [['1', '2']])
-    with self.assertRaisesRegex(TypeError, 'sequence of items'):
-      formatter.TableSpec(['a'], cast(Any, '1'))
-    with self.assertRaisesRegex(TypeError, 'sequence of items'):
-      formatter.TableSpec(['a', 'b'], cast(Any, ['12']))
-    with self.assertRaisesRegex(TypeError, 'sequence of items'):
-      self._table(warnings=cast(Any, 'Check failed'))
+
+class CandidateDescriptionsTest(parameterized.TestCase):
+
+  def test_render_per_design_before_the_shared_description(self):
+    html = _render([
+        _chart_spec(
+            description='Shared',
+            candidate_descriptions={'a': 'Chart <a>', 'b': 'Chart b'},
+        ),
+        _chart_spec(candidate_descriptions={'a': 'Only'}),
+        formatter.TableSpec(
+            ['Option'],
+            [['1']],
+            description='Columns',
+            candidate_descriptions={'a': 'Table <a>'},
+        ),
+    ])
+    for expected in (
+        (
+            '<chart-description class="geox-takeaway" data-candidate="a">'
+            '→ Chart &lt;a&gt;</chart-description>'
+        ),
+        (
+            '<chart-description class="geox-takeaway" data-candidate="b">'
+            '→ Chart b</chart-description>'
+        ),
+        (
+            '<chart-description class="geox-takeaway" data-candidate="a">'
+            '→ Only</chart-description>'
+        ),
+        (
+            '<chart-description class="geox-takeaway" data-candidate="a">'
+            '→ Table &lt;a&gt;</chart-description>'
+        ),
+    ):
+      self.assertIn(expected, html)
+    self.assertNotIn('→ Columns', html)
+    self.assertLess(html.index('→ Chart b'), html.index('→ Shared'))
+    self.assertLess(
+        html.index('→ Table &lt;a&gt;'),
+        html.index('<div class="chart-table-description">Columns</div>'),
+    )
+
+  def test_stores_read_only_copies(self):
+    texts = {'a': 'A'}
+    specs = (
+        _chart_spec(candidate_descriptions=texts),
+        formatter.TableSpec(['x'], [['1']], candidate_descriptions=texts),
+    )
+    texts['b'] = 'B'
+    for spec in specs:
+      stored = cast(Any, spec.candidate_descriptions)
+      self.assertEqual(dict(stored), {'a': 'A'})
+      with self.assertRaises(TypeError):
+        stored['b'] = 'B'
+
+  @parameterized.named_parameters(
+      ('non_string_text', {'a': 1}),
+      ('non_string_id', {1: 'A'}),
+      ('pairs', [('a', 'A')]),
+      ('string', 'a'),
+  )
+  def test_rejects_non_string_mappings(self, texts):
+    with self.assertRaisesRegex(TypeError, 'Chart candidate_descriptions'):
+      _chart_spec(candidate_descriptions=texts)
+    with self.assertRaisesRegex(TypeError, 'Table candidate_descriptions'):
+      formatter.TableSpec(['x'], [['1']], candidate_descriptions=texts)
+
+  def test_rejects_an_empty_design_id(self):
+    texts = {'a': 'A', '': 'Never shown'}
+    with self.assertRaisesRegex(ValueError, 'empty design ID'):
+      _chart_spec(candidate_descriptions=texts)
+    with self.assertRaisesRegex(ValueError, 'empty design ID'):
+      formatter.TableSpec(['x'], [['1']], candidate_descriptions=texts)
 
 
 class DefaultCandidateTest(absltest.TestCase):

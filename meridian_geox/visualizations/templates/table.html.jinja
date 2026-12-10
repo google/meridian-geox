@@ -14,13 +14,16 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
-{% from "macros.html.jinja" import scope, render_button %}
+{% from "macros.html.jinja" import guide_inline, render_button, scope, takeaway_footer %}
 {% macro _cell(value) -%}
 {%- if value is not string and value.text is defined and value.tone is defined -%}
 {%- if value.tone is tone -%}<span class="geox-badge geox-tone-{{ value.tone }}">{{ value.text }}</span>{%- else -%}{{ value.text }}{%- endif -%}
 {%- else -%}{{ value }}{%- endif -%}
 {%- endmacro %}
 {% set has_row_buttons = row_buttons is defined and row_buttons is not none %}
+{# Custom blocks may render this template without the takeaway fields. #}
+{% set candidate_descriptions = candidate_descriptions if candidate_descriptions is defined else none %}
+{% set reading_guide = reading_guide if reading_guide is defined else none %}
 <chart-table {% if id %}id="{{ id }}" {% endif %}{{ scope(report_view, candidate) }}>
   {% include "findings.html.jinja" %}
   {% if title %}
@@ -61,7 +64,13 @@ limitations under the License.
   {% if collapsed_summary %}
   </details>
   {% endif %}
+  {% if candidate_descriptions or reading_guide %}
+    {{ takeaway_footer(id, candidate_descriptions, none, reading_guide) }}
+  {% endif %}
   {% if description %}
     <div class="chart-table-description">{{ description }}</div>
+  {% endif %}
+  {% if reading_guide %}
+    {{ guide_inline(reading_guide) }}
   {% endif %}
 </chart-table>

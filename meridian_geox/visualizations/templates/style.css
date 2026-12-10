@@ -90,14 +90,15 @@ card {
 card-title { display: block; margin: 0; color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif; font-size: 28px; line-height: 50px; font-weight: 400; }
 card h3 { color: var(--geox-text); font-family: 'Google Sans', sans-serif; font-size: 20px; font-weight: 400; margin: 16px 0 8px; }
 card-subtitle { display: block; margin: 4px 0 0; color: var(--geox-muted); }
+/* A grey insights band, like the neutral callout. */
 card-cue {
-  display: inline-block;
-  margin: 8px 0 0;
-  padding: 2px 10px;
-  border-radius: 12px;
-  background: var(--geox-blue-light);
-  color: var(--geox-blue);
-  font-size: 12px;
+  background: #eee url('https://www.gstatic.com/images/icons/material/system/svg/insights_24px.svg') no-repeat 24px center;
+  color: var(--geox-text);
+  display: block;
+  font-size: 16px;
+  line-height: 24px;
+  margin: 8px 0 16px;
+  padding: 22px 24px 22px 72px;
 }
 .geox-row { align-items: flex-start; display: flex; flex-wrap: wrap; gap: 24px; }
 .geox-row > * { flex: 1 1 360px; min-width: 0; }
@@ -130,10 +131,25 @@ chart-table table { border-collapse: collapse; font-size: 13px; width: 100%; }
 chart-table th { border-bottom: 1px solid var(--geox-border); color: var(--geox-muted); font-weight: 500; padding: 6px 8px; text-align: left; }
 chart-table td { border-bottom: 1px solid #f1f3f4; padding: 6px 8px; }
 .geox-selectable tr[data-design-id] { cursor: pointer; }
-.geox-selectable tr[data-design-id]:not(.geox-selected):hover { background: #f1f3f4; }
-.geox-row-select { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; text-align: left; }
+.geox-selectable tr[data-design-id]:not(.geox-selected):hover td { background: #f1f3f4; }
+.geox-row-select { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; text-align: left; white-space: nowrap; }
 .geox-row-select:focus-visible { border-radius: 2px; outline: 2px solid var(--geox-blue); outline-offset: 2px; }
-chart-table tr.geox-selected { background: var(--geox-blue-light); box-shadow: inset 3px 0 0 var(--geox-blue); }
+/* Rows with row_ids in a non-selectable table follow the selection too. */
+chart-table table:not(.geox-selectable) tr.geox-selected { background: var(--geox-blue-light); box-shadow: inset 3px 0 0 var(--geox-blue); }
+/* Selectable rows read as options: a bordered row with a radio dot each. The
+   cells carry the fill and the border colour, so the rounded corners stay
+   crisp and a selected row is blue on all four sides. */
+chart-table table.geox-selectable { border-collapse: separate; border-spacing: 0 6px; }
+.geox-selectable th { border-bottom: 0; }
+.geox-selectable tr[data-design-id] td { border: solid var(--geox-border); border-width: 1px 0; padding: 8px; }
+.geox-selectable tr[data-design-id] td:first-child { border-left-width: 1px; border-radius: 8px 0 0 8px; }
+.geox-selectable tr[data-design-id] td:last-child { border-radius: 0 8px 8px 0; border-right-width: 1px; }
+.geox-selectable tr.geox-selected td { background: var(--geox-blue-light); border-color: var(--geox-blue); }
+.geox-row-select::before {
+  border: 1.5px solid var(--geox-muted); border-radius: 50%; content: '';
+  display: inline-block; height: 10px; margin-right: 10px; vertical-align: -1px; width: 10px;
+}
+.geox-row-select[aria-pressed='true']::before { background: var(--geox-blue); border-color: var(--geox-blue); box-shadow: inset 0 0 0 2px #fff; }
 .geox-row-info td:last-child:not(.geox-table-actions), .geox-row-info td.geox-row-status { color: #1967d2; }
 .geox-row-success td:last-child:not(.geox-table-actions), .geox-row-success td.geox-row-status { color: var(--geox-green); }
 .geox-row-warning td:last-child:not(.geox-table-actions), .geox-row-warning td.geox-row-status { color: var(--geox-yellow); }

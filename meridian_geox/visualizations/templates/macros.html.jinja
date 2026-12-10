@@ -18,6 +18,36 @@ limitations under the License.
 {% macro scope(report_view, candidate=None) -%}
 data-report-view="{{ report_view }}"{% if candidate %} data-candidate="{{ candidate }}"{% endif %}
 {%- endmacro %}
+{# "How to read": a popover in the Full report (see summary.html.jinja). #}
+{% macro guide_tip(owner_id, reading_guide) -%}
+<chart-tools>
+  <span class="geox-guide-tip">
+    <button type="button" class="geox-guide-toggle" aria-expanded="false" aria-controls="{{ owner_id }}-tip">ⓘ How to read</button>
+    <span class="geox-guide-pop" id="{{ owner_id }}-tip">{{ reading_guide }}</span>
+  </span>
+</chart-tools>
+{%- endmacro %}
+{# "How to read" in full, for the Executive view and print. #}
+{% macro guide_inline(reading_guide) -%}
+<div class="geox-guide-inline"><strong>How to read:</strong> {{ reading_guide }}</div>
+{%- endmacro %}
+{# Takeaways on the left and "How to read" on the right, under a chart or
+   table. The page script shows the selected design's takeaway only. #}
+{% macro takeaway_footer(owner_id, candidate_descriptions, description, reading_guide) -%}
+<div class="geox-chart-footer">
+  <div>
+    {% for design_id, text in (candidate_descriptions or {}).items() %}
+      <chart-description class="geox-takeaway" data-candidate="{{ design_id }}">→ {{ text }}</chart-description>
+    {% endfor %}
+    {% if description %}
+      <chart-description class="geox-takeaway">→ {{ description }}</chart-description>
+    {% endif %}
+  </div>
+  {% if reading_guide %}
+    {{ guide_tip(owner_id, reading_guide) }}
+  {% endif %}
+</div>
+{%- endmacro %}
 {% macro doc_link(label, url) -%}
 {% if url and url.startswith(('https://', 'http://')) %}<a href="{{ url }}" target="_blank" rel="noopener">{{ label }}</a>{% endif %}
 {%- endmacro %}
