@@ -286,6 +286,14 @@ class CandidateSummary:
         for v in (self.meets_mde, self.meets_budget, self.meets_cpic)
     )
 
+  @property
+  def goals_checked(self) -> bool:
+    """Whether any goal applies to the candidate."""
+    return any(
+        v is not None
+        for v in (self.meets_mde, self.meets_budget, self.meets_cpic)
+    )
+
 
 def _uses_cell_budgets(holdback: list[CellSummary], goals: DesignGoals) -> bool:
   """Whether the candidate's holdback cells are exactly goals.cell_budgets."""
@@ -536,6 +544,29 @@ def conversion_share(part: float, total: float) -> float | None:
   return None
 
 
+def _geo_conversions(
+    design: api.Design, data: pd.DataFrame | None = None
+) -> pd.Series:
+  """Pretest conversions per geo, with negative net totals counted as zero."""
+  source = data if data is not None else design.data
+  totals = conversion_totals_by_geo(source, design.excluded_dates)
+  # `DataSchema` allows negative conversions; counting negative geos as zero
+  # keeps conversion shares within [0, 1] (+150 and -50 would give 150%).
+  return pd.Series(totals, dtype=float).clip(lower=0.0)
+
+
+def _test_periods(config: api.DesignConfig | None) -> int | None:
+  """Test duration in whole periods of `config`, or None if invalid/unset."""
+  if config is None:
+    return None
+  try:
+    return api.GRANULARITY_SPECS[config.time_granularity].to_periods(
+        config.experiment_duration
+    )
+  except ValueError:
+    return None
+
+
 def geo_split(design: api.Design, data: pd.DataFrame | None = None) -> GeoSplit:
   """Computes group geo counts and conversion shares for a design."""
   source = data if data is not None else design.data
@@ -714,11 +745,8 @@ def _prepare_bau_inputs(
       or api.DATE not in source.columns
   ):
     return None
-  try:
-    n_periods = api.GRANULARITY_SPECS[
-        design.design_config.time_granularity
-    ].to_periods(design.design_config.experiment_duration)
-  except ValueError:
+  n_periods = _test_periods(design.design_config)
+  if n_periods is None:
     return None
   dates = pd.to_datetime(source[api.DATE], errors='coerce')
   valid = dates.notna()
@@ -797,6 +825,18 @@ def treatment_bau_spend(
   return total_bau
 
 
+def _is_duplicate_series(
+    values: np.ndarray, seen: Sequence[np.ndarray]
+) -> bool:
+  """Whether `values` matches any previously seen spend series."""
+  return any(
+      np.allclose(
+          values, prev, rtol=_GOAL_REL_TOL, atol=_GOAL_REL_TOL, equal_nan=True
+      )
+      for prev in seen
+  )
+
+
 def market_bau_spend(
     design: api.Design,
     data: pd.DataFrame | None = None,
@@ -839,16 +879,7 @@ def market_bau_spend(
       return None
     values = series.to_numpy()
     # Case A multi-cell studies duplicate the same channel spend across cells.
-    if any(
-        np.allclose(
-            values,
-            prev,
-            rtol=_GOAL_REL_TOL,
-            atol=_GOAL_REL_TOL,
-            equal_nan=True,
-        )
-        for prev in seen_series
-    ):
+    if _is_duplicate_series(values, seen_series):
       continue
     cell_bau = _scale_period_spend(series, dates, n_periods)
     if cell_bau is None:
@@ -1060,13 +1091,8 @@ def aa_window(
   """Returns the held-out pretest AA evaluation window `(start, end)`."""
   source = data if data is not None else design.data
   config = design.design_config
-  if source is None or config is None or api.DATE not in source.columns:
-    return None
-  try:
-    n_periods = api.GRANULARITY_SPECS[config.time_granularity].to_periods(
-        config.experiment_duration
-    )
-  except ValueError:
+  n_periods = _test_periods(config)
+  if source is None or n_periods is None or api.DATE not in source.columns:
     return None
   dates = pd.to_datetime(source[api.DATE], errors='coerce').dropna()
   if design.excluded_dates:
@@ -1112,6 +1138,338 @@ def candidate_aa_p_value(
   if design is not None and design.designs:
     return _min_or_nan(cell.p_value for cell in design.designs.values())
   return _min_candidate_metric(design_set, design_id, 'p_value (AA)')
+
+
+# --------------------------------------------------------------------------
+# Candidate comparison.
+# --------------------------------------------------------------------------
+
+# Smallest pretest R² that designs without a config accept.
+_DEFAULT_MIN_R2 = 0.8
+# Series of `pretest_fit`.
+OBSERVED_SERIES = 'Observed'
+COUNTERFACTUAL_SERIES = 'Counterfactual'
+# Most geos in the largest-geos comparison.
+_MAX_LARGEST_GEOS = 20
+# A geo's spend and conversion shares disagree when one is at least this many
+# times the other.
+SPEND_GAP_RATIO = 1.5
+
+
+@dataclasses.dataclass(frozen=True)
+class CandidateMetrics:
+  """Metrics that compare one ranked candidate with the others.
+
+  Attributes:
+    summary: The candidate's summary.
+    chance: Chance of a conclusive result at the goals as a 0–1 fraction, or
+      None without a usable iCPA goal, valid alpha/power, or finite cell MDE
+      and spend.
+    max_cpic: Largest iCPA at which every cell's effect is still detectable;
+      NaN if unknown.
+    treatment_share: Treatment geos' share of pretest conversions as a 0–1
+      fraction, or None without positive conversion data.
+    r2: Lowest out-of-sample pretest R² over the cells (NaN if any is NaN), or
+      None if `design_metrics` has no R².
+    min_r2: Smallest R² the design search accepts.
+    aa_p_value: Lowest pretest AA p-value over the cells (NaN if any is NaN),
+      or None if unknown.
+    alpha: Significance level of the design; the AA check passes at a p-value
+      of at least this.
+  """
+
+  summary: CandidateSummary
+  chance: float | None
+  max_cpic: float
+  treatment_share: float | None
+  r2: float | None
+  min_r2: float
+  aa_p_value: float | None
+  alpha: float
+
+  @property
+  def fit_passed(self) -> bool | None:
+    """Whether `r2` reaches `min_r2`; None if `r2` is missing or not finite."""
+    if self.r2 is None or not math.isfinite(self.r2):
+      return None
+    return self.r2 >= self.min_r2
+
+  @property
+  def aa_passed(self) -> bool | None:
+    """Whether `aa_p_value` reaches `alpha`; None if missing or invalid."""
+    # NaN fails both comparisons, so it counts as unknown too.
+    if self.aa_p_value is None or not 0.0 <= self.aa_p_value <= 1.0:
+      return None
+    return self.aa_p_value >= self.alpha
+
+
+def candidate_metrics(
+    design_set: api.DesignSet,
+    summaries: Sequence[CandidateSummary],
+    goals: DesignGoals,
+) -> Sequence[CandidateMetrics]:
+  """Comparison metrics of ranked candidates.
+
+  Args:
+    design_set: Output of `run_design`.
+    summaries: Candidates from `design_summaries`, usually all of them.
+    goals: The goals that `summaries` were ranked against.
+
+  Returns:
+    One entry per summary, in the order of `summaries`.
+  """
+  metrics = []
+  for summary in summaries:
+    design = design_set.designs[summary.design_id]
+    config = design.design_config
+    metrics.append(
+        CandidateMetrics(
+            summary=summary,
+            chance=conclusive_chance(summary, design, goals),
+            max_cpic=_max_detectable_cpic(summary.cells, goals),
+            treatment_share=geo_split(design).treatment_share,
+            r2=candidate_r2(design_set, summary.design_id),
+            min_r2=(
+                float(config.min_r2) if config is not None else _DEFAULT_MIN_R2
+            ),
+            aa_p_value=candidate_aa_p_value(design_set, summary.design_id),
+            alpha=float(config.alpha) if config is not None else _DEFAULT_ALPHA,
+        )
+    )
+  return metrics
+
+
+def _geo_groups(design: api.Design) -> dict[str, str]:
+  """Group label of each design geo: treatment group, control or excluded."""
+  groups = {str(geo): _EXCLUDED_LABEL for geo in design.excluded_geos}
+  groups.update({str(geo): _CONTROL_LABEL for geo in design.control_geos})
+  for cell, label in group_labels(design).items():
+    treatment = design.designs[cell].treatment_geos
+    groups.update({str(geo): label for geo in treatment})
+  return groups
+
+
+def largest_geos(
+    design: api.Design,
+    max_geos: int = _MAX_LARGEST_GEOS,
+    data: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+  """The design geos with the most pretest conversions, and their groups.
+
+  Like `geo_split`, shares leave out the dates that the design excluded and
+  are shares of all design geos (treatment, control and excluded); geos with
+  negative net conversions count as zero.
+
+  Args:
+    design: The design.
+    max_geos: Most geos to return.
+    data: Optional data override; defaults to `design.data`.
+
+  Returns:
+    One row per geo with conversions, the largest first (ties in location
+    order), with `location`, `group` (the label of the geo's treatment group,
+    'Control' or 'Excluded'), `conversion_share`, `spend_share` (NaN without
+    spend data), `spend_ratio` (`spend_share / conversion_share`) and
+    `spend_gap` (whether one share is at least `SPEND_GAP_RATIO` times the
+    other) columns. Empty without pretest conversions.
+
+  Raises:
+    ValueError: If `max_geos` is negative.
+  """
+  if max_geos < 0:
+    raise ValueError(f'max_geos must be at least 0, got {max_geos}.')
+  columns = [
+      api.LOCATION,
+      'group',
+      'conversion_share',
+      'spend_share',
+      'spend_ratio',
+      'spend_gap',
+  ]
+  source = data if data is not None else design.data
+  if source is not None:
+    source = _lower_columns(source)
+  groups = _geo_groups(design)
+  conversions = _geo_conversions(design, source)
+  conversions = conversions[conversions.index.isin(groups)]
+  positive = conversions[conversions > 0]
+  if positive.empty:
+    return pd.DataFrame(columns=columns)
+  total_conversions = float(positive.sum())
+  result = pd.DataFrame({
+      api.LOCATION: positive.index.astype(str),
+      'conversion_share': positive.to_numpy(dtype=float) / total_conversions,
+  })
+  result = result.sort_values(
+      ['conversion_share', api.LOCATION], ascending=[False, True]
+  ).head(max_geos)
+  result['group'] = result[api.LOCATION].map(groups)
+  spend = pd.Series(dtype=float)
+  if source is not None:
+    spend_cols = list(spend_columns(source, list(design.designs)).values())
+    if spend_cols:
+      frame = _filter_excluded_dates(source, design.excluded_dates)
+      locations = frame[api.LOCATION].astype(str)
+      in_design = locations.isin(groups)
+      design_frame = frame.loc[in_design]
+      # Deduplicate shared channel spend across cells, as in market_bau_spend.
+      seen_spend: list[np.ndarray] = []
+      unique_cols: list[str] = []
+      for col in spend_cols:
+        values = design_frame[col].astype(float).to_numpy()
+        if not _is_duplicate_series(values, seen_spend):
+          seen_spend.append(values)
+          unique_cols.append(col)
+      spend_frame = design_frame[unique_cols].astype(float)
+      spend = (
+          spend_frame.where(np.isfinite(spend_frame), 0.0)
+          .sum(axis=1)
+          .groupby(locations[in_design])
+          .sum()
+      )
+  spend_total = float(spend.sum())
+  if spend_total > 0:
+    result['spend_share'] = result[api.LOCATION].map(spend) / spend_total
+  else:
+    result['spend_share'] = math.nan
+  result['spend_ratio'] = result['spend_share'] / result['conversion_share']
+  # Comparing the larger share with the smaller treats both directions alike,
+  # and the tolerance keeps an exact 3:2 split a gap despite rounding. NaN
+  # spend shares (no spend data) fail the comparison.
+  shares = result[['spend_share', 'conversion_share']].to_numpy(dtype=float)
+  larger, smaller = shares.max(axis=1), shares.min(axis=1)
+  result['spend_gap'] = larger >= SPEND_GAP_RATIO * smaller * (
+      1 - _GOAL_REL_TOL
+  )
+  return result[columns].reset_index(drop=True)
+
+
+def _counterfactual_series(
+    per_cell: api.PerCellDesign,
+) -> pd.DataFrame | None:
+  """The cell's observed and counterfactual series by date, if it has them."""
+  series = per_cell.counterfactual_conversions
+  if series is None or series.empty:
+    return None
+  # Coerced and parsed before sorting, so text dates sort chronologically and
+  # unparseable dates are dropped instead of sorting last into the AA window.
+  dates = pd.to_datetime(series['index'], errors='coerce')
+  valid = dates.notna()
+  if not valid.any():
+    return None
+  return series.loc[valid].assign(index=dates.loc[valid]).sort_values('index')
+
+
+def pretest_fit(design: api.Design) -> pd.DataFrame:
+  """Observed and counterfactual treatment-geo conversions in the pretest.
+
+  Reads the cells' `counterfactual_conversions`, which `run_design` fills but
+  `Design.export_to_json` leaves out.
+
+  Args:
+    design: The design.
+
+  Returns:
+    One row per cell, pretest date and series, with `cell` (the cell's short
+    treatment label, e.g. 'Treatment 1'), `date`, `series` ('Observed' or
+    'Counterfactual') and `conversions` columns. Cells without the series are
+    left out.
+  """
+  frames = []
+  for cell, label in group_labels(design).items():
+    series = _counterfactual_series(design.designs[cell])
+    if series is None:
+      continue
+    dates = series['index'].to_numpy()
+    for column, name in (
+        ('observed', OBSERVED_SERIES),
+        ('counterfactual', COUNTERFACTUAL_SERIES),
+    ):
+      frames.append(
+          pd.DataFrame({
+              'cell': report_text.short_label(label),
+              'date': dates,
+              'series': name,
+              api.CONVERSIONS: series[column].to_numpy(dtype=float),
+          })
+      )
+  if not frames:
+    return pd.DataFrame(columns=['cell', 'date', 'series', api.CONVERSIONS])
+  return pd.concat(frames, ignore_index=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class AaDrift:
+  """Drift of one cell's treatment geos from the counterfactual in the AA test.
+
+  The AA window is the end of the pretest, as long as the test. The model was
+  fitted without it and nothing changed in it, so any drift there is noise.
+
+  Attributes:
+    cell: The cell's short treatment label, e.g. 'Treatment 1'.
+    frame: One row per AA window period with `date`, `drift` (cumulative
+      observed minus counterfactual conversions) and `mde_effect` (the
+      cumulative effect of a lift of exactly the cell's MDE, i.e. MDE ×
+      cumulative observed conversions; NaN when the MDE is unknown) columns.
+    p_value: The cell's AA p-value.
+  """
+
+  cell: str
+  frame: pd.DataFrame
+  p_value: float
+
+  @property
+  def drift(self) -> float:
+    """Drift over the whole AA window."""
+    return float(self.frame['drift'].iloc[-1])
+
+  @property
+  def share_of_mde(self) -> float:
+    """`drift` as a fraction of the window's MDE effect.
+
+    NaN unless that effect is finite and positive.
+    """
+    effect = float(self.frame['mde_effect'].iloc[-1])
+    return self.drift / effect if 0 < effect < math.inf else math.nan
+
+
+def aa_drift(design: api.Design) -> Sequence[AaDrift]:
+  """AA drift of each cell, from the cells' counterfactual series.
+
+  Args:
+    design: The design.
+
+  Returns:
+    One entry per cell, in cell order. Empty without a design config whose
+    duration fits its granularity; cells without the series, or with fewer
+    periods than the test, are left out.
+  """
+  n_periods = _test_periods(design.design_config)
+  if n_periods is None:
+    return []
+  drifts = []
+  for cell, label in group_labels(design).items():
+    per_cell = design.designs[cell]
+    series = _counterfactual_series(per_cell)
+    if series is None or len(series) < n_periods:
+      continue
+    window = series.tail(n_periods)
+    observed = window['observed'].to_numpy(dtype=float)
+    noise = observed - window['counterfactual'].to_numpy(dtype=float)
+    drifts.append(
+        AaDrift(
+            cell=report_text.short_label(label),
+            frame=pd.DataFrame({
+                'date': window['index'].to_numpy(),
+                'drift': np.cumsum(noise),
+                'mde_effect': (
+                    per_cell.minimum_detectable_effect * np.cumsum(observed)
+                ),
+            }),
+            p_value=float(per_cell.p_value),
+        )
+    )
+  return drifts
 
 
 # --------------------------------------------------------------------------
@@ -2049,10 +2407,7 @@ def pretest_quality(
   # The checks run on the data left after the user's exclusions.
   flagged_geos = outlier_geos - user_geos
   flagged_dates = outlier_dates - user_dates
-  frame = _filter_excluded_dates(source, design.excluded_dates)
-  totals = frame.groupby(frame[api.LOCATION].astype(str))[
-      api.CONVERSIONS
-  ].sum()
+  totals = _geo_conversions(design, source)
   empty_geos = tuple(
       geo
       for geo in geos

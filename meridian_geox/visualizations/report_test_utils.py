@@ -191,6 +191,7 @@ def make_design_set(
     types: Sequence[api.ExperimentType] | None = None,
     budgets: Mapping[str, float] | None = None,
     cpics: Mapping[str, float] | None = None,
+    include_metrics: bool = False,
 ) -> api.DesignSet:
   """Returns a design set with candidates of increasing MDE and budget.
 
@@ -202,6 +203,8 @@ def make_design_set(
     types: Experiment type per cell, in order; overrides `cells`.
     budgets: Budget per cell; overrides the default constraints.
     cpics: iCPA per cell; overrides the default iCPAs.
+    include_metrics: Whether the shared pretest data has spend and
+      conversions columns (see `make_data`).
 
   Returns:
     The design set, with design metrics for every cell.
@@ -213,7 +216,7 @@ def make_design_set(
   if n_geos <= cells * 2:
     raise ValueError(f'n_geos must be > 2 x cells = {cells * 2}, got {n_geos}.')
   geos = locations(n_geos)
-  data = make_data(geos)
+  data = make_data(geos, include_metrics=include_metrics)
   designs = {}
   metrics = []
   for k in range(n_candidates):
@@ -268,6 +271,40 @@ def with_metric(
   metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
   metrics.loc[metrics['cell'] == cell, column] = value
   return dataclasses.replace(design_set, design_metrics=metrics)
+
+
+def with_counterfactuals(
+    design: api.Design, drift: float | Mapping[str, float] = 0.0
+) -> api.Design:
+  """Returns a copy whose cells have counterfactual series over the pretest.
+
+  Every cell observes 1,000 conversions per pretest date of `design.data`, and
+  its counterfactual stays `drift` below that.
+
+  Args:
+    design: Design with pretest data.
+    drift: Observed minus counterfactual conversions per period, either one
+      number for every cell or a `{cell: drift}` mapping.
+  """
+  data = cast(pd.DataFrame, design.data)
+  dates = pd.DatetimeIndex(sorted(data[api.DATE].unique()))
+  observed = np.full(len(dates), 1_000.0)
+  return dataclasses.replace(
+      design,
+      designs={
+          cell: dataclasses.replace(
+              per_cell,
+              counterfactual_conversions=pd.DataFrame({
+                  'index': dates,
+                  'observed': observed,
+                  'counterfactual': observed - (
+                      drift[cell] if isinstance(drift, Mapping) else drift
+                  ),
+              }),
+          )
+          for cell, per_cell in design.designs.items()
+      },
+  )
 
 
 def make_multicell_design(

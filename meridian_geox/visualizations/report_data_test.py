@@ -18,6 +18,7 @@ import datetime
 import fractions
 import itertools
 import math
+import types
 from typing import Any, cast
 
 from absl.testing import absltest
@@ -34,6 +35,8 @@ _HOLDBACK, _GO_DARK, _HEAVY_UP = (
     api.ExperimentType.GO_DARK,
     api.ExperimentType.HEAVY_UP,
 )
+# Stricter fit and AA thresholds than the defaults (0.8 and 0.1).
+_STRICT_CHECKS = types.MappingProxyType({'min_r2': 0.9, 'alpha': 0.6})
 
 
 class DesignGoalsTest(parameterized.TestCase):
@@ -94,6 +97,7 @@ class DesignSummariesTest(absltest.TestCase):
     summaries = report_data.design_summaries(self.design_set, goals)
     self.assertTrue(summaries[0].feasible)
     self.assertFalse(summaries[1].feasible)
+    self.assertTrue(all(s.goals_checked for s in summaries))
     self.assertTrue(summaries[0].design_id.startswith('cand0000'))
     # A max MDE equal to the goal meets it.
     at_goal = report_data.DesignGoals(target_mde=0.015)
@@ -103,6 +107,7 @@ class DesignSummariesTest(absltest.TestCase):
   def test_no_goals(self):
     summaries = report_data.design_summaries(self.design_set)
     self.assertTrue(all(s.feasible for s in summaries))
+    self.assertFalse(any(s.goals_checked for s in summaries))
 
   def test_group_labels(self):
     self.assertEqual(
@@ -402,6 +407,7 @@ class GoalChecksTest(parameterized.TestCase):
         design_set, report_data.DesignGoals(target_budget=5_000.0)
     )[0]
     self.assertIsNone(summary.meets_budget)
+    self.assertFalse(summary.goals_checked)
     self.assertEqual(summary.holdback_spend, 0.0)
 
 
@@ -689,6 +695,495 @@ class SharedGeoAndSpendHelpersTest(parameterized.TestCase):
       )
     with self.assertRaisesRegex(ValueError, 'Unknown cell'):
       report_data.treatment_bau_spend(design, 'cell_99')
+
+
+class CandidateMetricsTest(parameterized.TestCase):
+
+  def setUp(self):
+    super().setUp()
+    self.design_set = report_test_utils.make_design_set(n_candidates=2)
+    _, design = report_test_utils.first_design(self.design_set)
+    self.goals = report_data.default_goals(design, report_data.DesignGoals())
+    self.summaries = report_data.design_summaries(self.design_set, self.goals)
+
+  def _first_metrics(
+      self, design_set: api.DesignSet
+  ) -> report_data.CandidateMetrics:
+    return report_data.candidate_metrics(
+        design_set, self.summaries[:1], self.goals
+    )[0]
+
+  def test_candidate_metrics(self):
+    with_conversions = report_test_utils.make_design_set(
+        n_candidates=2, include_metrics=True
+    )
+    metrics = report_data.candidate_metrics(
+        with_conversions, self.summaries, self.goals
+    )
+
+    self.assertEqual([m.summary for m in metrics], self.summaries)
+    first, second = metrics
+    self.assertAlmostEqual(cast(float, first.chance), 0.981459, places=5)
+    # The 12,000 budget goal buys each candidate's MDE (8,000 and 10,500) at up
+    # to 1.5 and 8/7 per incremental conversion.
+    self.assertAlmostEqual(first.max_cpic, 1.5)
+    self.assertAlmostEqual(second.max_cpic, 12_000.0 / 10_500.0)
+    # Geo i has 100 + 10i conversions (total 1,860); candidate 0 treats geos
+    # 0–1 (210) and candidate 1 treats geos 1–2 (230).
+    self.assertAlmostEqual(cast(float, first.treatment_share), 210.0 / 1_860.0)
+    self.assertAlmostEqual(cast(float, second.treatment_share), 230.0 / 1_860.0)
+    self.assertEqual((first.r2, first.fit_passed), (None, None))
+    self.assertEqual((first.aa_p_value, first.aa_passed), (0.5, True))
+    self.assertEqual((first.min_r2, first.alpha), (0.8, 0.1))
+    # Without conversion data, treatment_share is None.
+    self.assertIsNone(self._first_metrics(self.design_set).treatment_share)
+
+  def test_thresholds_default_without_a_design_config(self):
+    design_id, design = report_test_utils.first_design(self.design_set)
+    self.design_set.designs[design_id] = dataclasses.replace(
+        design, design_config=None
+    )
+    metrics = self._first_metrics(self.design_set)
+    self.assertEqual((metrics.min_r2, metrics.alpha), (0.8, 0.1))
+
+  @parameterized.named_parameters(
+      ('pass', 0.85, 0.5, {}, True, True),
+      ('at_the_thresholds', 0.8, 0.1, {}, True, True),
+      ('fail', 0.79, 0.09, {}, False, False),
+      ('stricter_config', 0.85, 0.5, _STRICT_CHECKS, False, False),
+      ('unknown', math.nan, math.nan, {}, None, None),
+      ('infinite_r2', math.inf, 0.5, {}, None, True),
+      ('negative_p_value', 0.85, -0.1, {}, True, None),
+      ('p_value_above_one', 0.85, 1.5, {}, True, None),
+  )
+  def test_fit_and_aa_checks(
+      self, r2, p_value, config_changes, fit_passed, aa_passed
+  ):
+    design_set = report_test_utils.with_metric(
+        self.design_set, 'cell_1', 'r2', r2
+    )
+    design_id, design = report_test_utils.first_design(design_set)
+    design_set.designs[design_id] = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config), **config_changes
+        ),
+        designs={
+            'cell_1': dataclasses.replace(
+                design.designs['cell_1'], p_value=p_value
+            )
+        },
+    )
+
+    metrics = self._first_metrics(design_set)
+
+    self.assertIs(metrics.fit_passed, fit_passed)
+    self.assertIs(metrics.aa_passed, aa_passed)
+
+
+class LargestGeosTest(parameterized.TestCase):
+
+  def test_largest_geos(self):
+    dates = pd.date_range('2020-01-01', periods=3)
+    # Conversions and spend of each geo per date; design geos total 64 each, so
+    # every share and ratio below is exact. '511' is outside the design.
+    per_date = {
+        '501': (32.0, 30.0),
+        '803': (16.0, 24.0),
+        '602': (8.0, 4.0),
+        '807': (4.0, 6.0),
+        '623': (4.0, 0.0),
+        '504': (0.0, 0.0),
+        '511': (1_000.0, 500.0),
+    }
+    data = pd.DataFrame([
+        {
+            'date': date,
+            'location': geo,
+            # The last date is excluded, so its spike counts nowhere.
+            'conversions': 1e6 if date == dates[-1] else conversions,
+            'spend': spend,
+        }
+        for date, (geo, (conversions, spend)) in itertools.product(
+            dates, per_date.items()
+        )
+    ])
+    design = dataclasses.replace(
+        report_test_utils.make_design(
+            ['501', '803', '602', '623', '504'], {'cell_1': ['803']}, data=data
+        ),
+        excluded_geos={'807'},
+        excluded_dates={dates[-1]},
+    )
+
+    geos = report_data.largest_geos(design)
+
+    # Ties ('623' and '807') are in location order.
+    self.assertEqual(
+        geos.to_dict('list'),
+        {
+            'location': ['501', '803', '602', '623', '807'],
+            'group': ['Control', 'Treatment', 'Control', 'Control', 'Excluded'],
+            'conversion_share': [0.5, 0.25, 0.125, 0.0625, 0.0625],
+            'spend_share': [0.46875, 0.375, 0.0625, 0.0, 0.09375],
+            'spend_ratio': [0.9375, 1.5, 0.5, 0.0, 1.5],
+            'spend_gap': [False, True, True, True, True],
+        },
+    )
+    # Truncation keeps the shares out of all design geos, not just the top 2.
+    self.assertEqual(
+        report_data.largest_geos(design, max_geos=2).to_dict('list'),
+        geos.head(2).to_dict('list'),
+    )
+    no_geos = report_data.largest_geos(design, max_geos=0)
+    self.assertTrue(no_geos.empty)
+    self.assertEqual(list(no_geos.columns), list(geos.columns))
+    # Data passed in replaces the design's.
+    self.assertEqual(
+        report_data.largest_geos(
+            dataclasses.replace(design, data=None), data=data
+        ).to_dict('list'),
+        geos.to_dict('list'),
+    )
+    no_spend = report_data.largest_geos(
+        dataclasses.replace(design, data=data.drop(columns=['spend']))
+    )
+    self.assertTrue(no_spend['spend_share'].isna().all())
+    self.assertFalse(no_spend['spend_gap'].any())
+
+  @parameterized.named_parameters(
+      ('no_data', None),
+      ('no_conversions', pd.DataFrame({'location': ['501'], 'spend': [1.0]})),
+      (
+          'zero_conversions',
+          pd.DataFrame({'location': ['501'], 'conversions': [0.0]}),
+      ),
+      (
+          'only_negative_conversions',
+          pd.DataFrame({'location': ['501'], 'conversions': [-9.0]}),
+      ),
+  )
+  def test_largest_geos_without_conversions(self, data):
+    design = report_test_utils.make_design(['501', '803'], {'cell_1': ['501']})
+    geos = report_data.largest_geos(dataclasses.replace(design, data=data))
+    self.assertTrue(geos.empty)
+    self.assertIn('spend_gap', geos.columns)
+
+  def test_largest_geos_counts_negative_conversions_as_zero(self):
+    data = pd.DataFrame({
+        'date': pd.Timestamp('2020-01-01'),
+        'location': ['501', '803', '807'],
+        'conversions': [150.0, -50.0, 50.0],
+    })
+    design = report_test_utils.make_design(
+        ['501', '803', '807'], {'cell_1': ['501']}, data=data
+    )
+
+    geos = report_data.largest_geos(design)
+
+    # Shares of the net total (100) would be 150% and 50%.
+    self.assertEqual(
+        geos.set_index('location')['conversion_share'].to_dict(),
+        {'501': 0.75, '807': 0.25},
+    )
+
+  @parameterized.named_parameters(
+      ('inf', math.inf),
+      ('nan', math.nan),
+  )
+  def test_largest_geos_data_override_matches_design_data(self, bad_value):
+    # Unlike `design.data`, a `data` override skips the `Design` validator, so
+    # its columns may be mixed-case and its conversions non-finite.
+    data = pd.DataFrame({
+        'Date': pd.Timestamp('2020-01-01'),
+        'Location': ['501', '803', '807'],
+        'Conversions': [150.0, bad_value, 50.0],
+        'Spend': [3.0, 2.0, bad_value],
+    })
+    design = report_test_utils.make_design(
+        ['501', '803', '807'], {'cell_1': ['501']}
+    )
+
+    geos = report_data.largest_geos(design, data=data).set_index('location')
+
+    # Non-finite values count as zero, so '803' has no conversions.
+    self.assertEqual(
+        geos['conversion_share'].to_dict(), {'501': 0.75, '807': 0.25}
+    )
+    self.assertEqual(geos['spend_share'].to_dict(), {'501': 0.6, '807': 0.0})
+
+  @parameterized.named_parameters(
+      ('as_given', 'conversions', 'spend'),
+      ('swapped', 'spend', 'conversions'),
+  )
+  def test_largest_geos_spend_gap_works_both_ways(self, first, second):
+    # Shares of 10 are inexact in binary, unlike those of 64 above.
+    data = pd.DataFrame({
+        'date': pd.Timestamp('2020-01-01'),
+        'location': ['501', '803', '807'],
+        first: [2.0, 5.0, 3.0],
+        second: [3.0, 6.0, 1.0],
+    })
+    design = report_test_utils.make_design(
+        ['501', '803', '807'], {'cell_1': ['501']}, data=data
+    )
+
+    geos = report_data.largest_geos(design).set_index('location')
+
+    # One share of '501' is exactly 1.5 times the other (0.3 and 0.2), of '803'
+    # only 1.2 times and of '807' 3 times.
+    self.assertEqual(
+        geos['spend_gap'].to_dict(), {'501': True, '803': False, '807': True}
+    )
+
+  def test_largest_geos_ignores_spend_of_cells_outside_the_design(self):
+    data = pd.DataFrame({
+        'date': pd.Timestamp('2020-01-01'),
+        'location': ['501', '803', '807'],
+        'conversions': [1.0, 1.0, 2.0],
+        'spend_cell_1': [1.0, 1.0, 2.0],
+        'spend_cell_2': [1.0, 1.0, 2.0],
+        # A campaign that the design doesn't test.
+        'spend_cell_3': [0.0, 0.0, 100.0],
+    })
+    design = report_test_utils.make_design(
+        ['501', '803', '807'], {'cell_1': ['501'], 'cell_2': ['803']}, data=data
+    )
+
+    geos = report_data.largest_geos(design).set_index('location')
+
+    # The spend of the design's cells follows conversions.
+    self.assertEqual(
+        geos['spend_share'].to_dict(), {'501': 0.25, '803': 0.25, '807': 0.5}
+    )
+    self.assertFalse(geos['spend_gap'].any())
+
+  def test_largest_geos_deduplicates_shared_channel_spend(self):
+    data = pd.DataFrame({
+        'date': pd.Timestamp('2020-01-01'),
+        'location': ['501', '803', '807'],
+        'conversions': [4.0, 2.0, 2.0],
+        # Cells 1 and 2 share channel A; cell 3 tests channel B.
+        'spend_cell_1': [4.0, 0.0, 0.0],
+        'spend_cell_2': [4.0, 0.0, 0.0],
+        'spend_cell_3': [0.0, 2.0, 2.0],
+    })
+    design = report_test_utils.make_design(
+        ['501', '803', '807'],
+        {'cell_1': ['501'], 'cell_2': ['803'], 'cell_3': ['807']},
+        data=data,
+    )
+
+    geos = report_data.largest_geos(design).set_index('location')
+
+    # Deduplicated spend is [4, 2, 2] -> shares [0.5, 0.25, 0.25]; summing both
+    # copies of channel A would double-weight '501' and flag '803' and '807'.
+    self.assertEqual(
+        geos['spend_share'].to_dict(), {'501': 0.5, '803': 0.25, '807': 0.25}
+    )
+    self.assertFalse(geos['spend_gap'].any())
+
+  def test_largest_geos_rejects_negative_max_geos(self):
+    design = report_test_utils.make_design(['501', '803'], {'cell_1': ['501']})
+    with self.assertRaisesRegex(ValueError, 'max_geos'):
+      report_data.largest_geos(design, max_geos=-1)
+
+
+class PretestSeriesTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    _, cls.design = report_test_utils.first_design(
+        report_test_utils.make_design_set(n_candidates=1)
+    )
+
+  def test_pretest_fit(self):
+    _, design = report_test_utils.first_design(
+        report_test_utils.make_design_set(n_candidates=1, cells=2)
+    )
+
+    fit = report_data.pretest_fit(
+        report_test_utils.with_counterfactuals(
+            design, drift={'cell_1': 5.0, 'cell_2': 7.0}
+        )
+    )
+
+    self.assertEqual(
+        list(fit.columns), ['cell', 'date', 'series', 'conversions']
+    )
+    self.assertLen(fit, 2 * 2 * report_test_utils.PRETEST_DAYS)
+    by_series = fit.groupby(['cell', 'series'])['conversions'].unique()
+    self.assertEqual(
+        {key: list(values) for key, values in by_series.items()},
+        {
+            ('Treatment 1', 'Counterfactual'): [995.0],
+            ('Treatment 1', 'Observed'): [1_000.0],
+            ('Treatment 2', 'Counterfactual'): [993.0],
+            ('Treatment 2', 'Observed'): [1_000.0],
+        },
+    )
+    # Designs loaded from JSON have no series.
+    self.assertTrue(report_data.pretest_fit(design).empty)
+
+  def test_aa_drift(self):
+    (drift,) = report_data.aa_drift(
+        report_test_utils.with_counterfactuals(self.design, drift=5.0)
+    )
+
+    # The 30-day window ends the 90-day pretest, which starts on Jan 1.
+    self.assertEqual(drift.cell, 'Treatment')
+    self.assertEqual(
+        list(drift.frame['date'].iloc[[0, -1]]),
+        [pd.Timestamp('2020-03-01'), pd.Timestamp('2020-03-30')],
+    )
+    np.testing.assert_allclose(drift.frame['drift'], 5.0 * np.arange(1, 31))
+    # The MDE of 1.5% of 1,000 daily conversions adds up to 15 per day.
+    np.testing.assert_allclose(
+        drift.frame['mde_effect'], 15.0 * np.arange(1, 31)
+    )
+    self.assertEqual(drift.drift, 150.0)
+    self.assertAlmostEqual(drift.share_of_mde, 1 / 3)
+    self.assertEqual(drift.p_value, 0.5)
+
+  def test_aa_drift_of_each_cell(self):
+    _, design = report_test_utils.first_design(
+        report_test_utils.make_design_set(n_candidates=1, cells=2)
+    )
+    design = dataclasses.replace(
+        design,
+        designs={
+            cell: dataclasses.replace(
+                per_cell, p_value=p_value, minimum_detectable_effect=mde
+            )
+            for (cell, per_cell), p_value, mde in zip(
+                design.designs.items(), (0.4, 0.6), (0.01, 0.02)
+            )
+        },
+    )
+
+    drifts = report_data.aa_drift(
+        report_test_utils.with_counterfactuals(
+            design, drift={'cell_1': 5.0, 'cell_2': -2.0}
+        )
+    )
+
+    self.assertEqual([d.cell for d in drifts], ['Treatment 1', 'Treatment 2'])
+    self.assertEqual([d.p_value for d in drifts], [0.4, 0.6])
+    self.assertEqual([d.drift for d in drifts], [150.0, -60.0])
+    # Each cell's own MDE of its 30,000 conversions in the 30-day window.
+    np.testing.assert_allclose(
+        [d.frame['mde_effect'].iloc[-1] for d in drifts], [300.0, 600.0]
+    )
+
+  def test_aa_drift_weekly(self):
+    geos = report_test_utils.locations(3)
+    design = report_test_utils.make_design(
+        geos,
+        {'cell_1': geos[:1]},
+        data=report_test_utils.make_data(
+            geos, time_granularity=api.TimeGranularity.WEEKLY
+        ),
+        time_granularity=api.TimeGranularity.WEEKLY,
+    )
+
+    (drift,) = report_data.aa_drift(
+        report_test_utils.with_counterfactuals(design, drift=-2.0)
+    )
+
+    # The 4-week window ends the 12-week pretest.
+    self.assertLen(drift.frame, 4)
+    self.assertEqual(drift.frame['date'].iloc[0], pd.Timestamp('2020-03-02'))
+    self.assertEqual(drift.drift, -8.0)
+
+  def test_counterfactual_dates_given_as_text_sort_by_date(self):
+    design = report_test_utils.with_counterfactuals(self.design, drift=5.0)
+    per_cell = design.designs['cell_1']
+    series = cast(pd.DataFrame, per_cell.counterfactual_conversions)
+    # Day-first dates sort out of date order as text, and bad dates drop out.
+    text_series = pd.concat(
+        [
+            series.assign(index=series['index'].dt.strftime('%d %b %Y')),
+            pd.DataFrame([{
+                'index': 'not-a-date',
+                'observed': 1e6,
+                'counterfactual': 0.0,
+            }]),
+        ],
+        ignore_index=True,
+    )
+    text_dates = dataclasses.replace(
+        design,
+        designs={
+            'cell_1': dataclasses.replace(
+                per_cell, counterfactual_conversions=text_series
+            )
+        },
+    )
+
+    (drift,) = report_data.aa_drift(text_dates)
+    fit = report_data.pretest_fit(text_dates)
+
+    self.assertEqual(
+        list(drift.frame['date'].iloc[[0, -1]]),
+        [pd.Timestamp('2020-03-01'), pd.Timestamp('2020-03-30')],
+    )
+    self.assertEqual(drift.drift, 150.0)
+    observed = fit[fit['series'] == report_data.OBSERVED_SERIES]
+    self.assertTrue(observed['date'].is_monotonic_increasing)
+    self.assertLen(observed, report_test_utils.PRETEST_DAYS)
+
+  @parameterized.named_parameters(
+      ('zero_mde', 0.0),
+      ('unknown_mde', math.nan),
+      ('infinite_mde', math.inf),
+  )
+  def test_aa_drift_share_without_mde_effect(self, mde):
+    design = dataclasses.replace(
+        self.design,
+        designs={
+            'cell_1': dataclasses.replace(
+                self.design.designs['cell_1'], minimum_detectable_effect=mde
+            )
+        },
+    )
+    (drift,) = report_data.aa_drift(
+        report_test_utils.with_counterfactuals(design, drift=5.0)
+    )
+    self.assertTrue(math.isnan(drift.share_of_mde))
+
+  @parameterized.named_parameters(
+      ('no_series', False, {}),
+      ('no_config', True, None),
+      # Weekly data needs a whole number of weeks.
+      (
+          'weekly_needs_whole_weeks',
+          True,
+          {'time_granularity': api.TimeGranularity.WEEKLY},
+      ),
+      # The pretest is shorter than the test.
+      (
+          'pretest_shorter_than_test',
+          True,
+          {'experiment_duration': datetime.timedelta(days=91)},
+      ),
+  )
+  def test_aa_drift_without_a_usable_window(self, with_series, config_changes):
+    design = (
+        report_test_utils.with_counterfactuals(self.design)
+        if with_series
+        else self.design
+    )
+    if config_changes is None:
+      design = dataclasses.replace(design, design_config=None)
+    elif config_changes:
+      design = dataclasses.replace(
+          design,
+          design_config=dataclasses.replace(
+              cast(api.DesignConfig, design.design_config), **config_changes
+          ),
+      )
+    self.assertEmpty(report_data.aa_drift(design))
 
 
 class AnalysisWindowAndSplitTest(parameterized.TestCase):
