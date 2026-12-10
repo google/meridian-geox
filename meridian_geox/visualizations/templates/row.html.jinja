@@ -16,6 +16,10 @@ limitations under the License.
 
 {% from "macros.html.jinja" import scope %}
 <div {{ scope(report_view, candidate) }}>
+  {% set errors = errors|default(none) %}
+  {% set warnings = warnings|default(none) %}
+  {% set infos = infos|default(none) %}
+  {% include "findings.html.jinja" %}
   <div class="geox-row">
     {% for item in specs %}{{ item }}{% endfor %}
   </div>

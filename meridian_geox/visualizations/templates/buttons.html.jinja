@@ -14,15 +14,12 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
-{% from "macros.html.jinja" import scope %}
-{% set _safe_data_prefixes = ('data:text/csv;', 'data:text/plain;', 'data:application/json;') %}
+{% from "macros.html.jinja" import scope, render_button %}
 {% if buttons %}
 <div {{ scope(report_view, candidate) }}>
   <div class="geox-buttons">
     {% for button in buttons %}
-    {% if button.href is string and button.href.startswith(_safe_data_prefixes) %}
-    <a class="geox-button" href="{{ button.href }}" download="{{ button.filename }}">{{ button.label }}</a>
-    {% endif %}
+    {{ render_button(button) }}
     {% endfor %}
   </div>
 </div>

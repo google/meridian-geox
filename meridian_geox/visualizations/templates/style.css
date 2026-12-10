@@ -141,9 +141,13 @@ chart-table tr.geox-selected { background: var(--geox-blue-light); box-shadow: i
 chart { display: block; margin: 12px 0; position: relative; }
 .geox-half-chart { max-width: calc(50% - 12px); }
 @container (width < 744px) { .geox-half-chart { max-width: 100%; } }
+.geox-chart-content { display: block; margin: 0 auto; max-width: 100%; width: fit-content; }
+.geox-chart-content > :not(chart-embed) { box-sizing: border-box; min-width: 100%; width: 0; }
+/* Takeaways on the left, "How to read" on the right. */
+.geox-chart-footer { align-items: flex-start; display: flex; gap: 12px; justify-content: space-between; margin-top: 4px; }
 card-blocks { container-type: inline-size; display: block; }
-chart-tools { display: flex; font-size: 12px; gap: 12px; justify-content: flex-end; margin-top: 4px; }
-.geox-guide-toggle { background: none; border: 0; color: #1967d2; cursor: pointer; font: 500 13px/20px 'Google Sans', sans-serif; padding: 0; }
+chart-tools { display: flex; flex: none; font-size: 12px; gap: 12px; justify-content: flex-end; }
+.geox-guide-toggle { background: none; border: 0; color: #1967d2; cursor: pointer; font: 500 11px/17px 'Google Sans', sans-serif; padding: 0; white-space: nowrap; }
 .geox-guide-toggle:hover, .geox-guide-toggle[aria-expanded='true'] { text-decoration: underline; }
 /* Full report: "How to read" is a popover next to the chart (no layout shift).
    Executive view and print: the guide is shown in full under each chart. */
@@ -190,7 +194,9 @@ chart-embed svg, chart-embed canvas { height: auto; max-width: 100%; }
 }
 .geox-button:hover { background: var(--geox-blue-light); }
 .geox-button:focus-visible { outline: 2px solid var(--geox-blue); outline-offset: 2px; }
-.geox-takeaway { color: var(--geox-text); display: block; font-size: 14px; margin: 6px 0 0; }
+.geox-button-inline { font: 500 12px/20px 'Google Sans', sans-serif; margin-left: 6px; padding: 2px 10px; vertical-align: middle; white-space: nowrap; }
+.geox-code { font-family: 'Roboto Mono', monospace; font-size: 14px; overflow-wrap: anywhere; }
+.geox-takeaway { color: #3c4043; display: block; font-size: 12px; line-height: 17px; margin: 0; }
 .geox-narrative { font-size: 15px; line-height: 22px; margin: 8px 0; }
 .geox-checks { list-style: none; margin: 8px 0; padding: 0; }
 .geox-checks li { display: flex; font-size: 13px; gap: 8px; padding: 3px 0; }
@@ -215,7 +221,7 @@ body[data-geox-view="full_only"] [data-report-view="executive_only"] { display: 
 @media print {
   @page { size: landscape; margin: 12mm; }
   body { background: #fff; }
-  .geox-header-actions, card-cue, chart-tools, .geox-buttons, a.geox-button, .vega-embed details, .vega-bindings {
+  .geox-header-actions, card-cue, chart-tools, .geox-buttons, .geox-button, .vega-embed details, .vega-bindings {
     display: none !important;
   }
   .geox-guide-inline { display: block; }
@@ -228,13 +234,14 @@ body[data-geox-view="full_only"] [data-report-view="executive_only"] { display: 
   .geox-dot { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
 
-/* Findings (warnings and infos), as in the Meridian reports. */
-errors, warnings, infos { align-items: flex-start; border-radius: 4px; display: flex; gap: 8px; margin: 8px 0; padding: 8px 12px; }
-warnings { background: var(--geox-yellow-light); }
-infos { background: var(--geox-background); }
-errors { background: var(--geox-red-light); }
-errors-icon img, warnings-icon img, infos-icon img { display: block; height: 20px; width: 20px; }
-.error-text, .warning-text, .info-text { margin: 0; }
+/* Findings (errors, warnings, and infos), as in the Meridian reports. */
+errors, warnings, infos { align-items: flex-start; border-radius: 8px; display: flex; gap: 16px; margin: 12px 0; padding: 16px 20px; }
+warnings { background: #fff3cd; }
+infos { background: #dae8fc; }
+errors { background: #f8d7da; }
+errors-icon, warnings-icon, infos-icon { flex: none; }
+errors-icon img, warnings-icon img, infos-icon img { display: block; height: 24px; width: 24px; }
+.error-text, .warning-text, .info-text { color: #3c4043; line-height: 24px; margin: 0; }
 
 /* Additive opt-in scorecard grid and aside chart framing. */
 stats-section.geox-stats-grid { gap: 22px 20px; }
@@ -252,7 +259,7 @@ stats stats-detail.geox-detail-tone-error { color: var(--geox-red); }
 stats stats-detail.geox-detail-tone-info, stats stats-detail.geox-detail-tone-success, stats stats-detail.geox-detail-tone-warning, stats stats-detail.geox-detail-tone-error { font-size: 17px; font-weight: 500; }
 .geox-row > .geox-aside-chart { flex: 0 0 auto; max-width: 100%; }
 .geox-row:has(> .geox-aside-chart) > stats-section { margin: 12px 0; }
-.geox-aside-chart > :not(chart-embed) { box-sizing: border-box; min-width: 100%; width: 0; }
+.geox-aside-chart > :not(.geox-chart-content) { box-sizing: border-box; min-width: 100%; width: 0; }
 .geox-aside-chart .geox-guide-inline { margin-top: 12px; }
 .geox-aside-chart .geox-takeaway { white-space: pre-line; }
 @media (max-width: 1120px) {

@@ -21,3 +21,16 @@ data-report-view="{{ report_view }}"{% if candidate %} data-candidate="{{ candid
 {% macro doc_link(label, url) -%}
 {% if url and url.startswith(('https://', 'http://')) %}<a href="{{ url }}" target="_blank" rel="noopener">{{ label }}</a>{% endif %}
 {%- endmacro %}
+{% set _safe_data_prefixes = ('data:text/csv;', 'data:text/plain;', 'data:application/json;') %}
+{% macro render_button(button, extra_class='') -%}
+{% set cls = 'geox-button' ~ (' ' ~ extra_class if extra_class else '') %}
+{# Copy buttons never fall through to `href`, which raises for them. #}
+{% if button.action is defined and button.action == 'copy' -%}
+{%- if button.payload is defined and button.payload is string -%}
+{# The page script copies `data-copy-text`; no script runs from the payload. #}
+<button type="button" class="{{ cls }}" data-copy-text="{{ button.payload }}" aria-live="polite">{{ button.label }}</button>
+{%- endif -%}
+{%- elif button.href is defined and button.href is string and button.href.startswith(_safe_data_prefixes) -%}
+<a class="{{ cls }}" href="{{ button.href }}" download="{{ button.filename }}">{{ button.label }}</a>
+{%- endif %}
+{%- endmacro %}

@@ -160,6 +160,50 @@ class SafetyTest(absltest.TestCase):
       with self.assertRaises(ValueError):
         formatter.Button('Download', 'x', mime=cast(Any, bad))
 
+  def test_button_rejects_unknown_action(self):
+    with self.assertRaisesRegex(ValueError, 'action'):
+      formatter.Button('Run', 'x', action=cast(Any, 'eval'))
+
+  def test_copy_button_rejects_download_fields_and_href(self):
+    with self.assertRaisesRegex(ValueError, 'filename or mime'):
+      formatter.Button('Copy', 'x', filename='a.csv', action='copy')
+    with self.assertRaisesRegex(ValueError, 'filename or mime'):
+      formatter.Button('Copy', 'x', mime='text/plain', action='copy')
+    button = formatter.Button('Copy', 'x', action='copy')
+    self.assertIsNone(button.filename)
+    self.assertIsNone(button.mime)
+    with self.assertRaisesRegex(ValueError, 'download'):
+      _ = button.href
+
+  def test_copy_button_and_code_escape_their_payload(self):
+    env = formatter.create_template_env()
+    payload = '"><script>alert(1)</script>'
+    card = formatter.create_card_html(
+        env,
+        formatter.CardSpec('c', 'C'),
+        [
+            formatter.RowSpec(
+                [], infos=[formatter.Finding('Use', code=payload)]
+            ),
+            formatter.ButtonsSpec(
+                [formatter.Button('Copy <btn>', payload, action='copy')]
+            ),
+        ],
+    )
+    self.assertNotIn('<script>alert(1)', card)
+    escaped = '&#34;&gt;&lt;script&gt;alert(1)&lt;/script&gt;'
+    self.assertIn(
+        f'<p class="info-text">Use <code class="geox-code">{escaped}</code>'
+        '</p>',
+        card,
+    )
+    self.assertIn(
+        f'<button type="button" class="geox-button" data-copy-text="{escaped}"'
+        ' aria-live="polite">Copy &lt;btn&gt;</button>',
+        card,
+    )
+    self.assertNotIn('<a class="geox-button"', card)
+
   def test_button_rejects_invalid_filename(self):
     for bad in (
         '',
@@ -221,11 +265,24 @@ class SafetyTest(absltest.TestCase):
     unsafe_buttons = formatter.CustomBlockSpec(
         'buttons.html.jinja',
         {
-            'buttons': [{
-                'href': 'javascript:alert(1)',
-                'filename': 'evil.csv',
-                'label': 'Click',
-            }]
+            'buttons': [
+                {
+                    'href': 'javascript:alert(1)',
+                    'filename': 'evil.csv',
+                    'label': 'Click',
+                },
+                {
+                    'action': 'copy',
+                    'label': 'Missing payload',
+                    'href': 'data:text/csv;base64,YQ==',
+                },
+                {
+                    'action': 'copy',
+                    'payload': 123,
+                    'label': 'Non-string',
+                    'href': 'data:text/csv;base64,YQ==',
+                },
+            ]
         },
     )
     unsafe_legend = formatter.CustomBlockSpec(
@@ -247,6 +304,7 @@ class SafetyTest(absltest.TestCase):
     )
     self.assertNotIn('javascript:', card)
     self.assertNotIn('<a class="geox-button"', card)
+    self.assertNotIn('<button', card)
     self.assertNotIn('background-image', card)
     self.assertIn('geox-dot', card)
 
@@ -576,6 +634,7 @@ class CreateSummaryHtmlTest(absltest.TestCase):
         ' print-color-adjust: exact; }',
         html,
     )
+    self.assertIn("document.querySelectorAll('[data-copy-text]')", html)
     specs = _extract_specs(html)
     self.assertEqual(list(specs), ['geox-chart-1'])
     self.assertEqual(specs['geox-chart-1']['mark'], 'line')
@@ -749,6 +808,37 @@ class CreateSummaryHtmlTest(absltest.TestCase):
         '<div data-report-view="full_only" data-candidate="cand1">', html
     )
 
+  def test_row_spec_findings_render_above_row(self):
+    html = _render([
+        formatter.RowSpec(
+            [formatter.TextSpec('Left'), formatter.TextSpec('Right')],
+            errors=['Bad <err>'],
+            warnings=['Check <warn>'],
+            infos=['Note <info>'],
+        )
+    ])
+    for expected in (
+        '<errors>',
+        'Bad &lt;err&gt;',
+        '<warnings>',
+        'Check &lt;warn&gt;',
+        '<infos>',
+        'Note &lt;info&gt;',
+    ):
+      self.assertIn(expected, html)
+    self.assertLess(
+        html.index('Bad &lt;err&gt;'), html.index('<div class="geox-row">')
+    )
+    self.assertLess(
+        html.index('Note &lt;info&gt;'), html.index('<div class="geox-row">')
+    )
+
+  def test_row_spec_rejects_non_sequence_findings(self):
+    with self.assertRaisesRegex(TypeError, 'RowSpec warnings'):
+      formatter.RowSpec(
+          [formatter.TextSpec('Left')], warnings=cast(Any, 'not a sequence')
+      )
+
   def test_findings_description_and_reading_guide(self):
     html = _render([
         _chart_spec(
@@ -762,6 +852,7 @@ class CreateSummaryHtmlTest(absltest.TestCase):
         )
     ])
     self.assertIn('→ Big &lt;win&gt;', html)
+    self.assertIn('<div class="geox-chart-footer">', html)
     self.assertIn('Read &lt;this&gt;', html)
     self.assertIn('How to read', html)
     self.assertIn('<errors>', html)
@@ -863,8 +954,81 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     self.assertIn("if (url.indexOf('data:') === 0) { url = ''; }", html)
     self.assertNotRegex(html, r'chart-embed\s*\{[^}]*overflow:\s*hidden')
 
+  def test_copy_button_script_and_style_safeguards(self):
+    html = _render([
+        formatter.ButtonsSpec([formatter.Button('Copy', 'x', action='copy')])
+    ])
+    for expected in (
+        'navigator.clipboard.writeText',
+        "window.origin !== 'null'",
+        "area.style.top = '0';",
+        'area.focus({preventScroll: true});',
+        'area.setSelectionRange(0, area.value.length);',
+        "document.execCommand('copy')",
+        'active.focus({preventScroll: true});',
+        'clearTimeout(resetTimer);',
+        '.geox-code {',
+        '.geox-buttons, .geox-button,',
+    ):
+      self.assertIn(expected, html)
+    self.assertNotIn('a.geox-button', html)
+
 
 class SpecValidationTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      (
+          'chart_findings',
+          lambda: _chart_spec(infos=cast(Any, [123])),
+          'Chart infos entries must be strings or Finding',
+      ),
+      (
+          'table_findings',
+          lambda: formatter.TableSpec(['Col'], [['1']], errors=cast(Any, [1])),
+          'Table errors entries must be strings or Finding',
+      ),
+      (
+          'row_findings',
+          lambda: formatter.RowSpec([], warnings=cast(Any, [None])),
+          'RowSpec warnings entries must be strings or Finding',
+      ),
+      (
+          'finding_text',
+          lambda: formatter.Finding(cast(Any, 123)),
+          'Finding text',
+      ),
+      (
+          'finding_code',
+          lambda: formatter.Finding('Use', code=cast(Any, 123)),
+          'Finding code',
+      ),
+      (
+          'finding_buttons',
+          lambda: formatter.Finding(
+              'Use', buttons=cast(Any, ['not a button'])
+          ),
+          'Finding buttons',
+      ),
+      (
+          'button_payload',
+          lambda: formatter.Button('Copy', cast(Any, 123), action='copy'),
+          'Button payload',
+      ),
+  )
+  def test_findings_reject_wrong_types(self, build, message):
+    with self.assertRaisesRegex(TypeError, message):
+      build()
+
+  def test_findings_are_stored_as_tuples(self):
+    button = formatter.Button('Copy', 'x', action='copy')
+    buttons = [button]
+    finding = formatter.Finding('Use', buttons=buttons)
+    infos: list[str | formatter.Finding] = ['Note', finding]
+    chart = _chart_spec(infos=infos)
+    buttons.append(button)
+    infos.append('Extra')
+    self.assertEqual(finding.buttons, (button,))
+    self.assertEqual(chart.infos, ('Note', finding))
 
   def test_callout_links_are_stored_as_tuple(self):
     links = [('Docs', 'https://example.com')]
@@ -1095,6 +1259,71 @@ class TextAndSectionTest(absltest.TestCase):
     self.assertIn(
         '.geox-detail { color: var(--geox-muted); font-size: 13px; }', html
     )
+
+  def test_download_and_copy_buttons(self):
+    html = _render([
+        formatter.ButtonsSpec([
+            formatter.Button('Download', 'a,b', 'g.csv'),
+            formatter.Button('Copy', 'x = 1', action='copy'),
+        ]),
+    ])
+    self.assertIn('download="g.csv"', html)
+    self.assertIn(
+        '<button type="button" class="geox-button" data-copy-text="x = 1"'
+        ' aria-live="polite">Copy</button>',
+        html,
+    )
+
+  def test_finding_with_code_and_inline_buttons(self):
+    html = _render([
+        formatter.TableSpec(
+            ['Col'],
+            [['1']],
+            infos=[
+                formatter.Finding(
+                    'Use',
+                    code='geox.Constraints(<x>)',
+                    buttons=[
+                        formatter.Button(
+                            'Copy', 'geox.Constraints(<x>)', action='copy'
+                        ),
+                        formatter.Button('CSV', 'a,b', 'x.csv'),
+                    ],
+                )
+            ],
+        )
+    ])
+    self.assertIn('infos { background: #dae8fc; }', html)
+    self.assertIn('<infos>', html)
+    self.assertIn(
+        '<p class="info-text">Use'
+        ' <code class="geox-code">geox.Constraints(&lt;x&gt;)</code>'
+        ' <button type="button" class="geox-button geox-button-inline"'
+        ' data-copy-text="geox.Constraints(&lt;x&gt;)"'
+        ' aria-live="polite">Copy</button>'
+        ' <a class="geox-button geox-button-inline"'
+        ' href="data:text/csv;charset=utf-8;base64,YSxi"'
+        ' download="x.csv">CSV</a></p>',
+        html,
+    )
+
+  def test_code_only_finding_has_no_leading_space(self):
+    html = _render(
+        [formatter.RowSpec([], infos=[formatter.Finding('', code='x = 1')])]
+    )
+    self.assertIn(
+        '<p class="info-text"><code class="geox-code">x = 1</code></p>', html
+    )
+
+  def test_row_template_renders_findings_without_code_or_buttons(self):
+    # Custom blocks skip spec validation, so either can be missing or None.
+    html = _render([
+        formatter.CustomBlockSpec(
+            'row.html.jinja',
+            {'specs': [], 'infos': [{'text': 'Use', 'buttons': None}]},
+        )
+    ])
+    self.assertIn('<p class="info-text">Use</p>', html)
 
   def test_stats_grid_detail_tone_and_per_tile_view(self):
     env = formatter.create_template_env()

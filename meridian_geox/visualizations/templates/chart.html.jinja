@@ -19,17 +19,28 @@ limitations under the License.
 {% from "macros.html.jinja" import scope %}
 <chart {{ scope(report_view, candidate) }} class="geox-chart-frame{% if css_class %} {{ css_class }}{% endif %}">
   {% include "findings.html.jinja" %}
-  <chart-embed id="{{ id }}"></chart-embed>
-  {% if description %}
-    <chart-description class="geox-takeaway">→ {{ description }}</chart-description>
-  {% endif %}
-  {% if reading_guide %}
-    <chart-tools>
-      <span class="geox-guide-tip">
-        <button type="button" class="geox-guide-toggle" aria-expanded="false" aria-controls="{{ id }}-tip">ⓘ How to read</button>
-        <span class="geox-guide-pop" id="{{ id }}-tip">{{ reading_guide }}</span>
-      </span>
-    </chart-tools>
-    <div class="geox-guide-inline"><strong>How to read:</strong> {{ reading_guide }}</div>
-  {% endif %}
+  <div class="geox-chart-content">
+    <chart-embed id="{{ id }}"></chart-embed>
+    {% if description or reading_guide %}
+      <div class="geox-chart-footer">
+        {# The wrapper keeps "How to read" on the right without a takeaway. #}
+        <div>
+          {% if description %}
+            <chart-description class="geox-takeaway">→ {{ description }}</chart-description>
+          {% endif %}
+        </div>
+        {% if reading_guide %}
+          <chart-tools>
+            <span class="geox-guide-tip">
+              <button type="button" class="geox-guide-toggle" aria-expanded="false" aria-controls="{{ id }}-tip">ⓘ How to read</button>
+              <span class="geox-guide-pop" id="{{ id }}-tip">{{ reading_guide }}</span>
+            </span>
+          </chart-tools>
+        {% endif %}
+      </div>
+    {% endif %}
+    {% if reading_guide %}
+      <div class="geox-guide-inline"><strong>How to read:</strong> {{ reading_guide }}</div>
+    {% endif %}
+  </div>
 </chart>

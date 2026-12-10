@@ -14,6 +14,7 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
+{% from "macros.html.jinja" import render_button %}
 {% macro render_findings(finding_type, findings, icon_alt, icon_url) %}
   {% if findings %}
     {% for finding in findings %}
@@ -22,7 +23,11 @@ limitations under the License.
           <img src="{{ icon_url }}"
                 alt="{{ icon_alt }}" />
         </{{ finding_type }}s-icon>
+        {% if finding is string %}
         <p class="{{ finding_type }}-text">{{ finding }}</p>
+        {% else %}
+        <p class="{{ finding_type }}-text">{{ finding.text }}{% if finding.code|default(none) %}{% if finding.text %} {% endif %}<code class="geox-code">{{ finding.code }}</code>{% endif %}{% for button in finding.buttons|default([], true) %} {{ render_button(button, 'geox-button-inline') }}{% endfor %}</p>
+        {% endif %}
       </{{ finding_type }}s>
     {% endfor %}
   {% endif %}

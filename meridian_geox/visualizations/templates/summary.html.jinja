@@ -245,6 +245,58 @@ limitations under the License.
       if (!row.closest('.geox-selectable')) { return; }
       row.addEventListener('click', function() { select(row.getAttribute('data-design-id')); });
     });
+    // Copy buttons put their `data-copy-text` on the clipboard. Notebooks show
+    // the report in a sandboxed frame without clipboard access, so fall back to
+    // copying a hidden text area there.
+    function copyWithSelection(text) {
+      var active = document.activeElement;
+      var area = document.createElement('textarea');
+      area.value = text;
+      area.setAttribute('readonly', '');
+      area.style.position = 'fixed';
+      area.style.top = '0';
+      area.style.left = '0';
+      area.style.opacity = '0';
+      area.style.pointerEvents = 'none';
+      document.body.appendChild(area);
+      var copied = false;
+      try {
+        area.focus({preventScroll: true});
+        area.select();
+        area.setSelectionRange(0, area.value.length);
+        copied = document.execCommand('copy');
+      } catch (e) {
+      } finally {
+        document.body.removeChild(area);
+        if (active && typeof active.focus === 'function') {
+          try { active.focus({preventScroll: true}); } catch (e) {}
+        }
+      }
+      return copied ? Promise.resolve() : Promise.reject(new Error('Copy failed'));
+    }
+    function copyText(text) {
+      if (navigator.clipboard && navigator.clipboard.writeText &&
+          window.isSecureContext && window.origin !== 'null') {
+        return navigator.clipboard.writeText(text).catch(function() {
+          return copyWithSelection(text);
+        });
+      }
+      return copyWithSelection(text);
+    }
+    document.querySelectorAll('[data-copy-text]').forEach(function(button) {
+      var label = button.textContent;
+      var resetTimer = null;
+      button.addEventListener('click', function() {
+        copyText(button.getAttribute('data-copy-text') || '').then(function() {
+          button.textContent = 'Copied';
+        }, function() {
+          button.textContent = 'Copy failed';
+        }).then(function() {
+          clearTimeout(resetTimer);
+          resetTimer = setTimeout(function() { button.textContent = label; }, 1500);
+        });
+      });
+    });
     // "How to read": a popover on hover or focus; a click pins it open (for
     // touch), and a click elsewhere or Escape closes it.
     function closeTips(except) {

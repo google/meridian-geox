@@ -45,6 +45,10 @@ Tone = Literal['neutral', 'info', 'success', 'warning', 'error']
 _TONES = frozenset(get_args(Tone))
 CheckStatus = Literal['pass', 'warn', 'fail', 'info']
 DownloadMime = Literal['text/csv', 'text/plain', 'application/json']
+_DOWNLOAD_MIMES = frozenset(get_args(DownloadMime))
+# What a `Button` does with its payload: download it or copy it.
+ButtonAction = Literal['download', 'copy']
+_BUTTON_ACTIONS = frozenset(get_args(ButtonAction))
 _CHECK_STATUSES = frozenset(('pass', 'warn', 'fail', 'info'))
 
 
@@ -80,6 +84,26 @@ def _typed_tuple(
   if not all(isinstance(item, item_type) for item in normalized):
     raise TypeError(f'{owner} entries must be {item_type.__name__} instances.')
   return normalized
+
+
+def _findings_tuple(
+    items: Sequence[Any], owner: str
+) -> tuple['str | Finding', ...]:
+  """Normalizes finding entries to a tuple of strings or `Finding` objects."""
+  normalized = _sequence_tuple(items, owner)
+  if not all(isinstance(item, (str, Finding)) for item in normalized):
+    raise TypeError(f'{owner} entries must be strings or Finding instances.')
+  return normalized
+
+
+def _freeze_findings(
+    spec: 'ChartSpec | TableSpec | RowSpec', owner: str
+) -> None:
+  """Stores the errors, warnings and infos of `spec` as validated tuples."""
+  for name in ('errors', 'warnings', 'infos'):
+    values = getattr(spec, name)
+    if values is not None:
+      object.__setattr__(spec, name, _findings_tuple(values, f'{owner} {name}'))
 
 
 def _field_value(item: Any, name: str) -> Any:
@@ -162,11 +186,14 @@ class ChartSpec(_Scoped):
   id: str
   chart_json: str
   description: str | None = None
-  errors: Sequence[str] | None = None
-  warnings: Sequence[str] | None = None
-  infos: Sequence[str] | None = None
+  errors: Sequence['str | Finding'] | None = None
+  warnings: Sequence['str | Finding'] | None = None
+  infos: Sequence['str | Finding'] | None = None
   reading_guide: str | None = None
   css_class: str = ''
+
+  def __post_init__(self):
+    _freeze_findings(self, 'Chart')
 
 
 @dataclasses.dataclass(frozen=True)
@@ -194,9 +221,9 @@ class TableSpec(_Scoped):
   title: str = ''
   id: str = ''
   description: str | None = None
-  errors: Sequence[str] | None = None
-  warnings: Sequence[str] | None = None
-  infos: Sequence[str] | None = None
+  errors: Sequence['str | Finding'] | None = None
+  warnings: Sequence['str | Finding'] | None = None
+  infos: Sequence['str | Finding'] | None = None
   row_ids: Sequence[str] | None = None
   selectable: bool = False
   row_tones: Sequence[Tone] | None = None
@@ -212,7 +239,8 @@ class TableSpec(_Scoped):
       raise ValueError('Each row must match column_headers length.')
     object.__setattr__(self, 'column_headers', headers)
     object.__setattr__(self, 'row_values', rows)
-    for name in ('errors', 'warnings', 'infos', 'row_ids', 'row_tones'):
+    _freeze_findings(self, 'Table')
+    for name in ('row_ids', 'row_tones'):
       values = getattr(self, name)
       if values is not None:
         object.__setattr__(self, name, _sequence_tuple(values, f'Table {name}'))
@@ -431,47 +459,102 @@ class SectionSpec(_Scoped):
 
 @dataclasses.dataclass(frozen=True)
 class Button:
-  """A button that downloads `payload` as `filename`.
+  """A button that downloads `payload` as `filename` or copies it.
 
   Attributes:
     label: Button text.
-    payload: Text to download, for example CSV.
-    filename: Download file name.
-    mime: MIME type of the download.
+    payload: Text to download or copy, for example CSV or code.
+    filename: Download file name (defaults to `'download.csv'` when
+      `action='download'`; must be `None` when `action='copy'`).
+    mime: MIME type of the download (defaults to `'text/csv'` when
+      `action='download'`; must be `None` when `action='copy'`).
+    action: `'download'` saves the payload as a file; `'copy'` puts it on the
+      clipboard.
   """
 
   label: str
   payload: str
-  filename: str = 'download.csv'
-  mime: DownloadMime = 'text/csv'
+  filename: str | None = None
+  mime: DownloadMime | None = None
+  action: ButtonAction = 'download'
 
   def __post_init__(self):
-    allowed_mimes = get_args(DownloadMime)
-    if self.mime not in allowed_mimes:
-      raise ValueError(
-          f'Button mime must be one of {sorted(allowed_mimes)}, '
-          f'got {self.mime!r}.'
+    # Like `Finding`, so a wrong payload fails here instead of in the page.
+    if not isinstance(self.payload, str):
+      raise TypeError(
+          f'Button payload must be a string, got {type(self.payload).__name__}.'
       )
+    if self.action not in _BUTTON_ACTIONS:
+      raise ValueError(
+          f'Button action must be one of {sorted(_BUTTON_ACTIONS)}, '
+          f'got {self.action!r}.'
+      )
+    if self.action == 'copy':
+      if self.filename is not None or self.mime is not None:
+        raise ValueError(
+            'Copy buttons do not accept filename or mime; got '
+            f'filename={self.filename!r}, mime={self.mime!r}.'
+        )
+      return
+    mime = 'text/csv' if self.mime is None else self.mime
+    if mime not in _DOWNLOAD_MIMES:
+      raise ValueError(
+          f'Button mime must be one of {sorted(_DOWNLOAD_MIMES)}, '
+          f'got {mime!r}.'
+      )
+    filename = 'download.csv' if self.filename is None else self.filename
     allowed_exts = ('.csv', '.txt', '.json')
-    cleaned = self.filename.strip()
+    cleaned = filename.strip()
     _, ext = os.path.splitext(cleaned.lower())
     if (
-        '/' in self.filename
-        or '\\' in self.filename
+        '/' in filename
+        or '\\' in filename
         or ext not in allowed_exts
-        or any(ord(ch) < 32 or ord(ch) == 127 for ch in self.filename)
+        or any(ord(ch) < 32 or ord(ch) == 127 for ch in filename)
     ):
       raise ValueError(
           f'Button filename must be a safe {allowed_exts} file name, got '
-          f'{self.filename!r}.'
+          f'{filename!r}.'
       )
+    object.__setattr__(self, 'mime', mime)
     object.__setattr__(self, 'filename', cleaned)
 
   @property
   def href(self) -> str:
     """Data URI that downloads the payload."""
+    if self.action != 'download':
+      raise ValueError('Only download buttons have a data URI href.')
     encoded = base64.b64encode(self.payload.encode('utf-8')).decode('ascii')
     return f'data:{self.mime};charset=utf-8;base64,{encoded}'
+
+
+@dataclasses.dataclass(frozen=True)
+class Finding:
+  """One finding banner (error, warning, or info) with optional code/buttons.
+
+  Attributes:
+    text: Message text.
+    code: Optional code shown after the text in a monospace font.
+    buttons: Optional inline buttons shown after the text and code.
+  """
+
+  text: str
+  code: str | None = None
+  buttons: Sequence[Button] = ()
+
+  def __post_init__(self):
+    if not isinstance(self.text, str):
+      raise TypeError(
+          f'Finding text must be a string, got {type(self.text).__name__}.'
+      )
+    if self.code is not None and not isinstance(self.code, str):
+      raise TypeError(
+          'Finding code must be a string or None, got '
+          f'{type(self.code).__name__}.'
+      )
+    object.__setattr__(
+        self, 'buttons', _typed_tuple(self.buttons, Button, 'Finding buttons')
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -545,9 +628,15 @@ class RowSpec(_Scoped):
 
   Attributes:
     specs: Child specs, left to right; None entries are skipped.
+    errors: Error messages shown full-width above the row.
+    warnings: Warnings shown full-width above the row.
+    infos: Notes shown full-width above the row.
   """
 
   specs: Sequence['Spec | None']
+  errors: Sequence['str | Finding'] | None = None
+  warnings: Sequence['str | Finding'] | None = None
+  infos: Sequence['str | Finding'] | None = None
 
   def __post_init__(self):
     normalized = _sequence_tuple(self.specs, 'RowSpec specs')
@@ -558,6 +647,7 @@ class RowSpec(_Scoped):
             f'{type(child).__name__}.'
         )
     object.__setattr__(self, 'specs', normalized)
+    _freeze_findings(self, 'RowSpec')
 
 
 @dataclasses.dataclass(frozen=True)
