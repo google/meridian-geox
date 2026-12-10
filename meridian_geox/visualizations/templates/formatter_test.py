@@ -1516,6 +1516,208 @@ class TextAndSectionTest(absltest.TestCase):
           paragraphs=[{'text': '1.', 'buttons': ['not a button']}]
       )
 
+  def test_table_row_buttons_render_and_validate(self):
+    raw_buttons = [
+        [
+            formatter.Button('Copy design ID', 'd1', action='copy'),
+            formatter.Button('Geos CSV', 'a,b\n1,2\n', 'geos.csv'),
+        ],
+        [],
+    ]
+    spec = formatter.TableSpec(
+        column_headers=['Option', 'Goals'],
+        row_values=[['Option 1', 'Meets goals'], ['Option 2', 'Misses MDE']],
+        row_ids=['d1', 'd2'],
+        selectable=True,
+        row_tones=['success', 'warning'],
+        row_buttons=raw_buttons,
+    )
+    raw_buttons[0].clear()
+    self.assertLen(cast(tuple[tuple[Any, ...], ...], spec.row_buttons)[0], 2)
+    html = _render([spec])
+    self.assertIn(
+        '<th scope="col" class="geox-table-actions">Export</th>', html
+    )
+    self.assertIn(
+        '<td><button type="button" class="geox-row-select"'
+        ' aria-pressed="false">Option 1</button></td>',
+        html,
+    )
+    self.assertIn('<td class="geox-row-status">Meets goals</td>', html)
+    self.assertIn(
+        '<td class="geox-table-actions"><button type="button"'
+        ' class="geox-button geox-button-inline" data-copy-text="d1"'
+        ' aria-live="polite">Copy design ID</button>',
+        html,
+    )
+    self.assertIn('download="geos.csv">Geos CSV</a></td>', html)
+    self.assertIn('<td class="geox-table-actions"></td>', html)
+    self.assertIn("event.target.closest('.geox-table-actions')", html)
+    self.assertIn(
+        '.geox-selectable td.geox-table-actions { cursor: default; }', html
+    )
+    self.assertIn('.geox-table-actions, .vega-embed details', html)
+    self.assertIn('.geox-badge { -webkit-print-color-adjust: exact;', html)
+
+    # Custom and explicit empty row_buttons_header are preserved; toned tables
+    # without row_buttons do not add geox-row-status or an Export column.
+    custom_header_html = _render([
+        formatter.TableSpec(
+            column_headers=['Option'],
+            row_values=[['Option 1']],
+            row_buttons=[[formatter.Button('Copy', 'd1', action='copy')]],
+            row_buttons_header='Actions',
+        ),
+        formatter.TableSpec(
+            column_headers=['Option'],
+            row_values=[['Option 1']],
+            row_buttons=[[formatter.Button('Copy', 'd1', action='copy')]],
+            row_buttons_header='',
+        ),
+        formatter.TableSpec(
+            column_headers=['Option', 'Goals'],
+            row_values=[['Option 1', 'Meets goals']],
+            row_tones=['success'],
+        ),
+    ])
+    self.assertIn(
+        '<th scope="col" class="geox-table-actions">Actions</th>',
+        custom_header_html,
+    )
+    self.assertIn(
+        '<th scope="col" class="geox-table-actions"></th>', custom_header_html
+    )
+    self.assertIn(
+        '.geox-row-success td:last-child:not(.geox-table-actions)',
+        custom_header_html,
+    )
+    self.assertIn('<td>Meets goals</td>', custom_header_html)
+
+    base_params = {
+        'id': '',
+        'title': '',
+        'description': None,
+        'errors': None,
+        'warnings': None,
+        'infos': None,
+        'row_ids': None,
+        'selectable': False,
+        'row_tones': None,
+        'collapsed_summary': None,
+        'column_headers': ['Option'],
+        'row_values': [['Option 1']],
+    }
+    custom_html = _render([
+        formatter.CustomBlockSpec(
+            template='table.html.jinja',
+            params={
+                **base_params,
+                'row_buttons': [
+                    [formatter.Button('Copy', 'd1', action='copy')]
+                ],
+                'row_buttons_header': None,
+            },
+        ),
+        formatter.CustomBlockSpec(
+            template='table.html.jinja', params=base_params
+        ),
+    ])
+    self.assertIn(
+        '<th scope="col" class="geox-table-actions">Export</th>', custom_html
+    )
+    for bad_buttons in (
+        [],
+        [
+            [formatter.Button('A', '1', action='copy')],
+            [formatter.Button('B', '2', action='copy')],
+        ],
+    ):
+      with self.assertRaisesRegex(
+          ValueError, 'row_buttons must have one entry'
+      ):
+        formatter.TableSpec(
+            column_headers=['Option'],
+            row_values=[['Option 1']],
+            row_buttons=bad_buttons,
+        )
+    with self.assertRaisesRegex(
+        TypeError, '^Table row_buttons entries must be Button instances\\.$'
+    ):
+      formatter.TableSpec(
+          column_headers=['Option'],
+          row_values=[['Option 1']],
+          row_buttons=cast(Any, [['not a button']]),
+      )
+    with self.assertRaisesRegex(TypeError, 'Table row_buttons_header'):
+      formatter.TableSpec(
+          column_headers=['Option'],
+          row_values=[['Option 1']],
+          row_buttons_header=cast(Any, 123),
+      )
+
+  def test_table_badge_renders_and_validates(self):
+    html = _render([
+        formatter.TableSpec(
+            column_headers=['Option', 'Chance'],
+            row_values=[
+                [
+                    formatter.Badge('Option <1>', tone='info'),
+                    formatter.Badge('High · 96%', tone='success'),
+                ],
+                ['Option 2', formatter.Badge('Low · <5%', tone='error')],
+                ['Option 3', formatter.Badge('Medium · 72%')],
+            ],
+            row_ids=['d1', 'd2', 'd3'],
+            selectable=True,
+        ),
+        formatter.CustomBlockSpec(
+            template='table.html.jinja',
+            params={
+                'id': '',
+                'title': '',
+                'description': None,
+                'errors': None,
+                'warnings': None,
+                'infos': None,
+                'row_ids': None,
+                'selectable': False,
+                'row_tones': None,
+                'collapsed_summary': None,
+                'column_headers': ['Status'],
+                'row_values': [[{'text': 'Fallback', 'tone': 'bogus'}]],
+            },
+        ),
+    ])
+    self.assertIn(
+        'aria-pressed="false"><span class="geox-badge geox-tone-info">'
+        'Option &lt;1&gt;</span></button>',
+        html,
+    )
+    self.assertIn(
+        '<td><span class="geox-badge geox-tone-success">High · 96%</span></td>',
+        html,
+    )
+    self.assertIn(
+        '<td><span class="geox-badge geox-tone-error">'
+        'Low · &lt;5%</span></td>',
+        html,
+    )
+    self.assertIn(
+        '<td><span class="geox-badge geox-tone-neutral">'
+        'Medium · 72%</span></td>',
+        html,
+    )
+    self.assertIn('<td>Fallback</td>', html)
+    self.assertNotIn('geox-tone-bogus', html)
+    with self.assertRaisesRegex(TypeError, 'Table row_values cells'):
+      formatter.TableSpec(
+          column_headers=['Option'], row_values=cast(Any, [[123]])
+      )
+    with self.assertRaisesRegex(TypeError, 'Badge text'):
+      formatter.Badge(cast(Any, 123))
+    with self.assertRaisesRegex(ValueError, 'Badge tone'):
+      formatter.Badge('Bad', tone=cast(Any, 'bogus'))
+
 
 if __name__ == '__main__':
   absltest.main()

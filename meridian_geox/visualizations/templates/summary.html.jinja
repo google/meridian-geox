@@ -243,7 +243,10 @@ limitations under the License.
     });
     document.querySelectorAll('tr[data-design-id]').forEach(function(row) {
       if (!row.closest('.geox-selectable')) { return; }
-      row.addEventListener('click', function() { select(row.getAttribute('data-design-id')); });
+      row.addEventListener('click', function(event) {
+        if (event.target && event.target.closest && event.target.closest('.geox-table-actions')) { return; }
+        select(row.getAttribute('data-design-id'));
+      });
     });
     // Copy buttons put their `data-copy-text` on the clipboard. Notebooks show
     // the report in a sandboxed frame without clipboard access, so fall back to

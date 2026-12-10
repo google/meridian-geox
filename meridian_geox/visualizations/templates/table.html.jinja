@@ -14,7 +14,13 @@ See the License for the specific language governing permissions and
 limitations under the License.
 #}
 
-{% from "macros.html.jinja" import scope %}
+{% from "macros.html.jinja" import scope, render_button %}
+{% macro _cell(value) -%}
+{%- if value is not string and value.text is defined and value.tone is defined -%}
+{%- if value.tone is tone -%}<span class="geox-badge geox-tone-{{ value.tone }}">{{ value.text }}</span>{%- else -%}{{ value.text }}{%- endif -%}
+{%- else -%}{{ value }}{%- endif -%}
+{%- endmacro %}
+{% set has_row_buttons = row_buttons is defined and row_buttons is not none %}
 <chart-table {% if id %}id="{{ id }}" {% endif %}{{ scope(report_view, candidate) }}>
   {% include "findings.html.jinja" %}
   {% if title %}
@@ -31,6 +37,9 @@ limitations under the License.
         {% for column_header in column_headers %}
           <th scope="col">{{ column_header }}</th>
         {% endfor %}
+        {% if has_row_buttons %}
+          <th scope="col" class="geox-table-actions">{{ 'Export' if row_buttons_header is not defined or row_buttons_header is none else row_buttons_header }}</th>
+        {% endif %}
         </tr>
       </thead>
       <tbody>
@@ -39,8 +48,11 @@ limitations under the License.
       {% set tone = row_tones[loop.index0] if row_tones else 'neutral' %}
       <tr class="chart-table-row-values{% if tone != 'neutral' %} geox-row-{{ tone }}{% endif %}"{% if row_id %} data-design-id="{{ row_id }}"{% endif %}>
         {% for value in row %}
-          <td>{% if selectable and row_id and loop.first %}<button type="button" class="geox-row-select" aria-pressed="false">{{ value }}</button>{% else %}{{ value }}{% endif %}</td>
+          <td{% if loop.last and has_row_buttons %} class="geox-row-status"{% endif %}>{% if selectable and row_id and loop.first %}<button type="button" class="geox-row-select" aria-pressed="false">{{ _cell(value) }}</button>{% else %}{{ _cell(value) }}{% endif %}</td>
         {% endfor %}
+        {% if has_row_buttons %}
+          <td class="geox-table-actions">{% for button in row_buttons[loop.index0] %}{% if not loop.first %} {% endif %}{{ render_button(button, 'geox-button-inline') }}{% endfor %}</td>
+        {% endif %}
       </tr>
       {% endfor %}
       </tbody>

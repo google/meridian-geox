@@ -134,10 +134,10 @@ chart-table td { border-bottom: 1px solid #f1f3f4; padding: 6px 8px; }
 .geox-row-select { background: none; border: 0; color: inherit; cursor: pointer; font: inherit; padding: 0; text-align: left; }
 .geox-row-select:focus-visible { border-radius: 2px; outline: 2px solid var(--geox-blue); outline-offset: 2px; }
 chart-table tr.geox-selected { background: var(--geox-blue-light); box-shadow: inset 3px 0 0 var(--geox-blue); }
-.geox-row-info td:last-child { color: #1967d2; }
-.geox-row-success td:last-child { color: var(--geox-green); }
-.geox-row-warning td:last-child { color: var(--geox-yellow); }
-.geox-row-error td:last-child { color: var(--geox-red); }
+.geox-row-info td:last-child:not(.geox-table-actions), .geox-row-info td.geox-row-status { color: #1967d2; }
+.geox-row-success td:last-child:not(.geox-table-actions), .geox-row-success td.geox-row-status { color: var(--geox-green); }
+.geox-row-warning td:last-child:not(.geox-table-actions), .geox-row-warning td.geox-row-status { color: var(--geox-yellow); }
+.geox-row-error td:last-child:not(.geox-table-actions), .geox-row-error td.geox-row-status { color: var(--geox-red); }
 chart { display: block; margin: 12px 0; position: relative; }
 .geox-half-chart { max-width: calc(50% - 12px); }
 @container (width < 744px) { .geox-half-chart { max-width: 100%; } }
@@ -221,7 +221,7 @@ body[data-geox-view="full_only"] [data-report-view="executive_only"] { display: 
 @media print {
   @page { size: landscape; margin: 12mm; }
   body { background: #fff; }
-  .geox-header-actions, card-cue, chart-tools, .geox-buttons, .geox-button, .vega-embed details, .vega-bindings {
+  .geox-header-actions, card-cue, chart-tools, .geox-buttons, .geox-button, .geox-table-actions, .vega-embed details, .vega-bindings {
     display: none !important;
   }
   .geox-guide-inline { display: block; }
@@ -268,4 +268,14 @@ stats stats-detail.geox-detail-tone-info, stats stats-detail.geox-detail-tone-su
 @media print {
   stats-title.geox-has-help { cursor: default; text-decoration: none; }
   .geox-row > .geox-aside-chart { flex: 1 1 100%; }
+  .geox-badge { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
+.geox-table-actions { white-space: nowrap; }
+.geox-selectable td.geox-table-actions { cursor: default; }
+.geox-table-actions .geox-button-inline:first-child { margin-left: 0; }
+.geox-badge { border-radius: 10px; display: inline-block; font: 500 12px/20px 'Google Sans', sans-serif; padding: 0 8px; white-space: nowrap; }
+.geox-badge.geox-tone-neutral { background: #f1f3f4; color: var(--geox-text); }
+.geox-badge.geox-tone-info { background: var(--geox-blue-light); color: #1967d2; }
+.geox-badge.geox-tone-success { background: var(--geox-green-light); color: #137333; }
+.geox-badge.geox-tone-warning { background: var(--geox-yellow-light); color: var(--geox-yellow); }
+.geox-badge.geox-tone-error { background: var(--geox-red-light); color: #c5221f; }

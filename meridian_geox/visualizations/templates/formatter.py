@@ -67,6 +67,11 @@ def _is_positive_int(value: Any) -> bool:
   return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
+def _is_tone(value: Any) -> bool:
+  """Returns whether `value` is a CSS-supported `Tone` string."""
+  return isinstance(value, str) and value in _TONES
+
+
 def _sequence_tuple(items: Sequence[Any], owner: str) -> tuple[Any, ...]:
   """Converts a sequence to a tuple, rejecting strings, bytes, and mappings."""
   if isinstance(items, (str, bytes, Mapping)):
@@ -115,7 +120,7 @@ def _field_value(item: Any, name: str) -> Any:
 
 def _validate_tone(tone: Tone, owner: str) -> None:
   """Ensures `tone` is one of the CSS-supported `Tone` values."""
-  if tone not in _TONES:
+  if not _is_tone(tone):
     raise ValueError(
         f'Unsupported {owner} tone {tone!r}; expected one of {sorted(_TONES)}.'
     )
@@ -197,12 +202,33 @@ class ChartSpec(_Scoped):
 
 
 @dataclasses.dataclass(frozen=True)
+class Badge:
+  """Inline status pill rendered inside a table cell.
+
+  Attributes:
+    text: Pill text.
+    tone: Colour tone of the pill (`'neutral'`, `'info'`, `'success'`,
+      `'warning'`, or `'error'`).
+  """
+
+  text: str
+  tone: Tone = 'neutral'
+
+  def __post_init__(self):
+    if not isinstance(self.text, str):
+      raise TypeError(
+          f'Badge text must be a str, got {type(self.text).__name__}.'
+      )
+    _validate_tone(self.tone, 'Badge')
+
+
+@dataclasses.dataclass(frozen=True)
 class TableSpec(_Scoped):
   """A table, optionally with selectable rows.
 
   Attributes:
     column_headers: Header of each column.
-    row_values: Cell texts, one sequence per row.
+    row_values: Cell texts or inline status badges, one sequence per row.
     title: Optional table title.
     id: Optional element ID.
     description: Text shown with the table.
@@ -214,10 +240,13 @@ class TableSpec(_Scoped):
     row_tones: Optional per-row tone used to tint the status (last) cell.
     collapsed_summary: If set, the rows are collapsed behind a toggle with this
       label.
+    row_buttons: Optional inline action buttons per row rendered in a trailing
+      column.
+    row_buttons_header: Header text for the `row_buttons` column.
   """
 
   column_headers: Sequence[str]
-  row_values: Sequence[Sequence[str]]
+  row_values: Sequence[Sequence[str | Badge]]
   title: str = ''
   id: str = ''
   description: str | None = None
@@ -228,6 +257,8 @@ class TableSpec(_Scoped):
   selectable: bool = False
   row_tones: Sequence[Tone] | None = None
   collapsed_summary: str | None = None
+  row_buttons: Sequence[Sequence['Button']] | None = None
+  row_buttons_header: str = 'Export'
 
   def __post_init__(self):
     headers = _sequence_tuple(self.column_headers, 'Table column_headers')
@@ -237,6 +268,16 @@ class TableSpec(_Scoped):
     )
     if any(len(row) != len(headers) for row in rows):
       raise ValueError('Each row must match column_headers length.')
+    for row in rows:
+      if not all(isinstance(cell, (str, Badge)) for cell in row):
+        raise TypeError(
+            'Table row_values cells must be strings or Badge instances.'
+        )
+    if not isinstance(self.row_buttons_header, str):
+      raise TypeError(
+          'Table row_buttons_header must be a str, got'
+          f' {type(self.row_buttons_header).__name__}.'
+      )
     object.__setattr__(self, 'column_headers', headers)
     object.__setattr__(self, 'row_values', rows)
     _freeze_findings(self, 'Table')
@@ -248,6 +289,18 @@ class TableSpec(_Scoped):
       values = getattr(self, name)
       if values is not None and len(values) != len(rows):
         raise ValueError(f'{name} must have one entry per row.')
+    if self.row_buttons is not None:
+      raw_buttons = _sequence_tuple(self.row_buttons, 'Table row_buttons')
+      if len(raw_buttons) != len(rows):
+        raise ValueError('row_buttons must have one entry per row.')
+      object.__setattr__(
+          self,
+          'row_buttons',
+          tuple(
+              _typed_tuple(entry, Button, 'Table row_buttons')
+              for entry in raw_buttons
+          ),
+      )
     if self.row_tones is not None:
       for tone in self.row_tones:
         _validate_tone(tone, 'Table row')
@@ -922,6 +975,7 @@ class _ReportEnvironment(jinja2.Environment):
     self.page = _Page()
     self.tests['hex_color'] = _is_hex_color
     self.tests['positive_int'] = _is_positive_int
+    self.tests['tone'] = _is_tone
 
 
 def _report_env(template_env: jinja2.Environment) -> _ReportEnvironment:
