@@ -2767,7 +2767,7 @@ def _target_cpic_or_none(value: Any) -> float | None:
   return None
 
 
-def _validate_target_cpic(value: Any) -> float:
+def validate_target_cpic(value: Any) -> float:
   """Returns `value` as a float, raising if it is not a usable target iCPA."""
   numeric = _target_cpic_or_none(value)
   if numeric is None:
@@ -2830,13 +2830,13 @@ def cell_target_cpic(
     if unknown:
       raise ValueError(f'Unknown cell(s) in target_cpic: {unknown}.')
     targets = {
-        key: _validate_target_cpic(value)
+        key: validate_target_cpic(value)
         for key, value in target_cpic.items()
         if value is not None
     }
     return targets.get(cell)
   if target_cpic is not None:
-    return _validate_target_cpic(target_cpic)
+    return validate_target_cpic(target_cpic)
   config = design.design_config
   if (
       config is None
@@ -2970,7 +2970,7 @@ def cumulative_efficiency_summary(
     ValueError: If `target_cpic` is provided and not finite and positive.
   """
   target_icpd = (
-      None if target_cpic is None else 1.0 / _validate_target_cpic(target_cpic)
+      None if target_cpic is None else 1.0 / validate_target_cpic(target_cpic)
   )
   sliced = window_frame(metrics.cumulative_icpd, window)
   if sliced is None:
