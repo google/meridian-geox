@@ -59,8 +59,12 @@ class AnalysisSummarizerTest(absltest.TestCase):
         'Cooldown:', 'Regions split:', '3 treatment, 7 control, 0 excluded',
         'Holdback · ads show only', 'Alpha:', '0.1 · 90% CIs',
         'id="executive"', 'Test objective: Measure incremental conversions',
+        'id="results"', 'Detailed results',
     ):
       self.assertIn(text, html)
+    # Card 2 follows the Executive summary, in the Full report only.
+    self.assertLess(html.index('id="executive"'), html.index('id="results"'))
+    self.assertIn('<card id="results" data-report-view="full_only">', html)
     # The design's default holdback iCPA ($1.00) is not used as a target.
     for phrase in ('within your', 'above your', '$1.00 target'):
       self.assertNotIn(phrase, html)

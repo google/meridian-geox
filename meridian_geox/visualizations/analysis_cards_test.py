@@ -1826,6 +1826,229 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
           result, [], text=report_text.AnalysisText()
       )
 
+  def _details(
+      self, result, *, target_cpic=1.0, response_is_value=False, readouts=None
+  ):
+    """(text, html) of the rendered Detailed results card."""
+    text = report_text.AnalysisText(
+        response_is_value, '$', target_cpic=target_cpic
+    )
+    if readouts is None:
+      readouts = report_data.cell_readouts(
+          result, response_is_value=response_is_value
+      )
+    card = analysis_cards.detailed_results_card(result, readouts, text=text)
+    assert card is not None
+    self.assertEqual(card[0].report_view, 'full_only')
+    self._blocks = card[1]
+    html = summarizer_base.BaseSummarizer()._render_html(
+        title='t', subtitle='', chips=[], cards=[card]
+    )
+    # Visible text only: drop the Vega-Lite specs and tags.
+    visible = re.sub(r'<script.*?</script>', ' ', html, flags=re.S)
+    return ' '.join(re.sub(r'<[^>]+>', ' ', visible).split()), html
+
+  def _chart_titles(self, html):
+    """Titles of the Card 2 charts, from their Vega-Lite specs."""
+    del html  # The specs come from the last card's blocks.
+    titles = []
+    for block in self._blocks:
+      if isinstance(block, formatter.RowSpec):
+        specs = block.specs
+      elif isinstance(block, formatter.ChartSpec):
+        specs = [block]  # A single chart, at half width.
+      else:
+        continue
+      for chart in specs:
+        assert isinstance(chart, formatter.ChartSpec)
+        title = json.loads(chart.chart_json).get('title')
+        titles.append(title.get('text') if isinstance(title, dict) else title)
+    return titles
+
+  def _target_rules(self, html: str) -> dict[str, float]:
+    """Green target-rule x values keyed by chart ID."""
+    rules: dict[str, float] = {}
+    for chart_id, spec in _extract_chart_specs(html).items():
+      for layer in spec.get('layer', ()):
+        mark = layer.get('mark', {})
+        if (
+            isinstance(mark, dict)
+            and mark.get('type') == 'rule'
+            and mark.get('color') == '#188038'
+        ):
+          data = layer['data']
+          rows = data.get('values') or spec['datasets'][data['name']]
+          rules[chart_id] = rows[0]['x']
+    return rules
+
+  def test_detailed_results(self):
+    text, html = self._details(_analysis_result(self.design))
+    for expected in (
+        'Detailed results',
+        'How the observed and counterfactual totals give the effect',
+        'Observed in treatment geos − ',
+        'Counterfactual (expected) = 1.0k Incremental · 90% CI [600, 1.4k]',
+        ('Most likely $2.00 per incremental conversion (90% CI $1.43–$3.33),'
+         ' above your $1.00 target.'),
+        'Most likely 0.500 (90% CI 0.300 to 0.700).',
+    ):
+      self.assertIn(expected, text)
+    self.assertIn('class="geox-equation"', html)
+    self.assertContainsSubset(
+        ['What did each incremental conversion cost?',
+         'How many conversions did each unit of spend buy?'],
+        self._chart_titles(html),
+    )
+
+  def test_detailed_results_without_lift(self):
+    text, html = self._details(_analysis_result(
+        self.design, lift=100, half_width=400
+    ))
+    self.assertIn('so no effect can be confirmed.', text)
+    titles = self._chart_titles(html)
+    # As in v3: the lift and the iCPD, but no iCPA.
+    self.assertIn('How large is the lift, and how sure are we?', titles)
+    self.assertIn('How many conversions did each unit of spend buy?', titles)
+    self.assertNotIn('What did each incremental conversion cost?', titles)
+
+  def test_detailed_results_variants(self):
+    result = _analysis_result(self.design)
+    # No target: no target sentence.
+    text, _ = self._details(result, target_cpic=None)
+    self.assertNotIn('target', text.split('Most likely $2.00')[1][:80])
+    # Count mode with target_cpic=2.0: target is 2.0 on iCPA and 0.5 on iCPD.
+    _, html = self._details(result, target_cpic=2.0)
+    self.assertEqual(
+        self._target_rules(html), {'icpa-cell_1': 2.0, 'icpd-cell_1': 0.5}
+    )
+    # Value mode: an iROAS chart with its 1 / target_cpic target, no iCPA chart.
+    text, html = self._details(result, response_is_value=True, target_cpic=0.5)
+    titles = self._chart_titles(html)
+    self.assertIn('What did each unit of spend return?', titles)
+    self.assertNotIn('What did each incremental conversion cost?', titles)
+    self.assertEqual(self._target_rules(html), {'icpd-cell_1': 2.0})
+    self.assertIn(
+        'Most likely 0.50 (90% CI 0.30 to 0.70), below your 2.00 target.',
+        text,
+    )
+    # A significant lift without a usable iCPD falls back to the lift chart,
+    # at half width as a single chart (as in Cards 3 and 4).
+    _, html = self._details(report_test_utils.with_degenerate_icpd(result))
+    self.assertEqual(
+        self._chart_titles(html),
+        ['How large is the lift, and how sure are we?'],
+    )
+    (single,) = [
+        b for b in self._blocks if isinstance(b, formatter.ChartSpec)
+    ]
+    self.assertEqual(single.css_class, 'geox-half-chart')
+    # A usable iCPD whose CI reaches zero: no iCPA chart, only the iCPD.
+    icpd = api.Estimate(0.5, -0.1, 1.1, 0.2, 0.01)
+    _, html = self._details(dataclasses.replace(result, results={
+        c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
+    }))
+    self.assertEqual(
+        self._chart_titles(html),
+        ['How many conversions did each unit of spend buy?'],
+    )
+    # Missing window totals: no equation strip.
+    (r,) = report_data.cell_readouts(result)
+    _, html = self._details(
+        result, readouts=[dataclasses.replace(r, observed_total=math.nan)]
+    )
+    self.assertNotIn('class="geox-equation"', html)
+    # One-sided test: the iCPA CI starts at $0.00.
+    icpd = api.Estimate(0.5, 0.3, math.inf, 0.12, 0.01)
+    text, _ = self._details(dataclasses.replace(result, results={
+        c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
+    }))
+    self.assertIn('(90% CI $0.00–$3.33)', text)
+    self.assertIn('Most likely 0.500 (90% CI 0.300 to ∞).', text)
+
+  def test_detailed_results_defaults(self):
+    result = _analysis_result(self.design)
+    built = analysis_cards.detailed_results_card(result)
+    assert built is not None
+    card, blocks = built
+    self.assertEqual(card.id, 'results')
+    self.assertTrue(
+        any(isinstance(b, formatter.RowSpec) for b in blocks)
+    )
+    with self.assertRaises(ValueError):
+      analysis_cards.detailed_results_card(result, [])
+    # Returns None when no cell has an equation or plottable chart.
+    nan_est = api.Estimate(math.nan, math.nan, math.nan, math.nan, math.nan)
+    (r,) = report_data.cell_readouts(result)
+    empty_metrics = dataclasses.replace(
+        r.metrics, percent_lift=nan_est, icpd=None
+    )
+    empty_readout = dataclasses.replace(
+        r, metrics=empty_metrics, observed_total=math.nan
+    )
+    self.assertIsNone(
+        analysis_cards.detailed_results_card(result, [empty_readout])
+    )
+
+  def test_small_icpd_axis_format(self):
+    result = _analysis_result(self.design)
+    icpd = api.Estimate(0.00042, 0.0003, 0.0006, 0.0001, 0.01)
+    self._details(dataclasses.replace(result, results={
+        c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
+    }))
+    (row,) = [b for b in self._blocks if isinstance(b, formatter.RowSpec)]
+    formats = [
+        json.loads(chart.chart_json)['layer'][0]['encoding']['x']['axis']
+        ['format']
+        for chart in row.specs if isinstance(chart, formatter.ChartSpec)
+    ]
+    # The iCPD axis follows icpd_digits(), like its takeaway.
+    self.assertIn(',.4f', formats)
+
+  def test_detailed_results_decrease_and_outside_ci(self):
+    # A significant decrease: the lift chart and a negative iCPD chart.
+    text, html = self._details(_analysis_result(
+        self.design, lift=-1_000, half_width=100
+    ))
+    self.assertEqual(
+        self._chart_titles(html),
+        ['How large is the lift, and how sure are we?',
+         'How many conversions did each unit of spend buy?'],
+    )
+    self.assertIn('Most likely -0.500 (90% CI', text)
+    # An estimate outside its interval: flagged on its chart too.
+    result = _analysis_result(self.design)
+    lift = api.Estimate(3_000, 100, 1_700, 1.0, 0.01)
+    pct = api.Estimate(0.1, 0.003, 0.057, 1.0, 0.01)
+    outside = dataclasses.replace(result, results={
+        c: dataclasses.replace(m, lift=lift, percent_lift=pct)
+        for c, m in result.results.items()
+    })
+    text, html = self._details(outside)
+    self.assertIn(
+        'Most likely +10.0%, outside its 90% CI (+0.3% to +5.7%), so review'
+        ' it first.', text,
+    )
+    # The totals no longer add up to the estimate: no equation strip.
+    self.assertNotIn('class="geox-equation"', html)
+
+  def test_detailed_results_multicell_go_dark(self):
+    geos = report_test_utils.locations(10)
+    design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:2], 'cell_2': geos[2:4]},
+        {'cell_1': api.ExperimentType.GO_DARK,
+         'cell_2': api.ExperimentType.HEAVY_UP},
+    )
+    text, html = self._details(_analysis_result(design))
+    sections = [b for b in self._blocks if isinstance(b, formatter.SectionSpec)]
+    labels = [p.label for p in itertools.chain.from_iterable(
+        b.paragraphs for b in sections)]
+    self.assertEqual(labels, ['Treatment 1', 'Treatment 2'])
+    self.assertIn('Counterfactual (expected had ads kept running)', text)
+    self.assertIn(
+        'What did each incremental conversion cost? — Treatment 2',
+        self._chart_titles(html),
+    )
+
 
 if __name__ == '__main__':
   absltest.main()

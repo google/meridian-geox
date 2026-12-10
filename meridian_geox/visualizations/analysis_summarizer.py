@@ -147,6 +147,9 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
         cards=[
             analysis_cards.executive_summary_card(
                 analysis_result, readouts, text=text
-            )
+            ),
+            analysis_cards.detailed_results_card(
+                analysis_result, readouts, text=text
+            ),
         ],
     )

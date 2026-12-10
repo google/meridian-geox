@@ -945,3 +945,150 @@ def executive_summary_card(
       ),
       tuple(blocks),
   )
+
+
+# How far observed − counterfactual may differ from the effect estimate
+# before the equation strip is left out (it would not add up).
+_EQUATION_REL_TOL = 0.005
+
+
+def _density_spec(
+    chart_id: str,
+    text: report_text.AnalysisText,
+    kind: report_text.DensityKind,
+    estimate: api.Estimate,
+    *,
+    level: float,
+    label: str | None,
+    mentions_icpa: bool,
+) -> formatter.ChartSpec | None:
+  """One likelihood chart (iCPA, iCPD/iROAS or lift) as a `ChartSpec`."""
+  # As in Card 4: the target iCPA, or the target iROAS (1 / target iCPA).
+  target = text.target_cpic
+  if target is not None and text.response_is_value:
+    target = 1 / target
+  point, low, high = (
+      estimate.point_estimate, estimate.lower_bound, estimate.upper_bound
+  )
+  low, high = sorted((low, high))
+  if kind == 'icpa':
+    if not low > 0:
+      return None
+    shown = (1 / point, 1 / high, 1 / low)
+    value_format, line_target = ',.2f', target
+  elif kind == 'lift':
+    shown, value_format, line_target = (point, low, high), '.1%', None
+  elif text.response_is_value:
+    shown, value_format, line_target = (point, low, high), ',.2f', target
+  else:
+    # As many decimals as the takeaway, so small iCPDs do not read 0.000.
+    shown = (point, low, high)
+    value_format = f',.{report_text.icpd_digits(point)}f'
+    line_target = 1 / target if target else None
+  chart = analysis_charts.density_chart(
+      estimate,
+      level=level,
+      x_title=text.density_x_title(kind),
+      value_format=value_format,
+      reciprocal=kind == 'icpa',
+      target=line_target,
+  )
+  framing = charts.Framing(
+      text.density_title(kind, label),
+      reading_guide=text.density_guide(kind, level, mentions_icpa),
+      takeaway=text.density_takeaway(kind, shown, level),
+  )
+  return summarizer_base.chart_spec(chart_id, chart, framing)
+
+
+def detailed_results_card(
+    result: api.AnalysisResult,
+    readouts: Sequence[report_data.CellReadout] | None = None,
+    *,
+    text: report_text.AnalysisText | None = None,
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]] | None:
+  """Builds Card 2 (`Detailed results`) of the analysis readout.
+
+  Args:
+    result: Output of `geox.analyze(...)`.
+    readouts: Readout of each cell, from `report_data.cell_readouts`
+      (default: computed from `result`, without spend checks).
+    text: Number formats and wording of the readout (default: conversions,
+      no currency symbol).
+
+  Returns:
+    `(card_spec, blocks)` ready for `BaseSummarizer._render_html(...)`, or
+    `None` when no cell has an equation or plottable chart.
+
+  Raises:
+    ValueError: If `readouts` is empty.
+  """
+  if text is None:
+    window = report_data.analysis_window(result)
+    text = report_text.AnalysisText(
+        period_unit='week' if window.is_weekly else 'day'
+    )
+  if readouts is None:
+    readouts = report_data.cell_readouts(
+        result, response_is_value=text.response_is_value
+    )
+  if not readouts:
+    raise ValueError('detailed_results_card() needs at least one readout.')
+  level = report_data.confidence_level(result)
+  multi = len(readouts) > 1
+  blocks: list[formatter.Spec] = [
+      formatter.TextSpec(report_text.DETAILS_INTRO.format(level))
+  ]
+  for r in readouts:
+    metrics = r.metrics
+    label = r.label if multi else None
+    totals = (r.observed_total, r.counterfactual_total)
+    go_dark = r.check.experiment_type == api.ExperimentType.GO_DARK
+    difference = totals[1] - totals[0] if go_dark else totals[0] - totals[1]
+    # As in Card 1, no equation without finite window totals; nor when days
+    # left out of the totals make them disagree with the effect estimate.
+    if all(math.isfinite(t) for t in totals) and math.isclose(
+        difference, metrics.lift.point_estimate,
+        rel_tol=_EQUATION_REL_TOL, abs_tol=0.5,
+    ):
+      blocks.append(formatter.SectionSpec(
+          paragraphs=[formatter.ParagraphSpec(
+              text.equation(
+                  r.check.experiment_type, totals, metrics.lift, level
+              ),
+              label=label,
+          )],
+          css_class='geox-equation',
+      ))
+    usable = report_data.icpd_usable(metrics.icpd)
+    kinds: list[tuple[report_text.DensityKind, api.Estimate]] = []
+    # The lift when the effect is not significant or there is no usable
+    # iCPD; otherwise the iCPA (count mode). The iCPD (iROAS) whenever usable,
+    # as in v3.
+    if not r.significant or not usable:
+      kinds.append(('lift', metrics.percent_lift))
+    elif not text.response_is_value and metrics.icpd is not None:
+      kinds.append(('icpa', metrics.icpd))
+    if usable and metrics.icpd is not None:
+      kinds.append(('icpd', metrics.icpd))
+    specs = [
+        _density_spec(
+            f'{kind}-{r.cell}', text, kind, estimate, level=level,
+            label=label, mentions_icpa=usable and not text.response_is_value,
+        )
+        for kind, estimate in kinds
+    ]
+    row = [spec for spec in specs if spec is not None]
+    # A single chart takes half the card, as in Cards 3 and 4.
+    if len(row) == 1:
+      blocks.append(dataclasses.replace(row[0], css_class='geox-half-chart'))
+    elif row:
+      blocks.append(formatter.RowSpec(row))
+  if len(blocks) == 1:
+    return None
+  return (
+      formatter.CardSpec(
+          'results', report_text.DETAILS_TITLE, report_view='full_only'
+      ),
+      tuple(blocks),
+  )
