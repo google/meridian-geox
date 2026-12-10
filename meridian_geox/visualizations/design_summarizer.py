@@ -18,6 +18,7 @@ from collections.abc import Mapping
 import datetime
 
 from meridian_geox import api
+from meridian_geox.visualizations import charts
 from meridian_geox.visualizations import design_cards
 from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
@@ -97,7 +98,7 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
     goals_value = report_text.goals_chip_value(
         target_mde=goals.target_mde,
         target_budget=goals.target_budget,
-        target_cpic=None if goals.cpic_from_design else goals.target_cpic,
+        target_cpic=goals.explicit_target_cpic,
         currency_symbol=self._currency_symbol,
     )
     if goals_value:
@@ -206,6 +207,22 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         geo_metadata=self._geo_metadata,
         map_config=self._map_config,
     )
+    card_3 = design_cards.candidate_comparison_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        map_blocks=self._geo_assignment_blocks(
+            {s.design_id: design_set.designs[s.design_id] for s in summaries},
+            chart_id='comparison-map',
+            framing=charts.Framing(
+                title=report_text.CANDIDATE_MAP_TITLE,
+                reading_guide=report_text.CANDIDATE_MAP_GUIDE,
+            ),
+            selected_design_id=recommended_summary.design_id,
+            report_view='full_only',
+        ),
+        currency_symbol=self._currency_symbol,
+    )
     card_4 = design_cards.design_checks_card(
         design_set,
         goals=goals,
@@ -235,6 +252,6 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         title=report_text.DESIGN_REPORT_TITLE,
         subtitle='',
         chips=chips,
-        cards=[card_1, card_2, card_4, card_5, card_6],
+        cards=[card_1, card_2, card_3, card_4, card_5, card_6],
         default_candidate=recommended_summary.design_id,
     )

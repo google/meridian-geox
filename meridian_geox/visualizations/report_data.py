@@ -77,6 +77,11 @@ class DesignGoals:
   cell_budgets: Mapping[str, float] | None = None
   cpic_from_design: bool = False
 
+  @property
+  def explicit_target_cpic(self) -> float | None:
+    """`target_cpic` if the user set it; None if unset or design-defaulted."""
+    return None if self.cpic_from_design else self.target_cpic
+
   def __post_init__(self):
     if self.target_mde is not None and not 0 < self.target_mde < 1:
       raise ValueError(f'target_mde must be in (0, 1), got {self.target_mde}.')

@@ -42,6 +42,16 @@ _STRICT_CHECKS = types.MappingProxyType({'min_r2': 0.9, 'alpha': 0.6})
 
 class DesignGoalsTest(parameterized.TestCase):
 
+  @parameterized.named_parameters(
+      ('user_goal', False, 2.0),
+      ('design_default', True, None),
+  )
+  def test_explicit_target_cpic(self, cpic_from_design, expected):
+    goals = report_data.DesignGoals(
+        target_cpic=2.0, cpic_from_design=cpic_from_design
+    )
+    self.assertEqual(goals.explicit_target_cpic, expected)
+
   @parameterized.parameters(
       dict(target_mde=0.0),
       dict(target_mde=1.0),

@@ -96,6 +96,11 @@ class DesignSummarizerTest(absltest.TestCase):
 
     specs = _extract_chart_specs(html)
     self.assertIn('calendar-chart', specs)
+    self.assertIn('comparison-map', specs)
+    self.assertLess(
+        html.index('<card id="scenario"'),
+        html.index('<card id="comparison" data-report-view="full_only">'),
+    )
 
   def test_summarize_multicell_weekly_without_test_start(self):
     design_set = report_test_utils.make_design_set(
@@ -127,9 +132,10 @@ class DesignSummarizerTest(absltest.TestCase):
     )
     self.assertIn('Incremental spend', html)
     self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target iCPA €6.50', html)
-    self.assertEqual(
-        list(_extract_chart_specs(html)),
-        ['exec-sensitivity-1', 'exec-sensitivity-2'],
+    # No calendar without a start date, nor map without a map config.
+    self.assertCountEqual(
+        _extract_chart_specs(html),
+        ['exec-sensitivity-1', 'exec-sensitivity-2', 'tradeoff-chart'],
     )
 
   def test_summarize_default_goals_and_unscored_leading_design(self):
@@ -247,6 +253,9 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn('<card id="quality" data-report-view="full_only">', html)
     self.assertIn('Pretest data quality', html)
     self.assertIn('quality-totals', _extract_chart_specs(html))
+    self.assertLess(
+        html.index('<card id="comparison"'), html.index('<card id="quality"')
+    )
 
   def test_summarize_omits_the_data_quality_card_without_conversions(self):
     design_set = report_test_utils.make_design_set(n_candidates=1)
