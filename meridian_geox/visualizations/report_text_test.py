@@ -93,9 +93,19 @@ class HelperTest(parameterized.TestCase):
       ('closer', 0.7996, 0.8, 'R² 0.7996; minimum 0.8'),
       ('max_digits', 0.79999, 0.8, 'R² 0.8000; minimum 0.8'),
       ('nan', float('nan'), 0.8, 'R² n/a; minimum 0.8'),
+      ('inf', float('inf'), 0.8, 'R² ∞; minimum 0.8'),
   )
   def test_fit_detail(self, r2, minimum, expected):
     self.assertEqual(report_text.fit_detail(r2, minimum), expected)
+
+  @parameterized.named_parameters(
+      ('none', None, 'n/a'),
+      ('nan', float('nan'), 'n/a'),
+      ('inf', float('inf'), '∞'),
+      ('just_below', 0.0996, '0.0996'),
+  )
+  def test_threshold_number(self, value, expected):
+    self.assertEqual(report_text.threshold_number(value, 0.1), expected)
 
   def test_aa_detail(self):
     self.assertEqual(
@@ -2099,6 +2109,563 @@ class AnalysisTextTest(parameterized.TestCase):
       self.assertNotIn(snippet, intro)
       self.assertNotIn(snippet, guide)
     self.assertIn('Hover a geo for its group', guide)
+
+
+class ComparisonCopyTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('recommended', 1, 0.3, '★ Option 1', '★ Option 1 · 30%'),
+      ('other', 2, None, 'Option 2', 'Option 2'),
+      ('unknown_share', 3, float('nan'), 'Option 3', 'Option 3'),
+  )
+  def test_option_and_bubble_labels(self, rank, share, option, bubble):
+    self.assertEqual(report_text.option_label(rank), option)
+    self.assertEqual(report_text.bubble_label(rank, share), bubble)
+
+  def test_option_label_rejects_ranks_below_one(self):
+    with self.assertRaisesRegex(ValueError, 'rank must be >= 1'):
+      report_text.option_label(0)
+
+  @parameterized.named_parameters(
+      ('high', 0.957, 'High · 96%'),
+      ('medium_below_the_high_band', 0.7996, 'Medium · 79.96%'),
+      ('low', 0.2, 'Low · 20%'),
+      ('missing', None, 'n/a'),
+      ('unknown', float('nan'), 'n/a'),
+  )
+  def test_chance_cell(self, chance, expected):
+    self.assertEqual(report_text.chance_cell(chance), expected)
+
+  @parameterized.named_parameters(
+      (
+          'known',
+          dict(treatment_share=0.3, r2=0.8061),
+          ('1.3%', '$8.9k', '$1.35', '30%', '0.81'),
+      ),
+      (
+          # An R² just below the minimum keeps the digits that show it.
+          'fit_just_below_the_minimum',
+          dict(treatment_share=0.3, r2=0.7996),
+          ('1.3%', '$8.9k', '$1.35', '30%', '0.7996'),
+      ),
+      (
+          'missing',
+          dict(treatment_share=None, r2=None),
+          ('1.3%', '$8.9k', '$1.35', 'n/a', 'n/a'),
+      ),
+      (
+          'unknown',
+          dict(max_cpic=float('nan'), r2=float('nan'), treatment_share=None),
+          ('1.3%', '$8.9k', 'n/a', 'n/a', 'n/a'),
+      ),
+  )
+  def test_candidate_cells(self, metrics, expected):
+    values = dict(mde=0.0126, spend=8_856.2, max_cpic=1.3549) | metrics
+    self.assertEqual(
+        report_text.candidate_cells(**values, min_r2=0.8, currency_symbol='$'),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'with_chance',
+          True,
+          (
+              'Option',
+              'Chance',
+              'MDE',
+              'Paused spend',
+              'Max iCPA',
+              'Share',
+              'Fit R²',
+              'AA',
+          ),
+      ),
+      (
+          'without_chance',
+          False,
+          (
+              'Option',
+              'MDE',
+              'Paused spend',
+              'Max iCPA',
+              'Share',
+              'Fit R²',
+              'AA',
+          ),
+      ),
+  )
+  def test_ranked_table_headers(self, with_chance, expected):
+    self.assertEqual(
+        report_text.ranked_table_headers(
+            'Paused spend', with_chance=with_chance
+        ),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'budget_goal',
+          True,
+          True,
+          False,
+          'Chance: chance of a conclusive result at your budget goal (',
+      ),
+      (
+          'target_cpic',
+          True,
+          False,
+          True,
+          'Chance: chance of a conclusive result at your target iCPA (',
+      ),
+      (
+          'planned_spend',
+          True,
+          False,
+          False,
+          'Chance: chance of a conclusive result at the planned spend (',
+      ),
+      ('without_chance', False, False, False, 'MDE: smallest lift the test'),
+  )
+  def test_ranked_table_guide(
+      self, with_chance, has_budget, has_target_cpic, start
+  ):
+    self.assertStartsWith(
+        report_text.ranked_table_guide(
+            with_chance=with_chance,
+            has_budget=has_budget,
+            has_target_cpic=has_target_cpic,
+        ),
+        start,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'budget_goal',
+          1,
+          0.96,
+          True,
+          False,
+          (
+              'Inspecting Option 1 (Recommended). High chance (96%) of a'
+              ' conclusive result at your budget goal.'
+          ),
+      ),
+      (
+          'target_cpic',
+          1,
+          0.96,
+          False,
+          True,
+          (
+              'Inspecting Option 1 (Recommended). High chance (96%) of a'
+              ' conclusive result at your target iCPA.'
+          ),
+      ),
+      (
+          'planned_spend',
+          1,
+          0.8,
+          False,
+          False,
+          (
+              'Inspecting Option 1 (Recommended). High chance (80%) of a'
+              ' conclusive result at the planned spend.'
+          ),
+      ),
+      (
+          'other_without_chance',
+          2,
+          None,
+          False,
+          False,
+          'Inspecting Option 2; the recommended design is Option 1.',
+      ),
+      (
+          'unknown_chance',
+          3,
+          float('nan'),
+          True,
+          False,
+          'Inspecting Option 3; the recommended design is Option 1.',
+      ),
+  )
+  def test_inspect_takeaway(
+      self, rank, chance, has_budget, has_target_cpic, expected
+  ):
+    self.assertEqual(
+        report_text.inspect_takeaway(
+            rank,
+            chance,
+            has_budget=has_budget,
+            has_target_cpic=has_target_cpic,
+        ),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'no_goals',
+          0.0126,
+          8_856.2,
+          None,
+          (
+              'Option 2 detects lifts of 1.3% or more with $8.9k of campaign'
+              ' spend.'
+          ),
+      ),
+      (
+          'meets_goals',
+          0.0126,
+          8_856.2,
+          True,
+          (
+              'Option 2 detects lifts of 1.3% or more with $8.9k of campaign'
+              ' spend, meeting your goals.'
+          ),
+      ),
+      (
+          'misses_a_goal',
+          0.0126,
+          8_856.2,
+          False,
+          (
+              'Option 2 detects lifts of 1.3% or more with $8.9k of campaign'
+              ' spend, missing at least one of your goals.'
+          ),
+      ),
+      (
+          'unknown_mde',
+          float('nan'),
+          8_856.2,
+          None,
+          (
+              'Option 2: its MDE or campaign spend is unknown, so the chart'
+              ' leaves it out.'
+          ),
+      ),
+      (
+          'unknown_spend',
+          0.0126,
+          float('inf'),
+          False,
+          (
+              'Option 2: its MDE or campaign spend is unknown, so the chart'
+              ' leaves it out.'
+          ),
+      ),
+  )
+  def test_tradeoff_takeaway(self, mde, spend, meets_goals, expected):
+    self.assertEqual(
+        report_text.tradeoff_takeaway(
+            2,
+            mde=mde,
+            spend=spend,
+            spend_label='Campaign spend',
+            meets_goals=meets_goals,
+            currency_symbol='$',
+        ),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'both_views_both_zones',
+          True,
+          True,
+          True,
+          (
+              'Green area: the ideal zone, where the MDE or max detectable iCPA'
+              ' meets your goal.'
+          ),
+      ),
+      (
+          'both_views_mde_zone_only',
+          True,
+          True,
+          False,
+          'Green area: the ideal zone, where the MDE meets your goal.',
+      ),
+      (
+          'both_views_cpic_zone_only',
+          True,
+          False,
+          True,
+          (
+              'Green area: the ideal zone, where the max detectable iCPA meets'
+              ' your goal.'
+          ),
+      ),
+      (
+          'mde_only_with_zone',
+          False,
+          True,
+          True,
+          'Green area: the ideal zone, where the MDE meets your goal.',
+      ),
+      ('mde_only_without_zone', False, False, False, None),
+  )
+  def test_tradeoff_guide(self, cpic_view, mde_zone, cpic_zone, zone_text):
+    guide = report_text.tradeoff_guide(
+        'Campaign spend',
+        'Holdback: new campaign spend.',
+        cpic_view=cpic_view,
+        mde_zone=mde_zone,
+        cpic_zone=cpic_zone,
+    )
+    self.assertStartsWith(
+        guide,
+        'Each bubble is a candidate design. x: Campaign spend. Holdback: new'
+        ' campaign spend. y: ',
+    )
+    self.assertEqual(report_text.TRADEOFF_VIEW_LABELS[1] in guide, cpic_view)
+    if zone_text is None:
+      self.assertNotIn('Green area', guide)
+    else:
+      self.assertIn(zone_text, guide)
+    self.assertEndsWith(guide, 'click a bubble to inspect it.')
+
+  @parameterized.named_parameters(
+      ('without_spend', False, 'Do the biggest geos split sensibly?'),
+      (
+          'with_spend',
+          True,
+          'Do the biggest geos split sensibly, and does spend follow?',
+      ),
+  )
+  def test_largest_geos_title(self, has_spend, expected):
+    self.assertEqual(report_text.largest_geos_title(has_spend), expected)
+
+  @parameterized.named_parameters(
+      ('without_spend', False),
+      ('with_spend', True),
+  )
+  def test_largest_geos_guide(self, has_spend):
+    guide = report_text.largest_geos_guide(20, has_spend, 1.5)
+    self.assertStartsWith(guide, 'The 20 geos with the most pretest')
+    self.assertEqual('⚠ marks gaps of 1.5× or more.' in guide, has_spend)
+
+  @parameterized.named_parameters(
+      ('without_spend', None, ''),
+      ('spend_tracks', [], ' Spend tracks conversions in all of them.'),
+      (
+          'three_gaps_including_tiny_and_zero',
+          [('Berlin', 0.6213), ('Ulm', 0.004), ('Bonn', 0.0)],
+          (
+              ' Spend does not follow conversions in Berlin (spend share 0.62×'
+              ' its conversion share), Ulm (spend share 0.004× its conversion'
+              ' share), Bonn (no spend): check for local campaigns or tracking'
+              ' issues before launch.'
+          ),
+      ),
+      (
+          'more_gaps_than_shown',
+          [('A', 2.0), ('B', 2.0), ('C', 2.0), ('D', 2.0)],
+          (
+              ' Spend does not follow conversions in A (spend share 2.00× its'
+              ' conversion share), B (spend share 2.00× its conversion'
+              ' share), C (spend share 2.00× its conversion share) and 1'
+              ' more: check for local campaigns or tracking issues before'
+              ' launch.'
+          ),
+      ),
+  )
+  def test_largest_geos_takeaway(self, gaps, ending):
+    self.assertEqual(
+        report_text.largest_geos_takeaway(
+            1, n_treatment=5, n_geos=20, gaps=gaps
+        ),
+        'Option 1 (Recommended) puts 5 of the 20 largest geos in treatment.'
+        + ending,
+    )
+
+  @parameterized.named_parameters(
+      ('single_cell', False),
+      ('multi_cell', True),
+  )
+  def test_fit_chart_guide(self, multi_cell):
+    guide = report_text.fit_chart_guide(multi_cell)
+    self.assertStartsWith(guide, 'Blue: observed conversions')
+    self.assertEqual('dashed' in guide, multi_cell)
+
+  @parameterized.named_parameters(
+      (
+          'good_fit',
+          0.81,
+          True,
+          (
+              'Option 2: Control geos predict treatment-geo conversions closely'
+              ' before the test (R² 0.81; minimum 0.8).'
+          ),
+      ),
+      (
+          'weak_fit_below_the_minimum',
+          0.7996,
+          False,
+          (
+              'Option 2: Control geos predict treatment geos less closely than'
+              ' required (R² 0.7996; minimum 0.8).'
+          ),
+      ),
+      (
+          'unknown',
+          None,
+          None,
+          'Option 2: the pretest fit could not be evaluated.',
+      ),
+      (
+          'non_finite',
+          float('nan'),
+          True,
+          'Option 2: the pretest fit could not be evaluated.',
+      ),
+  )
+  def test_fit_takeaway(self, r2, passed, expected):
+    self.assertEqual(
+        report_text.fit_takeaway(2, r2=r2, min_r2=0.8, passed=passed), expected
+    )
+
+  @parameterized.named_parameters(
+      ('single_cell', False),
+      ('multi_cell', True),
+  )
+  def test_aa_chart_guide(self, multi_cell):
+    guide = report_text.aa_chart_guide('4 weeks', 0.1, multi_cell)
+    self.assertStartsWith(
+        guide, 'AA (placebo) check on the last 4 weeks of the pretest'
+    )
+    self.assertEqual('Each cell has its own line and band' in guide, multi_cell)
+    self.assertEndsWith(guide, 'it passes at ≥ 0.1.')
+
+  @parameterized.named_parameters(
+      (
+          'well_inside',
+          [('Treatment', 832.1, 0.094, 0.8153)],
+          True,
+          (
+              'treatment geos drifted +832 conversions (9% of the MDE; AA p ='
+              ' 0.82) from the counterfactual. By the end of the window, noise'
+              ' is well inside what the test can detect.'
+          ),
+      ),
+      (
+          'sizeable_multi_cell',
+          [
+              ('Treatment 1', -1_575.7, -0.17, 0.67),
+              ('Treatment 2', 6_627.0, 0.59, 0.14),
+          ],
+          True,
+          (
+              'Treatment 1 drifted -1,576 conversions (-17% of the MDE; AA p ='
+              ' 0.67); Treatment 2 drifted +6,627 conversions (59% of the'
+              ' MDE; AA p = 0.14). Acceptable, but noise is a sizeable share'
+              ' of the MDE.'
+          ),
+      ),
+      (
+          'sizeable_drop_at_half',
+          [('Treatment', -5_000.0, -0.5, 0.4)],
+          True,
+          (
+              'treatment geos drifted -5,000 conversions (-50% of the MDE; AA'
+              ' p = 0.40) from the counterfactual. Acceptable, but noise is a'
+              ' sizeable share of the MDE.'
+          ),
+      ),
+      (
+          # A share just below half the MDE doesn't round onto it.
+          'just_below_sizeable',
+          [('Treatment', -4_960.0, -0.496, 0.4)],
+          True,
+          (
+              'treatment geos drifted -4,960 conversions (-49.6% of the MDE;'
+              ' AA p = 0.40) from the counterfactual. By the end of the'
+              ' window, noise is well inside what the test can detect.'
+          ),
+      ),
+      (
+          'fails',
+          [('Treatment', 9_000.0, 0.9, 0.05)],
+          False,
+          (
+              'treatment geos drifted +9,000 conversions (90% of the MDE; AA'
+              ' p = 0.05) from the counterfactual. That is more than noise'
+              ' usually adds up to, so the AA check fails.'
+          ),
+      ),
+      (
+          # A failing p-value just below alpha doesn't round onto it.
+          'fails_just_below_alpha',
+          [('Treatment', 9_000.0, 0.9, 0.0996)],
+          False,
+          (
+              'treatment geos drifted +9,000 conversions (90% of the MDE; AA'
+              ' p = 0.0996) from the counterfactual. That is more than noise'
+              ' usually adds up to, so the AA check fails.'
+          ),
+      ),
+      (
+          'unknown_mde',
+          [('Treatment', 0.2, float('nan'), 0.5)],
+          True,
+          (
+              'treatment geos drifted 0 conversions (AA p = 0.50) from the'
+              ' counterfactual. The AA check passes.'
+          ),
+      ),
+      (
+          # An infinite share is unknown, not a sizeable share of the MDE.
+          'infinite_share',
+          [('Treatment', 832.1, float('inf'), 0.5)],
+          True,
+          (
+              'treatment geos drifted +832 conversions (AA p = 0.50) from the'
+              ' counterfactual. The AA check passes.'
+          ),
+      ),
+      (
+          'unknown_p_value',
+          [('Treatment', -10.0, -0.01, float('nan'))],
+          None,
+          (
+              'treatment geos drifted -10 conversions (-1% of the MDE; AA p ='
+              ' n/a) from the counterfactual.'
+          ),
+      ),
+  )
+  def test_aa_drift_takeaway(self, drifts, passed, ending):
+    self.assertEqual(
+        report_text.aa_drift_takeaway(
+            1,
+            (datetime.date(2020, 3, 2), datetime.date(2020, 3, 31)),
+            drifts,
+            passed,
+            0.1,
+        ),
+        'Option 1 (Recommended): over Mar 2 – Mar 31, 2020, when nothing'
+        f' changed, {ending}',
+    )
+
+  def test_aa_drift_takeaway_needs_a_cell(self):
+    with self.assertRaisesRegex(ValueError, 'at least one cell'):
+      report_text.aa_drift_takeaway(
+          1,
+          (datetime.date(2020, 3, 2), datetime.date(2020, 3, 31)),
+          [],
+          True,
+          0.1,
+      )
+
+  @parameterized.named_parameters(
+      ('up', 832.1, 0.094, '+832 (9% of MDE)'),
+      ('down', -1_575.7, -0.17, '-1,576 (-17% of MDE)'),
+      # Neither negative drift nor share prints a signed zero.
+      ('rounds_to_zero', -0.4, -0.004, '0 (0% of MDE)'),
+      ('just_below_half', 4_960.0, 0.496, '+4,960 (49.6% of MDE)'),
+      ('unknown_mde', 832.1, float('nan'), '+832'),
+  )
+  def test_drift_label(self, drift, share, expected):
+    self.assertEqual(report_text.drift_label(drift, share), expected)
 
 
 class DataQualityCopyTest(parameterized.TestCase):

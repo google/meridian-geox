@@ -206,8 +206,12 @@ def change_percent(
   return format_percent(value, 0, signed)
 
 
-def threshold_number(value: float, threshold: float, digits: int = 2) -> str:
+def threshold_number(
+    value: Optional[float], threshold: float, digits: int = 2
+) -> str:
   """Like format_number, but never rounds a value below `threshold` onto it."""
+  if value is None or not math.isfinite(value):
+    return _non_finite(value)
   while (
       digits < 4 and value < threshold
       and float(f'{value:.{digits}f}') >= threshold
@@ -624,16 +628,21 @@ def goals_sentence(
   )
 
 
+def _chance_basis(has_budget: bool, has_target_cpic: bool) -> str:
+  """What spend or iCPA assumption the conclusive-chance calculation uses."""
+  if has_budget:
+    return 'at your budget goal'
+  if has_target_cpic:
+    return 'at your target iCPA'
+  return 'at the planned spend'
+
+
 def chance_detail(
     chance: float, has_budget: bool, has_target_cpic: bool
 ) -> str:
   """Detail line of the Feasibility tile."""
-  pct = chance_text(chance)
-  if has_budget:
-    return f'{pct} chance at your budget goal'
-  if has_target_cpic:
-    return f'{pct} chance at your target iCPA'
-  return f'{pct} chance at the planned spend'
+  basis = _chance_basis(has_budget, has_target_cpic)
+  return f'{chance_text(chance)} chance {basis}'
 
 
 def mde_detail(mde_goal: Optional[float], meets: Optional[bool]) -> str:
@@ -2447,6 +2456,481 @@ def missing_boundaries_warning(n_missing: int, geo_list: str) -> str:
       f'{plural(n_missing, "geo")} {verb} no matching boundary polygon and'
       f' will be omitted from the map: {geo_list}.'
   )
+
+
+# --------------------------------------------------------------------------
+# Compare candidate designs card.
+# --------------------------------------------------------------------------
+
+COMPARISON_TITLE = 'Compare candidate designs'
+COMPARISON_CUE = (
+    'Click a row in the table or a bubble in the chart to inspect a candidate:'
+    ' the summary above and the charts below follow. ★ marks the recommended'
+    ' design.'
+)
+RANKED_TABLE_TITLE = 'Select a candidate to view its geo split and tradeoffs'
+AA_CELLS = types.MappingProxyType({True: '✓', False: '✗', None: 'n/a'})
+TRADEOFF_TITLE = 'Which design detects the smallest lift for the least spend?'
+# Toggle label, option labels and axis titles of the tradeoff chart's two
+# views.
+TRADEOFF_VIEW_PROMPT = 'Show:'
+TRADEOFF_VIEW_LABELS = ('MDE (%)', 'Max detectable iCPA')
+TRADEOFF_AXIS_TITLES = (
+    '↓ Minimum detectable effect (lower is better)',
+    '↑ Max detectable iCPA (higher is better)',
+)
+IDEAL_ZONE_LABEL = 'Ideal zone'
+CANDIDATE_MAP_TITLE = 'Where would the test run?'
+CANDIDATE_MAP_GUIDE = (
+    'Map of the selected candidate. Colours show which geos get the change'
+    ' (treatment), stay as they are (control) or are left out (excluded). Look'
+    ' for treatment geos spread across the region rather than clustered in one'
+    ' area, and for no single geo dominating the treatment group.'
+)
+FIT_CHART_TITLE = 'Does the model track treatment geos before the test?'
+AA_CHART_TITLE = 'Would noise alone have looked like a lift before the test?'
+NO_PRETEST_SERIES_NOTE = (
+    'The pretest fit and AA drift charts need the counterfactual pretest'
+    ' series that run_design returns; designs loaded from JSON leave them'
+    ' out.'
+)
+# Drift from the counterfactual of at least this share of the MDE is a sizeable
+# share of what the test can detect.
+_SIZEABLE_NOISE_SHARE = 0.5
+
+
+def option_label(rank: int) -> str:
+  """Short candidate name for tables and charts: '★ Option 1', 'Option 2'."""
+  if rank < 1:
+    raise ValueError(f'rank must be >= 1, got {rank}.')
+  return f'★ Option {rank}' if rank == 1 else f'Option {rank}'
+
+
+def bubble_label(rank: int, treatment_share: Optional[float]) -> str:
+  """Tradeoff bubble label, e.g. '★ Option 1 · 30%'."""
+  if treatment_share is None or not math.isfinite(treatment_share):
+    return option_label(rank)
+  return f'{option_label(rank)} · {format_percent(treatment_share, 0)}'
+
+
+class CandidateCells(NamedTuple):
+  """Metrics of a candidate as its ranked table row and tooltips show them.
+
+  Attributes:
+    mde: Largest MDE of its cells, e.g. '1.3%'.
+    spend: Its spend, e.g. '$8.9k'.
+    max_cpic: Its max detectable iCPA, e.g. '$1.35'.
+    share: Treatment geos' share of pretest conversions, e.g. '30%'.
+    fit: Pretest fit R², e.g. '0.81'.
+  """
+
+  mde: str
+  spend: str
+  max_cpic: str
+  share: str
+  fit: str
+
+
+def candidate_cells(
+    *,
+    mde: float,
+    spend: float,
+    max_cpic: float,
+    treatment_share: Optional[float],
+    r2: Optional[float],
+    min_r2: float,
+    currency_symbol: str = '',
+) -> CandidateCells:
+  """Formats the metrics of a candidate; missing ones show as 'n/a'."""
+  return CandidateCells(
+      mde=format_percent(mde),
+      spend=short_money(spend, currency_symbol),
+      max_cpic=format_money(max_cpic, currency_symbol, digits=2),
+      share=format_percent(treatment_share, digits=0),
+      # Never rounds an R² below the minimum onto it.
+      fit=threshold_number(r2, min_r2),
+  )
+
+
+# Shared wording for the Max iCPA column and the tradeoff chart's iCPA view.
+_MAX_CPIC_DEFINITION = (
+    'highest cost per incremental conversion at which the effect is still'
+    ' detectable'
+)
+
+
+def ranked_table_headers(
+    spend_label: str, *, with_chance: bool
+) -> tuple[str, ...]:
+  """Column headers of the ranked candidates table."""
+  chance = ('Chance',) if with_chance else ()
+  return (
+      'Option',
+      *chance,
+      'MDE',
+      spend_label,
+      'Max iCPA',
+      'Share',
+      'Fit R²',
+      'AA',
+  )
+
+
+def ranked_table_guide(
+    *,
+    with_chance: bool,
+    has_budget: bool = False,
+    has_target_cpic: bool = False,
+) -> str:
+  """Reading guide of the ranked candidates table: what its columns show."""
+  basis = _chance_basis(has_budget, has_target_cpic)
+  chance = (
+      f'Chance: chance of a conclusive result {basis} ({CHANCE_LEGEND}). '
+      if with_chance
+      else ''
+  )
+  return (
+      f'{chance}MDE: smallest lift the test detects. Max iCPA:'
+      f' {_MAX_CPIC_DEFINITION}. Share: treatment geos\' share of pretest'
+      ' conversions. Fit R²: how closely control geos predict treatment geos'
+      ' before the test. AA: ✓ when the pretest AA check finds no difference'
+      ' between the groups.'
+  )
+
+
+def inspect_takeaway(
+    rank: int,
+    chance: Optional[float],
+    *,
+    has_budget: bool = False,
+    has_target_cpic: bool = False,
+) -> str:
+  """Which candidate the ranked table selects, and its chance."""
+  lead = f'Inspecting {option_name(rank)}'
+  lead += '.' if rank == 1 else '; the recommended design is Option 1.'
+  if chance is None or not math.isfinite(chance):
+    return lead
+  basis = _chance_basis(has_budget, has_target_cpic)
+  return (
+      f'{lead} {chance_tier(chance).capitalize()} chance'
+      f' ({chance_text(chance)}) of a conclusive result {basis}.'
+  )
+
+
+def tradeoff_guide(
+    spend_label: str,
+    spend_help: str,
+    *,
+    cpic_view: bool,
+    mde_zone: bool,
+    cpic_zone: bool,
+) -> str:
+  """Reading guide of the tradeoff chart.
+
+  Args:
+    spend_label: Name of the candidates' spend (the x axis).
+    spend_help: Definition of that spend.
+    cpic_view: Whether the chart can show the max detectable iCPA.
+    mde_zone: Whether the MDE view shades an ideal zone.
+    cpic_zone: Whether the iCPA view shades an ideal zone.
+
+  Returns:
+    The guide.
+  """
+  y_axis = (
+      'the smallest lift the test detects, as the minimum detectable effect'
+      ' (MDE, lower is better)'
+  )
+  if cpic_view:
+    y_axis += (
+        f' or, with "{TRADEOFF_VIEW_LABELS[1]}", as the'
+        f' {_MAX_CPIC_DEFINITION} (higher is better)'
+    )
+  guide = (
+      f'Each bubble is a candidate design. x: {spend_label}. {spend_help} y:'
+      f" {y_axis}. Bubble size and label: treatment geos' share of pretest"
+      ' conversions. Colour: pretest fit (R², darker is better).'
+  )
+  zoned = [
+      name
+      for name, shown in (
+          ('MDE', mde_zone),
+          ('max detectable iCPA', cpic_view and cpic_zone),
+      )
+      if shown
+  ]
+  if zoned:
+    # The zone covers the y axis only; the budget goal is not drawn.
+    guide += (
+        f' Green area: the ideal zone, where the {" or ".join(zoned)} meets'
+        ' your goal.'
+    )
+  return (
+      f'{guide} ★ marks the recommended design; click a bubble to inspect it.'
+  )
+
+
+def tradeoff_takeaway(
+    rank: int,
+    *,
+    mde: float,
+    spend: float,
+    spend_label: str,
+    meets_goals: Optional[bool],
+    currency_symbol: str = '',
+) -> str:
+  """What a candidate detects for its spend, and whether it meets the goals.
+
+  Args:
+    rank: Rank of the candidate.
+    mde: Largest MDE of its cells, a fraction.
+    spend: Total spend of the candidate.
+    spend_label: Name of the spend, e.g. 'Campaign spend'.
+    meets_goals: Whether the candidate meets every goal, or None unless a user
+      goal was checked.
+    currency_symbol: Currency prefix of `spend`.
+
+  Returns:
+    One sentence.
+  """
+  if not math.isfinite(mde) or not math.isfinite(spend):
+    return (
+        f'{option_name(rank)}: its MDE or {spend_label.lower()} is unknown, so'
+        ' the chart leaves it out.'
+    )
+  sentence = (
+      f'{option_name(rank)} detects lifts of {format_percent(mde)} or more with'
+      f' {short_money(spend, currency_symbol)} of {spend_label.lower()}'
+  )
+  if meets_goals is None:
+    return sentence + '.'
+  if meets_goals:
+    return sentence + ', meeting your goals.'
+  return sentence + ', missing at least one of your goals.'
+
+
+def largest_geos_title(has_spend: bool) -> str:
+  """Title of the largest-geos chart; it asks about spend only with spend."""
+  if has_spend:
+    return 'Do the biggest geos split sensibly, and does spend follow?'
+  return 'Do the biggest geos split sensibly?'
+
+
+def largest_geos_guide(
+    n_geos: int, has_spend: bool, gap_ratio: float
+) -> str:
+  """Reading guide of the largest-geos chart.
+
+  Args:
+    n_geos: Number of geos in the chart.
+    has_spend: Whether the chart shows spend shares.
+    gap_ratio: Ratio between the spend and conversion shares from which a gap
+      is marked.
+
+  Returns:
+    The guide.
+  """
+  guide = (
+      f'The {plural(n_geos, "geo")} with the most pretest conversions. Bar:'
+      " each geo's share of all pretest conversions, coloured by its group in"
+      ' the selected candidate.'
+  )
+  if has_spend:
+    guide += (
+        ' ◆: its share of ad spend. A ◆ far from the end of its bar means spend'
+        ' and conversions disagree, for example a local campaign or a tracking'
+        f' issue; ⚠ marks gaps of {gap_ratio:g}× or more.'
+    )
+  return guide
+
+
+def _spend_gap_text(name: str, ratio: float) -> str:
+  """'Berlin (spend share 0.62× its conversion share)'."""
+  if ratio <= 0:
+    return f'{name} (no spend)'
+  formatted = format_number(ratio, icpd_digits(ratio, min_digits=2))
+  return f'{name} (spend share {formatted}× its conversion share)'
+
+
+def largest_geos_takeaway(
+    rank: int,
+    *,
+    n_treatment: int,
+    n_geos: int,
+    gaps: Optional[Sequence[tuple[str, float]]],
+) -> str:
+  """How a candidate splits the largest geos, and where spend disagrees.
+
+  Args:
+    rank: Rank of the candidate.
+    n_treatment: Number of the largest geos in its treatment groups.
+    n_geos: Number of largest geos.
+    gaps: (geo name, spend share / conversion share) of the largest geos
+      whose spend and conversion shares disagree, largest geo first (only the
+      first three are named), or None without spend data.
+
+  Returns:
+    The takeaway.
+  """
+  head = (
+      f'{option_name(rank)} puts {n_treatment} of the {n_geos} largest geos in'
+      ' treatment.'
+  )
+  if gaps is None:
+    return head
+  if not gaps:
+    return f'{head} Spend tracks conversions in all of them.'
+  shown = name_list([_spend_gap_text(name, ratio) for name, ratio in gaps])
+  return (
+      f'{head} Spend does not follow conversions in {shown}: check for local'
+      ' campaigns or tracking issues before launch.'
+  )
+
+
+def fit_chart_guide(multi_cell: bool) -> str:
+  """Reading guide of the pretest fit chart."""
+  guide = (
+      "Blue: observed conversions in the selected candidate's treatment geos"
+      ' before the test. Green: the counterfactual, what the model predicts'
+      ' from control geos. The closer they track, the more reliable the'
+      ' measured lift. R² sums up the fit on held-out pretest periods.'
+  )
+  if multi_cell:
+    guide += ' Treatment 1 is drawn solid and the other cells dashed.'
+  return guide
+
+
+def fit_takeaway(
+    rank: int,
+    *,
+    r2: Optional[float],
+    min_r2: float,
+    passed: Optional[bool],
+) -> str:
+  """Whether control geos predict a candidate's treatment geos closely."""
+  if r2 is None or not math.isfinite(r2) or passed is None:
+    return f'{option_name(rank)}: the pretest fit could not be evaluated.'
+  check = FIT_VALUE[passed][1].removesuffix('.')
+  return f'{option_name(rank)}: {check} ({fit_detail(r2, min_r2)}).'
+
+
+def aa_chart_guide(window: str, alpha: float, multi_cell: bool) -> str:
+  """Reading guide of the AA drift chart; `window` is e.g. '30 days'."""
+  guide = (
+      f'AA (placebo) check on the last {window} of the pretest, when nothing'
+      ' changed. Line: cumulative observed minus counterfactual conversions'
+      ' in treatment geos, i.e. noise. Grey band: ± the effect that a lift of'
+      ' exactly the MDE adds up to over the same periods.'
+  )
+  if multi_cell:
+    guide += (
+        ' Each cell has its own line and band, named at the end of the line.'
+    )
+  return (
+      f'{guide} A trustworthy design keeps the line near zero and well inside'
+      ' the band. The AA p-value tests whether the drift differs from zero;'
+      f' it passes at ≥ {alpha:g}.'
+  )
+
+
+def _mde_share(share: float) -> str:
+  """Drift as a percent of the MDE, e.g. '-38%'.
+
+  Like `chance_text`, it never rounds a share below the sizeable share onto it
+  (0.496 -> '49.6%').
+
+  Args:
+    share: Drift as a finite fraction of the MDE.
+
+  Returns:
+    The formatted percent.
+  """
+  text = threshold_number(abs(share) * 100, _SIZEABLE_NOISE_SHARE * 100, 0)
+  return f'{_sign(share, text, signed=False)}{text}%'
+
+
+def _drift_text(
+    drift: float, share: float, p_value: float, alpha: float
+) -> str:
+  """'+832 conversions (9% of the MDE; AA p = 0.82)'."""
+  share_text = ''
+  if math.isfinite(share):
+    share_text = f'{_mde_share(share)} of the MDE; '
+  p_text = threshold_number(p_value, alpha)
+  return (
+      f'{format_number(drift, signed=True)} conversions'
+      f' ({share_text}AA p = {p_text})'
+  )
+
+
+def drift_label(drift: float, share: float) -> str:
+  """End label of an AA drift line, e.g. '+832 (9% of MDE)'."""
+  drift_text = format_number(drift, signed=True)
+  if not math.isfinite(share):
+    return drift_text
+  return f'{drift_text} ({_mde_share(share)} of MDE)'
+
+
+def aa_drift_takeaway(
+    rank: int,
+    window: tuple[datetime.date, datetime.date],
+    drifts: Sequence[tuple[str, float, float, float]],
+    passed: Optional[bool],
+    alpha: float,
+) -> str:
+  """How far a candidate's treatment geos drifted in the AA window.
+
+  Args:
+    rank: Rank of the candidate.
+    window: First and last date of the AA window.
+    drifts: (cell label, drift, drift as a share of the MDE, AA p-value) of
+      each cell.
+    passed: Whether the candidate passes the AA check, or None if unknown.
+    alpha: Significance level of the AA check.
+
+  Returns:
+    The takeaway.
+
+  Raises:
+    ValueError: If `drifts` is empty.
+  """
+  if not drifts:
+    raise ValueError('drifts must hold at least one cell.')
+  if len(drifts) == 1:
+    _, drift, share, p_value = drifts[0]
+    detail = (
+        'treatment geos drifted'
+        f' {_drift_text(drift, share, p_value, alpha)} from the counterfactual'
+    )
+  else:
+    detail = '; '.join(
+        f'{label} drifted {_drift_text(drift, share, p_value, alpha)}'
+        for label, drift, share, p_value in drifts
+    )
+  takeaway = (
+      f'{option_name(rank)}: over {date_range(*window)}, when nothing changed,'
+      f' {detail}.'
+  )
+  shares = [share for _, _, share, _ in drifts]
+  if passed is None:
+    return takeaway
+  if not passed:
+    return takeaway + (
+        ' That is more than noise usually adds up to, so the AA check fails.'
+    )
+  # Like `_drift_text`, a non-finite share is unknown, not a sizeable one.
+  if any(
+      math.isfinite(share) and abs(share) >= _SIZEABLE_NOISE_SHARE
+      for share in shares
+  ):
+    return takeaway + ' Acceptable, but noise is a sizeable share of the MDE.'
+  if all(math.isfinite(share) for share in shares):
+    return (
+        takeaway
+        + ' By the end of the window, noise is well inside what the test can'
+        ' detect.'
+    )
+  return takeaway + ' The AA check passes.'
 
 
 # --------------------------------------------------------------------------
