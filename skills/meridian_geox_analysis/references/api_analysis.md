@@ -13,7 +13,7 @@ Field                       | Default      | Notes
 --------------------------- | ------------ | -----
 `design`                    | **required** | `geox.Design.load_from_json(...)` of the locked design.
 `analysis_start_date`       | **required** | First test day (`pd.Timestamp`).
-`analysis_end_date`         | **required** | Last day, **inclusive**; include cooldown if planned.
+`analysis_end_date`         | **required** | Last day, **inclusive**; include cooldown if planned. Weekly data: the final week's first day.
 `pretest_end_date`          | `None`       | Default: all dates before `analysis_start_date`. Must be < start.
 `excluded_dates`            | `set()`      | Dates dropped from the analysis. Design exclusions are NOT added automatically.
 `alpha`                     | `None`       | Inherited from the design (set in place by `analyze`).
@@ -31,6 +31,20 @@ distinct placebos may remain.
 
 `QualityCheckConfig.exclude_outlier_dates` applies at analysis (pretest dates);
 `exclude_geos_no_response` is design-only.
+
+## Weekly data
+
+Versions with `meridian_geox.api.TimeGranularity` (no release up to 1.0.1 has
+it; check with `hasattr`, never the version number) read the period from the
+locked design's `design_config.time_granularity` (`DAILY` by default, or
+`WEEKLY`); `AnalysisConfig` has no period field. With `WEEKLY`, the data's most
+common date gap must be 7 days and every gap a multiple of 7 days, and the
+pretest needs 3 × the duration in weeks. Test dates are compared as calendar
+dates, and each weekly date stands for the week that starts on it: pass the
+final week's first day as `analysis_end_date`, as Meridian's GeoX adapter
+expects (it adds 6 days to get the experiment's last day). Releases up to 1.0.1
+load a weekly design as daily without an error, and reject data whose gaps are
+all 7 days.
 
 ## `geox.AnalysisResult`
 
@@ -83,5 +97,8 @@ Warnings go through `logging.warning` on the root logger.
 | `Insufficient valid placebo candidates`                        | Too few control geos, or heterogeneous/volatile geos. Report; don't lower thresholds silently. |
 | `Low number of valid placebo candidates` (warning)             | CIs/p-values less reliable — disclose in the report.                                           |
 | `pretest_end_date must be strictly before analysis_start_date` | Fix window.                                                                                    |
+| `but data has a modal date interval`                           | The data's period isn't the design's: re-prepare with the design's `TIME_GRANULARITY`.         |
+| `Irregular date intervals detected`                            | Weekly dates on different weekdays: fix the week labels in data prep.                          |
+| `Weekly patterns are not supported`                            | Releases up to 1.0.1 take no weekly data: use a version with `TimeGranularity`.                |
 
 <!-- mdformat on -->

@@ -13,7 +13,8 @@ FAQs (`https://developers.google.com/meridian/geox/faqs`) for capped budgets.
 # Launch checklist: <study> (design_id <id>, sha256 <first 12>)
 
 ## Timeline (GeoX docs: about 7-14 weeks in total)
-Planning and design (up to 2 weeks) → test <start> to <end> (<n> days; the docs give 3-10 weeks, including any campaign warm-up) → cooldown and analysis (2+ weeks; the cooldown is optional but highly recommended when conversions lag the ads)
+Planning and design (up to 2 weeks) → test <start> to <end> (<n> days, or <n> weeks for weekly data; the docs give 3-10 weeks, including any campaign warm-up) → cooldown, if planned (<end+1> to <cooldown_end>), and analysis (2+ weeks)
+The cooldown is optional but highly recommended when conversions lag the ads.
 
 ## Before launch (planning, up to 2 weeks)
 - [ ] KPI is raw/unattributed and matches analysis_plan.json primary_kpi
@@ -27,12 +28,13 @@ Planning and design (up to 2 weeks) → test <start> to <end> (<n> days; the doc
 - [ ] Location option = "Physical Presence: People located within your targeted locations"
 - [ ] Local/offline marketing balanced between groups (geos that can't be balanced belong in the design's exclusions; after the lock, raise it as CP7)
 - [ ] Start/end timestamps synchronized across platforms
+- [ ] Weekly data: the test starts on <weekday>, the first day of each data week; the test and cooldown are whole weeks
 - [ ] Automated bidding learning period accounted for in duration
 
-## Test period (<start> to <end>, <n> days)
+## Test period (<start> to <end>, <n> days; weekly data: <n> weeks)
 - [ ] No geo additions, removals, or swaps
 - [ ] Control geos stay at BAU
-- [ ] Optional delivery/data checks at ~25/50/75 % (no lift)
+- [ ] Optional delivery/data checks at ~25/50/75 % (weekly data: after whole weeks; no lift)
 - [ ] Every change logged as a deviation (CP7)
 
 ## Cooldown, if planned (<end+1> to <cooldown_end>)
@@ -40,24 +42,27 @@ Planning and design (up to 2 weeks) → test <start> to <end> (<n> days; the doc
 - [ ] HOLDBACK: the new campaign stays off in control and excluded geos until <cooldown_end>; at BAU it is off in treatment geos too
 
 ## Hand-off
-- [ ] Post-test data export requested: same columns, same geo mapping, covering
-      ≥ 3 × duration pretest days + test + any cooldown
+- [ ] Post-test data export requested: same columns, same geo mapping, same
+      period (weekly data: each week dated by its first day), covering
+      ≥ 3 × duration of pretest + test + any cooldown
 ```
 
 ## `scripts/03a_inflight_check.py` (delivery and data only)
 
 Input: `artifacts/inflight_data.csv`, an early cut of the post-test export (same
-columns, geo mapping, and pretest window, through the latest day). Prepare it
-like post-test data, with `scripts/01_prepare_data.py` in `MODE = "analysis"`
-(or `meridian-geox-data-prep` if the script is missing), then rename the output
+columns, geo mapping, period, and pretest window, through the latest day; for
+weekly data, through the latest complete week, because a partial week would
+look like a whole week with low numbers). Prepare it like post-test data, with
+`scripts/01_prepare_data.py` in `MODE = "analysis"` (or
+`meridian-geox-data-prep` if the script is missing), then rename the output
 from `analysis_data.csv` to `inflight_data.csv` so that the analysis never reads
 partial data. For this cut, set `ALLOW_MISSING_DATES = True` and leave
-`ZERO_DAYS` empty: otherwise the script stops on a date with no rows, and
+`ZERO_DATES` empty: otherwise the script stops on a date with no rows, and
 zero-filling it would hide the gap that this check reports. The pretest rows are
 the spend baseline.
 
 ```python
-"""In-flight delivery and data check (test days only). Never compares KPI between groups."""
+"""In-flight delivery and data check (test dates only). Never compares KPI between groups."""
 
 import json
 import pathlib
@@ -67,27 +72,38 @@ import pandas as pd
 
 ROOT = pathlib.Path("geox_project")
 plan = json.loads((ROOT / "artifacts" / "analysis_plan.json").read_text())
-design = geox.Design.load_from_json((ROOT / plan["design"]["file"]).read_text())
+text = (ROOT / plan["design"]["file"]).read_text()
+design = geox.Design.load_from_json(text)
+# The design's period: weekly is time_granularity 2 in the file (releases without
+# weekly support drop the field on load).
+weekly = json.loads(text)["design_config"].get("time_granularity") in (2, "WEEKLY")
+step = pd.Timedelta(days=7 if weekly else 1)
 start, end = (pd.Timestamp(plan["test_period"][k]) for k in ("start", "end"))
 data = pd.read_csv(ROOT / "artifacts" / "inflight_data.csv", dtype={"location": str},
                    parse_dates=["date"], keep_default_na=False)
+date_gaps = data["date"].drop_duplicates().sort_values().diff().dropna()
+if (len(date_gaps) and date_gaps.mode().iloc[0] != step) or (weekly and ((data["date"] - start).dt.days % 7).any()):
+  raise SystemExit("inflight_data.csv doesn't have the locked design's period (weekly data: every date on the test "
+                   "start's weekday): prepare it with the design's TIME_GRANULARITY.")
 pre = data[data["date"] < start]
-live = data[data["date"].between(start, end)]  # test days only: cooldown spend is expected
+live = data[data["date"].between(start, end)]  # test dates only: cooldown spend is expected
 if live.empty:
   raise SystemExit("inflight_data.csv has no test-period rows yet.")
 
-# Data feed: every design geo on every day from the test start to the last day received.
+# Data feed: every design geo on every date (each day, or each week's first day for
+# weekly data) from the test start to the last one received.
 control = set(design.control_geos)
 cells = {c: set(d.treatment_geos) for c, d in design.designs.items()}
 expected = control.union(*cells.values())
 present = set(live["location"])
-days = pd.date_range(start, live["date"].max())
+dates = pd.date_range(start, live["date"].max(), freq=step)
 rows = live[live["location"].isin(expected)].groupby(["date", "location"]).ngroups
-print("data through:", data["date"].max().date(), "| test:", start.date(), "to", end.date())
+last_day = data["date"].max() + step - pd.Timedelta(days=1)  # weekly data: the last week's last day
+print("data through:", last_day.date(), "| test:", start.date(), "to", end.date())
 print("missing geos:", len(expected - present),
       "| unexpected geos:", len(present - expected - set(design.excluded_geos)))
-print("missing dates:", len(days.difference(pd.DatetimeIndex(live["date"].unique()))),
-      "| missing (date, geo) rows:", len(days) * len(expected) - rows)
+print("missing dates:", len(dates.difference(pd.DatetimeIndex(live["date"].unique()))),
+      "| missing (date, geo) rows:", len(dates) * len(expected) - rows)
 
 
 def spend(df, geos, col):

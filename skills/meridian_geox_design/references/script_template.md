@@ -30,8 +30,14 @@ RUN = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")  # names this run's opti
 
 # ---- CONFIG (from CP2 / CP3) ----
 USER_BUDGET = {"cell_1": 100_000.0}  # {} if none; only filters and labels library outputs
+TIME_GRANULARITY = "DAILY"  # the data's period, as in 01_prepare_data.py: "DAILY" or "WEEKLY"
+if TIME_GRANULARITY not in ("DAILY", "WEEKLY"):
+  raise SystemExit(f'TIME_GRANULARITY is "DAILY" or "WEEKLY", not {TIME_GRANULARITY!r}.')
+if TIME_GRANULARITY == "WEEKLY" and not hasattr(geox.api, "TimeGranularity"):  # no release up to 1.0.1 has it
+  raise SystemExit(f"meridian-geox {geox.__version__} can't take weekly data: offer daily data or a "
+                   "meridian-geox version with weekly support. Never split weeks into days.")
 design_config = geox.DesignConfig(
-    experiment_duration=datetime.timedelta(days=28),
+    experiment_duration=datetime.timedelta(days=28),  # weekly data: whole weeks, at least 2
     experiment_types=geox.ExperimentType.HOLDBACK,
     cell_count=1,
     cost_per_incremental_conversion=25.0,
@@ -39,11 +45,13 @@ design_config = geox.DesignConfig(
     # test_type=geox.TestType.TWO_SIDED,
     # geo_assignment_rule=geox.GeoAssignmentRule.STRATIFIED_SAMPLING
     **({"n_candidates": 1000} if EXPLORATORY else {}),
+    # Weekly data only (DAILY is the default).
+    **({"time_granularity": geox.api.TimeGranularity.WEEKLY} if TIME_GRANULARITY == "WEEKLY" else {}),
 )
 constraints = geox.Constraints(
     excluded_geos={"105"},  # reasons recorded in analysis_plan.json
     included_control_geos=set(),
-    excluded_dates=set(),
+    excluded_dates=set(),  # weekly data: each week's first day, as in prepared_data.csv
     budget_constraint=geox.Budget(budget=USER_BUDGET["cell_1"]) if USER_BUDGET else None,
     max_conversions_percent=0.3,
 )
@@ -53,6 +61,16 @@ qc = geox.QualityCheckConfig(exclude_geos_no_response=True, exclude_outlier_date
 # keep_default_na=False keeps a geo named "NA" from turning into a blank.
 data = pd.read_csv(ROOT / "artifacts" / "prepared_data.csv", dtype={"location": str},
                    parse_dates=["date"], keep_default_na=False)
+# The most common date gap is the period: 1 day (daily) or 7 days (weekly).
+gaps = data["date"].drop_duplicates().sort_values().diff().dt.days.dropna()
+if len(gaps) and gaps.mode().iloc[0] != (7 if TIME_GRANULARITY == "WEEKLY" else 1):
+  raise SystemExit(f"prepared_data.csv's most common date gap is {gaps.mode().iloc[0]:.0f} days, but "
+                   f"TIME_GRANULARITY is {TIME_GRANULARITY}: use the period that data prep recorded.")
+# run_design ignores an excluded date that isn't in the data, such as a mid-week date.
+stray = sorted(set(constraints.excluded_dates) - set(data["date"]))
+if TIME_GRANULARITY == "WEEKLY" and stray:
+  raise SystemExit(f"Excluded dates {[str(d.date()) for d in stray]} aren't weeks in prepared_data.csv: "
+                   "give each week by its first day.")
 design_set = geox.run_design(data, design_config, constraints, data_quality_check_config=qc)
 
 metrics = design_set.design_metrics.copy()
@@ -146,8 +164,8 @@ CHOSEN_OPTION = 1  # the option number the user picked (Option n = rank n of its
 CHOSEN_RUN = None  # that lock run's stamp, as 02_design.py printed it; None if there is only one
 OBJECTIVE = "Measure incrementality of <channel>"
 KPI = {"column": "conversions", "definition": "raw online orders", "kpi_type": "non_revenue"}
-TEST_START = "2026-11-02"
-COOLDOWN_DAYS = 14  # 0 if no cooldown
+TEST_START = "2026-11-02"  # weekly data: the first day of a data week
+COOLDOWN_DAYS = 14  # 0 if no cooldown; weekly data: whole weeks
 EXCLUSION_REASONS = {"105": "store opening during the test window"}
 # Deviations from the defaults before the lock, each signed off: a relaxed min_r2,
 # n_ranked_candidates, or slope_tolerance (stage "design"), and data-prep
@@ -192,6 +210,19 @@ shutil.copyfile(src, dst)
 text = dst.read_text()
 design = geox.Design.load_from_json(text)  # round-trip check
 cfg = design.design_config
+if COOLDOWN_DAYS < 0:
+  raise SystemExit("COOLDOWN_DAYS is 0 (no cooldown) or a number of days after the test. Ask the user.")
+# Weekly data (time_granularity 2, read from the file: releases without weekly support
+# drop it on load). The test starts on the first day of a data week, and the test and
+# cooldown are whole weeks, so each plan date is a week's first or last day.
+if json.loads(text)["design_config"].get("time_granularity") in (2, "WEEKLY"):
+  if not hasattr(geox.api, "TimeGranularity"):  # no release up to 1.0.1 has it
+    raise SystemExit(f"The design is weekly, but meridian-geox {geox.__version__} can't take weekly data: "
+                     "use a version with weekly support. Never split weeks into days.")
+  first = design.data["date"].min()
+  if (pd.Timestamp(TEST_START) - first).days % 7 or COOLDOWN_DAYS % 7:
+    raise SystemExit(f"Weekly data: start the test on a {first.day_name()}, the first day of the data's "
+                     "weeks, and make the cooldown whole weeks. Ask the user.")
 
 start = pd.Timestamp(TEST_START)
 end = start + pd.Timedelta(days=cfg.experiment_duration.days - 1)

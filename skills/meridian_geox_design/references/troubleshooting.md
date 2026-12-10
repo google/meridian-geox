@@ -16,6 +16,11 @@ ladder steps 4 and 6 come from "Types of experiments"
 | Message (substring)                                                      | Meaning                                                                                                                       | First things to try                                                                                    |
 | ------------------------------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `Data validation failed: [...]`                                          | Input broke a hard rule (schema, dates, geos, alpha/power/`min_r2`, CpIC ≤ 0, `max_conversions_percent` ≥ 0.5, spend column). | Read each message; fix data or config.                                                                 |
+| `but data has a modal date interval`                                     | `time_granularity` doesn't match the data's period (1 day for daily data, 7 days for weekly data).                            | Use the period that data prep recorded (`TIME_GRANULARITY`); never split weeks into days or sum days.  |
+| `must be a positive multiple of 7 days` / `minimum required 2 periods`   | Weekly data: the duration isn't whole weeks, or is shorter than 2 weeks.                                                      | Whole weeks, at least 2 (`datetime.timedelta(weeks=N)`).                                               |
+| `Irregular date intervals detected`                                      | Weekly data with dates on different weekdays.                                                                                 | Back to data prep: every week dated by its first day.                                                  |
+| `Need at least 3 * experiment duration dates`                            | Too little history: the data needs 3 × the duration in periods (days, or weeks for weekly data), counting every date.         | Shorter test or more history.                                                                          |
+| `Weekly patterns are not supported`                                      | Releases up to 1.0.1 take daily data only.                                                                                    | Daily data, or a meridian-geox version with weekly support.                                            |
 | `but has positive budget_pct` / `but has negative budget_pct`            | Raised on its own: the `budget_pct` sign doesn't match the cell's type.                                                       | Negative for GO_DARK, positive for HEAVY_UP; a fraction (-1.0 = fully dark), never `-100`.             |
 | `Could not find enough valid candidates satisfying design constraints`   | Constraints/slope filter left no candidates.                                                                                  | Loosen `max_conversions_percent` (< 0.5), fewer forced-control geos, fewer cells.                      |
 | `At least 2 distinct valid candidates are needed` (versions after 1.0.1) | Constraints/slope filter left fewer than 2 distinct candidates.                                                               | Same as the row above.                                                                                 |
@@ -38,13 +43,14 @@ the search on the same data (duration, `max_conversions_percent`, cells) with
     HEAVY_UP: a deeper cut or a larger increase in `budget_pct` raises `budget`
     and `design_implied_cpic`, not the MDE, so a less efficient campaign can
     still be detected (a full go-dark, -1.0, is already the maximum).
-2.  **Extend the duration** (`experiment_duration`) or **raise
-    `max_conversions_percent`** (must stay < 0.5) to collect more incremental
-    conversions.
+2.  **Extend the duration** (`experiment_duration`; whole weeks for weekly
+    data) or **raise `max_conversions_percent`** (must stay < 0.5) to collect
+    more incremental conversions.
 3.  **Use a shallower KPI** (add-to-cart, leads, page views) with more volume —
     if the campaign moves it.
 4.  **Use fewer cells.**
-5.  **Fix data quality** (outlier dates, zero-heavy geos, missing days).
+5.  **Fix data quality** (outlier dates, zero-heavy geos, missing days or
+    weeks).
 6.  **Rethink the geo unit** (aggregate noisy small geos; or finer units if
     contamination risk is low).
 

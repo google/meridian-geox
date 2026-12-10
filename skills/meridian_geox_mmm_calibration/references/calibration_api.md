@@ -57,8 +57,11 @@ multi-cell result, or one without `icpd` or
 `descriptive_metrics.estimated_bau_spend`. It then passes `icpd.point_estimate`,
 `icpd.standard_deviation`, `estimated_bau_spend`, and the analysis start and end
 dates to the generic route (source label `MeridianGeoX` instead of `Generic`).
+For a weekly test, versions after google-meridian 2.2.2 pass the final week's
+last day as the end date (`analysis_end_date`, that week's first day, + 6 days).
 This skill reproduces those checks as gates (SKILL.md step 1) and calls the
-generic route.
+generic route with the candidate's `end_date`, which the analysis stage sets to
+that same day.
 
 ### `.build()` → `CalibratedPriors(roi_m, roi_rf)`
 

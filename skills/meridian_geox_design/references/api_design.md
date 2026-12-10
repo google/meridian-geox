@@ -13,6 +13,7 @@ import meridian_geox as geox
 | Field                              | Default                                 | Notes                                                                                                  |
 | ---------------------------------- | --------------------------------------- | ------------------------------------------------------------------------------------------------------ |
 | `experiment_duration`              | **required**                            | `datetime.timedelta(days=N)` (full days only; a pandas string like `"28D"` also works).                |
+| `time_granularity`                 | `TimeGranularity.DAILY`                 | Keyword-only; releases up to 1.0.1 lack it. Weekly data: `geox.api.TimeGranularity.WEEKLY` (below).   |
 | `experiment_types`                 | `ExperimentType.HOLDBACK`               | One type for all cells, or `{"cell_1": ..., "cell_2": ...}` with keys `cell_1..cell_k`.                |
 | `methodology`                      | `Methodology.TBR`                       | Only TBR is implemented (SDID raises "Unsupported methodology").                                       |
 | `geo_assignment_rule`              | `GeoAssignmentRule.STRATIFIED_SAMPLING` | `RANDOM` for 10–20 geos if stratified gives no good design; stratified above 20 (50–100+ recommended). |
@@ -53,7 +54,7 @@ geox.Budget(budget_pct=0.5)        # fraction, HEAVY_UP (positive): +50 %
 | ------------------------- | ------- | ----------------------------------------------------------------------- |
 | `included_control_geos`   | `set()` | Geos forced into control. Must not overlap `excluded_geos`.             |
 | `excluded_geos`           | `set()` | Strings. Record a reason for each in `analysis_plan.json`.              |
-| `excluded_dates`          | `set()` | `pd.Timestamp`s.                                                        |
+| `excluded_dates`          | `set()` | `pd.Timestamp`s. Weekly data: each week's first day, as in the data.    |
 | `budget_constraint`       | `None`  | `Budget` (all cells) or `{cell: Budget}`. **Not enforced.**             |
 | `max_conversions_percent` | `0.3`   | Max treatment share of conversions (all cells together). Must be < 0.5. |
 
@@ -89,10 +90,33 @@ geox.plot_design(design)  # one figure per cell; calls plt.show(); returns None
     designs from `run_design`; for a design loaded from JSON, `plot_design`
     silently draws nothing.
 
+## Weekly data
+
+No release up to 1.0.1 has `geox.api.TimeGranularity` (`DAILY`, `WEEKLY`):
+check `hasattr(geox.api, "TimeGranularity")`, never the version number. For
+weekly data, pass `time_granularity=geox.api.TimeGranularity.WEEKLY` to every
+`DesignConfig`, including those in `compare_designs`; for daily data, leave it
+out. `run_design` then requires:
+
+*   a most common date gap of 7 days, and every gap a multiple of 7 days;
+*   an `experiment_duration` of whole weeks, at least 2 (for example,
+    `datetime.timedelta(weeks=4)`);
+*   at least 3 × the duration in weeks of dates, counted before exclusions.
+
+It cuts the pretest and MDE windows by week counts, and the quality checks
+count missing weeks. Each date stands for its week, so an excluded date must be
+a date in the data (the week's first day); any other date excludes nothing. The
+locked design's JSON keeps `time_granularity` (2 for `WEEKLY`), and the
+analysis reads it from there.
+
 ## Pitfalls
 
 *   `experiment_duration` takes a `datetime.timedelta` (or a pandas string such
     as `"28D"`). An integer such as `28` raises `TypeError`.
+*   Weekly data without `time_granularity` fails with `Configured
+    time_granularity is DAILY (1d), but data has a modal date interval of 7
+    days.`; releases up to 1.0.1 say `Weekly patterns are not supported.` Never
+    split weeks into days to get past either.
 *   Design IDs are random UUIDs. Never re-run to recover one; save the JSON.
 *   `design_metrics["design_id"]` is categorical — cast with `str()`.
 *   `plot_design` doesn't return figures: use the Agg backend, then save every

@@ -153,6 +153,8 @@ Write `scripts/04_calibrate.py` from
 *   `with_incrementality_experiment_result(channel_name, point_estimates=…,
     standard_errors=…, experiment_kpi_types=…, experiment_total_spends=…,
     experiment_start_dates=…, experiment_end_dates=…)` — end date inclusive.
+    For a weekly test, the candidate's `end_date` is already the final week's
+    last day, as Meridian's GeoX adapter computes it: pass it as is.
     `point_estimates` is the iCPD (KPI per unit of spend, the ROI or IKPC scale
     that Meridian expects): pass it as is; never invert it or pass a cost per
     incremental conversion.

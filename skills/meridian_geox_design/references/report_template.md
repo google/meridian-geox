@@ -11,10 +11,10 @@ Status: LOCKED <date> [PRACTICE RUN] · Option <n> of lock run <RUN> · meridian
 
 ## Inputs (CP3, verbatim)
 | Setting | Value | Source |
-| experiment types / cells / duration / budget / CpIC / constraints / alpha, power, test type |
+| period (daily or weekly) / experiment types / cells / duration / budget / CpIC / constraints / alpha, power, test type |
 
 ## Data and exclusions
-- Pretest window <min> to <max>, <n> geos, <n> dates
+- Pretest window <min> to <max>, <n> geos, <n> dates (daily, or weekly: each date the first day of its week)
 - Manual exclusions: <geo: reason>
 - Automatic exclusions (library quality checks): geos <list>, dates <list>
 - Budget constraint is NOT enforced by the library: checked manually below.
@@ -71,6 +71,10 @@ Every number in the report must appear in `artifacts/design_metrics*.csv` or
     equal the design duration.
 *   `analysis_window.end` = `cooldown_end` if a cooldown is planned, else
     `test_period.end`. `cooldown_end` may be `null`.
+*   Weekly data: the dates stay calendar days. The test starts on the first day
+    of a data week, and the test and cooldown are whole weeks, so
+    `test_period.end` and `analysis_window.end` are the last days of weeks (as
+    above, with weeks that start on Mondays).
 *   `kpi_type` is `revenue` or `non_revenue`: Meridian's strings, which its
     calibration checks exactly (`non-revenue` with a hyphen fails).
 *   `alpha` / `test_type` copy the design config (the analysis inherits them).

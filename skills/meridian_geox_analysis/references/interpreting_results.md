@@ -26,9 +26,10 @@ iCPD divides lift by the cumulative incremental spend: the treatment geos' spend
 minus the BAU spend that TBR predicts for them from the control geos (for
 GO_DARK, the spend removed). It is not lift per unit of total spend.
 
-A one-sided test has no upper bound (`upper_bound` is null): write the CI as "at
-least <lower>", never as infinity or an invented number. The p-value is reported
-next to the CI; the lift CI decides (below).
+A one-sided test has no upper bound (`analysis_result.json` stores it as null):
+write the CI as "at least <lower>" and say nothing about the upper end, never
+null, infinity, or an invented number. The p-value is reported next to the CI;
+the lift CI decides (below).
 
 ## Significance language
 

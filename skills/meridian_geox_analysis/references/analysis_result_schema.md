@@ -10,6 +10,7 @@ Skill-owned until the library ships an official `AnalysisResult` export.
   "analysis_data": {"file": "artifacts/analysis_data.csv", "sha256": "<hex>"},
   "primary_kpi": {"column": "conversions", "definition": "raw online orders", "kpi_type": "non_revenue"},
   "analysis_window": {"start": "2026-11-02", "end": "2026-12-13", "pretest_end_date": "2026-11-01"},
+  "time_granularity": "DAILY",
   "pre_registered": true,
   "alpha": 0.1,
   "test_type": "TWO_SIDED",
@@ -61,6 +62,10 @@ Skill-owned until the library ships an official `AnalysisResult` export.
     `significance` is derived from them. No statistic is recomputed.
 *   `pre_registered`: copied from the plan; `false` for a plan written after the
     test (a missing key in the plan means `true`).
+*   `time_granularity`: the locked design's period, `DAILY` or `WEEKLY` (a
+    missing key means `DAILY`). For `WEEKLY`, every date in the data is the
+    first day of its week, and each excluded or outlier date drops that week;
+    `analysis_window` still holds calendar days.
 *   `analysis_settings`: the `AnalysisConfig` values the analysis used;
     `overridden_settings` lists the ones the user changed from library defaults.
 *   `quality_check.detected_outlier_dates`: pretest dates the analysis checks
@@ -101,7 +106,9 @@ recency adjustments, so the calibration stage can still reject a candidate.
 Field mapping (identical to the official adapter): `point_estimate =
 icpd.point_estimate`, `standard_error = icpd.standard_deviation`, `total_spend =
 estimated_bau_spend`, `start_date / end_date = analysis_window.start / end`,
-`kpi_type = primary_kpi.kpi_type`.
+`kpi_type = primary_kpi.kpi_type`. For weekly data, `end_date` is the final
+week's last day: the analysis passes that week's first day as
+`analysis_end_date`, and the adapter adds 6 days to it.
 
 HEAVY_UP and partial go-dark results (GO_DARK with `budget_pct` > -1.0 in the
 design's `constraints.budget_constraint`) measure **marginal** lift. The

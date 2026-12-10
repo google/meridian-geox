@@ -23,7 +23,7 @@ Design MDE (relative, compare with percent_lift): <…>. Estimated BAU spend: <�
 ![cell_1](../figures/analysis_cell_1.png)
 
 ## Method
-TBR with design-aware placebo inference; analysis window <start> to <end>
+TBR with design-aware placebo inference on <daily | weekly> data; analysis window <start> to <end>
 (pretest ends <date>); exclusions: geos <n> (design), dates <list> (manual +
 analysis outliers); quality-check setting <…>, detected outlier dates <list>
 (dropped | kept); design date exclusions carried over: <yes | no>; settings

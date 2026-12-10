@@ -110,12 +110,19 @@ Turns `artifacts/prepared_data.csv` into a locked, pre-registered design.
 *   **Budget Changes**: Never raise live budgets right before a test; that
     breaks the BAU assumption. Raise first, collect new pretest data, then
     design.
+*   **Weekly data**: If data prep recorded weekly data (`TIME_GRANULARITY =
+    "WEEKLY"` in `01_prepare_data.py`), set the same in `02_design.py`, which
+    then passes `time_granularity=geox.api.TimeGranularity.WEEKLY`. That needs
+    a version with `geox.api.TimeGranularity` (no release up to 1.0.1 has it).
+    The test is whole weeks (at least 2), the cooldown is whole weeks, and the
+    test starts on the first day of a data week. Never split weeks into days or
+    sum days into weeks.
 
 ## Inputs and outputs
 
 *   **Input:** `artifacts/prepared_data.csv` (from `meridian-geox-data-prep`)
-    and the CP2 decisions in `reports/data_prep_report.md`. If missing, route to
-    data-prep first.
+    and the CP2 decisions and period (daily or weekly) in
+    `reports/data_prep_report.md`. If missing, route to data-prep first.
 *   **Outputs:** `artifacts/locked_design.json`, `artifacts/analysis_plan.json`,
     `artifacts/geo_lists/*.csv`, `artifacts/design_metrics_*.csv`,
     `artifacts/candidates_*/<design_id>.json`, `reports/design_report.md`,
@@ -130,7 +137,10 @@ Ask at most 7 business questions (plus the optional advanced one) from
 [requirements_interview.md](references/requirements_interview.md). Each answer
 maps to a `DesignConfig` or `Constraints` field (or the plan's objective). State
 the statistical defaults (alpha 0.1, power 0.8, two-sided, stratified sampling)
-and let the user change them.
+and let the user change them. For weekly data, ask for the duration in whole
+weeks (at least 2; the data must cover at least 3 × that many weeks), and take
+dates to exclude as weeks, each given by its first day as in
+`prepared_data.csv`.
 
 ### 2. Run
 
@@ -143,11 +153,13 @@ and let the user change them.
     run** uses library defaults: if the user wants to lock, start it in the same
     reply; otherwise ask with the question tool whether to start it.
 *   Use `compare_designs` for trade-offs that change the search: duration (e.g.
-    28 vs. 42 vs. 56 days), `max_conversions_percent`, cell count, or RANDOM vs.
-    STRATIFIED_SAMPLING. It always applies the default quality checks. Budget
-    and CpIC change only `budget` and `design_implied_cpic`, not the search or
-    the MDE: for budget levels, run once per level and compare the runs side by
-    side (`compare_designs` would list the same splits again under new IDs).
+    28 vs. 42 vs. 56 days, which is 4, 6, or 8 weeks for weekly data),
+    `max_conversions_percent`, cell count, or RANDOM vs. STRATIFIED_SAMPLING.
+    It always applies the default quality checks; for weekly data, every
+    `DesignConfig` in it sets `time_granularity`. Budget and CpIC change only
+    `budget` and `design_implied_cpic`, not the search or the MDE: for budget
+    levels, run once per level and compare the runs side by side
+    (`compare_designs` would list the same splits again under new IDs).
 *   Every run prints its stamp (`RUN`) and saves its options in
     `design_metrics_<tag>_<RUN>.csv`. Option numbers restart at 1 in every run,
     so keep track of which stamp belongs to which setting (such as the budget
@@ -178,7 +190,8 @@ question (step 5); keep the full metrics for the details table and
     means the test is likely under-powered.
 *   **Exclusions:** which geos and dates were excluded automatically
     (`design.excluded_geos`, `design.excluded_dates`,
-    `design.quality_check_result`)? Compare with the user's manual list.
+    `design.quality_check_result`)? Compare with the user's manual list. For
+    weekly data, each excluded date is a whole week.
 
 If nothing fits, or the library raises (e.g. "No designs passed the min R2
 check", "No designs passed the A/A test", not enough valid candidates), use the
@@ -237,6 +250,10 @@ cooldown.
     can run, so say plainly that this is a **practice run**: good for learning
     the steps, but there will never be post-test data to analyze. The lock
     script records `"practice_run": true`.
+*   **Weekly data:** the test starts on the first day of a data week (the
+    weekday of the dates in `prepared_data.csv`), and the cooldown is whole
+    weeks; the lock script stops otherwise. The plan's dates stay calendar
+    days, so the test and the analysis window end on the last day of a week.
 
 After the user picks:
 

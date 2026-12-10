@@ -126,6 +126,11 @@ if hashlib.sha256(raw).hexdigest() != plan["design"]["sha256"]:
   raise SystemExit("locked_design.json does not match analysis_plan.json (CP7).")
 design = geox.Design.load_from_json(raw.decode())
 cfg = design.design_config
+# Weekly data: time_granularity 2 in the file. Read the file: releases without weekly
+# support drop the field on load and would read the design as daily.
+weekly = json.loads(raw)["design_config"].get("time_granularity") in (2, "WEEKLY")
+if weekly and not hasattr(geox.api, "TimeGranularity"):
+  raise SystemExit("The locked design is weekly: use a meridian-geox version with weekly support.")
 types = {c: t.name for c, t in cfg.experiment_types.items()}
 if types != {c: v["experiment_type"] for c, v in plan["cells"].items()}:
   raise SystemExit(f"plan cells don't match the design's types {types} (CP7).")
@@ -137,6 +142,12 @@ if days != cfg.experiment_duration.days:
         "a deviation records the new end" if logged else "no deviation records it")
   if not logged:
     raise SystemExit("Duration mismatch that no logged deviation explains (CP7).")
+if weekly:  # whole weeks: start on a week's first day, end on a week's last day
+  first = design.data["date"].min()
+  ends = (period["end"], plan["analysis_window"]["end"])
+  if (pd.Timestamp(period["start"]) - first).days % 7 or any((pd.Timestamp(e) - first).days % 7 != 6 for e in ends):
+    raise SystemExit(f"Weekly design: the test starts on a {first.day_name()}, the first day of the data's weeks, "
+                     "and the test and analysis window end on the last day of a week (CP7).")
 print({c: len(d.treatment_geos) for c, d in design.designs.items()},
       "control:", len(design.control_geos), "excluded:", len(design.excluded_geos))
 ```
@@ -149,6 +160,11 @@ two ways forward: restore the locked file (the design stage exported it as
 `artifacts/candidates_final/<design_id>.json`; copy it back and re-run this
 check), or go back to `meridian-geox-design` to lock a new design, which starts
 a new pre-registration.
+
+For weekly data (the locked design's `time_granularity`), the test also starts
+on the first day of a data week, and the test and analysis window end on the
+last day of a week. A plan that breaks this is a CP7 event too: before launch,
+offer to move the dates by whole weeks (step 5).
 
 ### 2. Targeting kit
 
@@ -198,9 +214,9 @@ Platforms target campaigns, not cells, so the kit has one geo list per campaign
 
 ### 4. Optional in-flight checks (no lift)
 
-At roughly 25 %, 50 %, and 75 % of the test days, the user may run
-`03a_inflight_check.py` (template and input file in
-[launch_checklist.md](references/launch_checklist.md)). It checks test days
+At roughly 25 %, 50 %, and 75 % of the test (with weekly data, after whole
+weeks), the user may run `03a_inflight_check.py` (template and input file in
+[launch_checklist.md](references/launch_checklist.md)). It checks test dates
 only, never cooldown:
 
 *   **Delivery:** each cell against its own spend column (`spend` for one cell,
@@ -212,8 +228,9 @@ only, never cooldown:
     a go-dim or heavy-up cell whose delivery misses the plan by more than half
     the planned change (planned 2.0: below 1.5 or above 2.5; planned 0.5: below
     0.25 or above 0.75).
-*   **Data feed:** every design geo present, no missing dates or (date, geo)
-    rows since the test start, no new geos, and the last date received.
+*   **Data feed:** every design geo present, no missing dates (days, or weeks
+    for weekly data) or (date, geo) rows since the test start, no new geos, and
+    the last day the data covers.
 *   **No KPI comparison between groups, even if the user insists.** The
     library's placebo inference is fixed-horizon, not a sequential test: it is
     computed once, for the whole analysis window. Stopping, extending, or
@@ -235,6 +252,11 @@ Add/remove/swap a geo mid-test | Breaks the locked split; analysis requires the 
 Change spend in control geos   | Breaks the BAU counterfactual.
 Change treatment budget level  | Changes what is measured; iCPD reflects actual spend; disclose.
 Shorten or stop early          | Not a valid early-stopping test; keep the pre-registered dates and analyze that window, or disclose a change.
+
+With weekly data, every date change moves whole weeks: the test keeps starting
+on the first day of a data week, and the test and analysis window keep ending
+on the last day of a week. Offer the nearest whole-week change instead of a
+change in days.
 
 Append to `analysis_plan.json` `deviations`: `{"date", "stage":
 "implementation", "change", "reason", "approved_by"}`. Never edit

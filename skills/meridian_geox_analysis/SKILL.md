@@ -122,8 +122,9 @@ the design was locked, so no campaign ran and there is nothing to measure. Say
 so plainly, offer a real test (from `meridian-geox-data-prep`), and stop.
 
 **No plan** (a legacy study, or a design made outside these skills): say plainly
-that the analysis is not pre-registered. Ask for the test dates, any cooldown,
-and the KPI (part of CP5), then write `scripts/03b_retrospective_plan.py` from
+that the analysis is not pre-registered. Ask for the test dates, any cooldown
+(whole weeks from the first day of a data week, for a weekly design), and the
+KPI (part of CP5), then write `scripts/03b_retrospective_plan.py` from
 [script_template.md](references/script_template.md). It copies the design into
 `artifacts/locked_design.json` byte for byte and writes `analysis_plan.json`
 with `"pre_registered": false` and a first deviation recording that the plan was
@@ -139,32 +140,45 @@ post-test data", and stop. Never simulate or invent post-test data.
 
 Run `geox_project/scripts/01_prepare_data.py` again with `MODE = "analysis"` and
 `RAW_PATH` set to the post-test export (keep the design-stage `RAW_PATH` as a
-comment). Keep every other `CONFIG` value, so the column map, geo mapping, and
-cleaning match the design; it writes `artifacts/analysis_data.csv`. If the
-script is missing, use `meridian-geox-data-prep`. If the export already matches
-that skill's data contract (daily `date`, string `location`, decimal
-`conversions` and spend columns, one row per date and geo), copy it to
-`artifacts/analysis_data.csv` instead and say so. Requirements:
+comment). Keep every other `CONFIG` value, including `TIME_GRANULARITY` and
+`WEEK_LABEL`, so the column map, period, geo mapping, and cleaning match the
+design; it writes `artifacts/analysis_data.csv`. If the script is missing, use
+`meridian-geox-data-prep`. If the export already matches that skill's data
+contract (one `date` per day, or per week dated by its first day for a weekly
+design; string `location`, decimal `conversions` and spend columns, one row per
+date and geo), copy it to `artifacts/analysis_data.csv` instead and say so.
+Requirements:
 
+*   The period matches the locked design's `time_granularity` (absent means
+    daily). A weekly design needs a `meridian-geox` version with
+    `meridian_geox.api.TimeGranularity` (no release up to 1.0.1 has it):
+    without one, stop and say so plainly. `03_analyze.py` stops when the most
+    common date gap isn't the design's period or a weekly date isn't on the test
+    start's weekday. Weekly data covers complete weeks only: a partial final
+    week would look like a whole week with low numbers. Never split weeks into
+    days or sum days into weeks.
 *   Locations, after removing the design's excluded geos, must equal the
     design's control + treatment geos exactly — otherwise `analyze` raises `Data
     validation failed: ['The locations in the analysis data do not match the
     locations from design.']`.
-*   At least 3 × duration pretest dates before `analysis_start_date` (or up to
-    `pretest_end_date`), counted after removing `AnalysisConfig.excluded_dates`:
-    carrying the design's excluded dates (step 3) can make this check fail.
-*   Rows for the design's geos on every date in the analysis window (test
-    period and any planned cooldown; carried excluded dates aside). The library
-    doesn't check this and would analyze a shorter window, so `03_analyze.py`
-    stops when a date is missing. Rows of excluded geos don't count: the library
-    drops them first.
+*   At least 3 × duration pretest dates, in periods (days, or weeks for a
+    weekly design), before `analysis_start_date` (or up to `pretest_end_date`),
+    counted after removing `AnalysisConfig.excluded_dates`: carrying the
+    design's excluded dates (step 3) can make this check fail.
+*   Rows for the design's geos on every date in the analysis window (each
+    week's first day for a weekly design; test period and any planned cooldown;
+    carried excluded dates aside). The library doesn't check this and would
+    analyze a shorter window, so `03_analyze.py` stops when a date is missing.
+    Rows of excluded geos don't count: the library drops them first.
 *   Single-cell iCPD needs a `spend` column; multi-cell needs `spend_cell_k`.
 
 ### 3. CP5 — analysis window
 
 Show the plan's `analysis_window` (start, end incl. cooldown,
 `pretest_end_date`) and confirm. Any change is a CP7 deviation with a reason.
-Also confirm at CP5:
+For a weekly design, the window is whole weeks: `03_analyze.py` passes the final
+week's first day to the library as `analysis_end_date`, because each weekly
+date stands for its week. Also confirm at CP5:
 
 *   **Quality checks:** pass `QualityCheckConfig(exclude_outlier_dates=...)`
     explicitly (default True = analysis re-detects outlier pretest dates and
@@ -206,10 +220,12 @@ Use [interpreting_results.md](references/interpreting_results.md):
     library colabs: significant only when it excludes 0. Report any
     `significance.flags` (the p-value or the percent-lift CI disagrees) as a
     borderline result with both numbers; never pick whichever is significant.
-*   One-sided test: the CI has no upper bound (`upper_bound` is null). Quote it
-    as "at least `<lower>`"; only a positive lift can be claimed (for GO_DARK,
-    the KPI lost while dark). Tell the user that a one-sided test can't show the
-    campaign hurting the KPI (for HOLDBACK and HEAVY_UP, a decrease).
+*   One-sided test: the CI has no upper bound (`analysis_result.json` stores it
+    as null). Tell the user "at least `<lower>`" and nothing about the upper
+    end: no null, infinity, or invented number. Only a positive lift can be
+    claimed (for GO_DARK, the KPI lost while dark). Tell the user that a
+    one-sided test can't show the campaign hurting the KPI (for HOLDBACK and
+    HEAVY_UP, a decrease).
 *   cumulative trajectory (`plot_analysis` chart 3);
 *   `icpd` — incremental KPI per unit of incremental spend: treatment spend
     minus the BAU spend that TBR predicts from the control geos (for GO_DARK,

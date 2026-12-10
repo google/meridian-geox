@@ -1,6 +1,6 @@
 # Library data-quality checks (`check_design_data_quality`)
 
-Signature (1.0.x):
+Signature (1.0.x, and versions with `TimeGranularity`):
 
 ```python
 geox.check_design_data_quality(data, design_config, quality_check_config)
@@ -11,15 +11,17 @@ geox.check_design_data_quality(data, design_config, quality_check_config)
 are the defaults that `run_design` also uses. Unlike `run_design` and `analyze`,
 this function doesn't lower-case column names: pass `date`, `location`,
 `conversions`, and the spend columns in lower case (a `Date` column raises
-`KeyError`).
+`KeyError`). For weekly data (versions with `TimeGranularity`), pass a
+`DesignConfig` with `time_granularity=geox.api.TimeGranularity.WEEKLY`: the
+missing-days checks then count weeks.
 
 <!-- mdformat off(GitHub renders a table row only when it is on one line) -->
 
 | `quality_metrics.metric` | Trigger | Effect with defaults |
 | ------------------------ | ------- | -------------------- |
 | Too Many Geos | > 500 unique geos | Warning only. Consider aggregation (CP2a). |
-| Percentage of missing conversion days | > 30% of calendar days (first to last date) with no positive total over all geos (absent from the file, or zero or negative) | Warning only. |
-| Percentage of missing spend days (cell_k) | GO_DARK/HEAVY_UP cell; > 30% of calendar days with no positive total spend | Warning only. |
+| Percentage of missing conversion days | > 30% of periods (calendar days, or weeks for weekly data) from the first to the last date with no positive total over all geos (absent from the file, or zero or negative) | Warning only. |
+| Percentage of missing spend days (cell_k) | GO_DARK/HEAVY_UP cell; > 30% of periods (days or weeks) with no positive total spend | Warning only. |
 | Duplicate Entries | Any duplicated (date, location) | Warning; duplicates are aggregated (summed). |
 | Spend > 0 and no conversions | Geos with spend > 0 and total conversions ≤ 0 (design only) | Geos added to `outlier_geos` and **excluded**. |
 | Outlier pretest dates | Leave-one-out linear fit gap > Q3 + 3 × IQR | Dates added to `outlier_dates` and **excluded**. |
@@ -40,5 +42,6 @@ this function doesn't lower-case column names: pass `date`, `location`,
     (analysis) data: test-period dates could be flagged as outliers.
 *   Run the checks with a provisional `DesignConfig` (expected duration, types,
     cells). Pass `experiment_duration` as a `datetime.timedelta` (for example,
-    `datetime.timedelta(days=28)`); an integer raises `TypeError`. The design
-    skill re-runs the checks with the final config.
+    `datetime.timedelta(days=28)`); an integer raises `TypeError`. For weekly
+    data, use whole weeks (for example, `datetime.timedelta(weeks=4)`). The
+    design skill re-runs the checks with the final config.

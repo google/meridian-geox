@@ -95,17 +95,18 @@ for the design and analysis skills.
     CP2b, quality checks and exclusions (step 6). CP2a and CP2b are separate
     stops: the geo unit must be settled before the quality checks run.
 *   **No-default questions**: day/month order that the data can't settle, dates
-    that don't match the format or carry times of day, non-daily data, KPI or
-    spend cells that aren't numbers, negative spend, and many-to-many geo
-    mappings. A generic approval can't answer them. Ask with the concrete
-    options; if the reply is still generic, stop without writing prepared data
-    and list what you need.
+    that don't match the format or carry times of day, data that isn't daily or
+    weekly, weekly dates on different weekdays, KPI or spend cells that aren't
+    numbers, negative spend, and many-to-many geo mappings. A generic approval
+    can't answer them. Ask with the concrete options; if the reply is still
+    generic, stop without writing prepared data and list what you need.
 *   **Side-effect Disclosure**: Tell the user what the library will do silently
     with this data: it sums duplicate (date, location) rows and zero-fills a
     missing (date, location) cell only when that date has data for another geo;
-    a date with no data for any geo is dropped, and the days around it are
-    treated as consecutive (step 4). With default settings the design step
-    excludes the outlier geos and dates that the quality checks flag (step 6).
+    a date with no data for any geo is dropped, and the days (or weeks) around
+    it are treated as consecutive (step 4). With default settings the design
+    step excludes the outlier geos and dates that the quality checks flag
+    (step 6).
 
 ## Inputs and outputs
 
@@ -136,10 +137,11 @@ print(sys.version_info[:3], geox.__version__)
 *   **Project folder:** give the user the full path where `geox_project/` goes
     in your first message, before you write anything; step 1 already writes
     `scripts/00_profile.py` (Core Principle 10).
-*   This skill was written for `meridian-geox` **1.0.x**. Outside that range,
-    warn the user and switch to introspection-first mode: run
-    `inspect.signature` on every class and function before using
-    it.
+*   This skill was written for `meridian-geox` **1.0.x**; weekly data (step 3)
+    needs a version with `meridian_geox.api.TimeGranularity`, which no release
+    up to 1.0.1 has. With a version outside 1.0.x, warn the user and switch to
+    introspection-first mode: run `inspect.signature` on every class and
+    function before using it.
 
 ### 1. Profile without dumping data
 
@@ -175,12 +177,24 @@ ask the user to confirm:
 
 ### 3. Cadence
 
-Daily only. Count the gaps between consecutive unique dates. If the most common
-gap isn't 1 day, **stop**: weekly, monthly, and irregular data are not
-supported, and you must never disaggregate them to daily. Ask for daily data.
-The library blocks only data whose gaps are all exactly 7 days, so weekly data
-with one missing week would pass it. In daily data, longer gaps are dates with
-no data for any geo; handle them in step 4.
+Count the gaps between consecutive unique dates. The most common gap sets the
+period, which the script records as `TIME_GRANULARITY`:
+
+*   **1 day: daily.** Every supported version takes daily data.
+*   **7 days: weekly.** Only a version with weekly support takes it: check
+    `hasattr(geox.api, "TimeGranularity")`. Without it (no release up to 1.0.1
+    has it), **stop**: say plainly that this version can't take weekly data,
+    and offer daily data or a `meridian-geox` version that has weekly support.
+    All dates must fall on the same weekday. The library treats each date as
+    one week and compares it with the test's calendar dates, so the skill
+    stores each week under its first day: ask whether the export labels weeks
+    by their first or last day; for the last day, the script moves the dates
+    back 6 days (`WEEK_LABEL = "end"`). Default: first day.
+*   **Any other gap: stop.** Monthly and irregular data aren't supported.
+
+Never split weeks into days (that invents daily values, and the model would
+treat them as measured) or sum days into weeks. Longer gaps are days or weeks
+with no data for any geo; handle them in step 4.
 
 ### 4. Clean
 
@@ -220,11 +234,12 @@ default you applied in the data prep report.
     (date, location) cells on dates that have data for other geos — the library
     zero-fills them in both design and analysis. Default: sum duplicates, as the
     library does. Don't silently fix anything else.
-*   Dates with no data for any geo: the library drops them, and the days around
-    them look consecutive, so never leave them unreported. Ask the user for the
-    missing data; if they were genuine zero days (for example, closures), record
-    them so that the script adds zero rows for every geo. Default: continue
-    without them (the library drops them) and list them in the report.
+*   Dates with no data for any geo (missing days, or missing weeks in weekly
+    data): the library drops them, and the periods around them look
+    consecutive, so never leave them unreported. Ask the user for the missing
+    data; if they were genuine zero periods (for example, closures), record them
+    so that the script adds zero rows for every geo. Default: continue without
+    them (the library drops them) and list them in the report.
 
 ### 5. CP2a — geo unit
 
@@ -243,7 +258,8 @@ Use [geo_mapping.md](references/geo_mapping.md):
 ### 6. CP2b — quality checks and exclusions
 
 Run `geox.check_design_data_quality` with a **provisional** `DesignConfig`
-(duration and experiment types the user expects). Report every row of
+(duration and experiment types the user expects, and for weekly data
+`time_granularity=geox.api.TimeGranularity.WEEKLY`). Report every row of
 `quality_metrics`, plus `outlier_geos` and `outlier_dates`, and explain that
 with defaults the design step will exclude them automatically. The user keeps
 the defaults or turns them off. Details:
@@ -254,9 +270,11 @@ the defaults or turns them off. Details:
 
 ### 7. Feasibility
 
-Library rules (`run_design` raises if either fails):
+Library rules (`run_design` raises if one fails):
 
-*   Unique dates ≥ 3 × planned duration (days), counting every date.
+*   Unique dates ≥ 3 × planned duration in periods (days, or weeks for weekly
+    data), counting every date. For weekly data, the duration must be whole
+    weeks, at least 2.
 *   Geos left after the manual exclusions ≥ 2 × (cells + 1).
 
 The library checks both before its quality checks and never re-checks them after
@@ -270,17 +288,18 @@ it (more history, shorter test, fewer cells).
 ### 8. Write outputs
 
 *   `prepared_data.csv` with columns `date, location, conversions[, spend |
-    spend_cell_k]`, daily, one row per (date, location).
-*   `data_prep_report.md`: sources, column mapping, KPI definition, cleaning
-    decisions, geo mapping match rate, quality-check table, exclusions with
-    reasons, feasibility, open questions.
+    spend_cell_k]`, daily or weekly (each date the first day of its week), one
+    row per (date, location).
+*   `data_prep_report.md`: sources, column mapping, KPI definition, period
+    (daily or weekly), cleaning decisions, geo mapping match rate, quality-check
+    table, exclusions with reasons, feasibility, open questions.
 
 ### 9. Hand-off
 
-If no prepared data was written (for example, the data is weekly), stop here.
+If no prepared data was written (for example, the data is monthly), stop here.
 Otherwise, ask with the question tool, with the stage summary in the question
-(Core Principle 9) and the real paths: "Data prep is done: <rows, geos, dates,
-and checks in one line>. Report:
+(Core Principle 9) and the real paths: "Data prep is done: <period, rows, geos,
+dates, and checks in one line>. Report:
 `/full/path/to/geox_project/reports/data_prep_report.md`. Also written: <full
 paths of prepared_data.csv, 00_profile.py, and 01_prepare_data.py>. Continue to
 experiment design (meridian-geox-design) now, or stop here?" If a feasibility

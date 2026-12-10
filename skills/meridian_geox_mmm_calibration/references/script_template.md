@@ -91,7 +91,7 @@ builder.with_incrementality_experiment_result(
     experiment_kpi_types=cand["kpi_type"],
     experiment_total_spends=cand["total_spend"],
     experiment_start_dates=cand["start_date"],
-    experiment_end_dates=cand["end_date"],  # inclusive
+    experiment_end_dates=cand["end_date"],  # inclusive; a weekly test: the final week's last day
     point_estimate_adjustments=POINT_ESTIMATE_ADJUSTMENT,
     standard_error_adjustments=STANDARD_ERROR_ADJUSTMENT,
 )

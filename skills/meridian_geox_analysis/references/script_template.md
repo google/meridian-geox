@@ -43,10 +43,24 @@ raw = locked.read_bytes()
 design = geox.Design.load_from_json(raw.decode())
 cfg = design.design_config
 start = datetime.date.fromisoformat(TEST_START)
-test_days = (datetime.date.fromisoformat(TEST_END) - start).days + 1
+test_end = datetime.date.fromisoformat(TEST_END)
+last = datetime.date.fromisoformat(COOLDOWN_END or TEST_END)  # the window's last day
+test_days = (test_end - start).days + 1
+if test_days < 1 or last < test_end:
+  raise SystemExit("TEST_END must be on or after TEST_START, and COOLDOWN_END after TEST_END. Ask the user (CP5).")
 if test_days != cfg.experiment_duration.days:
   print(f"WARNING: the test ran {test_days} days; the design planned "
         f"{cfg.experiment_duration.days}. Report it.")
+# Weekly design (time_granularity 2 in the file): the test and any cooldown are whole
+# weeks from the first day of a data week, so every date stays on the data's weeks.
+if json.loads(raw)["design_config"].get("time_granularity") in (2, "WEEKLY"):
+  if not hasattr(geox.api, "TimeGranularity"):  # releases up to 1.0.1 load it as daily
+    raise SystemExit(f"The locked design is weekly, but meridian-geox {geox.__version__} can't analyze weekly "
+                     "data: use a version with weekly support. Never split weeks into days.")
+  first = design.data["date"].min().date()
+  if (start - first).days % 7 or test_days % 7 or (last - start).days % 7 != 6:
+    raise SystemExit(f"Weekly design: the test and any cooldown are whole weeks that start on a {first:%A}, "
+                     "the first day of the data's weeks. Ask the user (CP5).")
 plan = {
     "schema_version": "1",
     "meridian_geox_version": geox.__version__,
@@ -161,29 +175,48 @@ design_bytes = (ROOT / plan["design"]["file"]).read_bytes()
 if hashlib.sha256(design_bytes).hexdigest() != plan["design"]["sha256"]:
   raise SystemExit("Locked design does not match analysis_plan.json: stop (CP7).")
 design = geox.Design.load_from_json(design_bytes.decode())
+# The data's period, from the locked design (time_granularity 2 is WEEKLY; absent means
+# daily). Read the file: releases without weekly support drop the field on load.
+weekly = json.loads(design_bytes)["design_config"].get("time_granularity") in (2, "WEEKLY")
+if weekly and not hasattr(geox.api, "TimeGranularity"):  # no release up to 1.0.1 has it
+  raise SystemExit(f"The locked design is weekly, but meridian-geox {geox.__version__} can't analyze weekly data: "
+                   "use a version with weekly support. Never split weeks into days.")
+period = pd.Timedelta(days=7 if weekly else 1)
 
 data_path = ROOT / "artifacts" / "analysis_data.csv"
 data = pd.read_csv(data_path, dtype={"location": str}, parse_dates=["date"], keep_default_na=False)
 print("analysis data:", data.shape, data["date"].min().date(), "→", data["date"].max().date(),
       "geos:", data["location"].nunique())
+date_gaps = data["date"].drop_duplicates().sort_values().diff().dropna()
+if len(date_gaps) and date_gaps.mode().iloc[0] != period:
+  raise SystemExit(f"analysis_data.csv's most common date gap is {date_gaps.mode().iloc[0].days} days, but the "
+                   f"locked design is {'weekly' if weekly else 'daily'}: prepare it with the design's "
+                   "TIME_GRANULARITY. Never split weeks into days or sum days into weeks.")
 
 window = plan["analysis_window"]
+start, last_day = pd.Timestamp(window["start"]), pd.Timestamp(window["end"])
+if weekly and (((data["date"] - start).dt.days % 7).any() or (last_day - start).days % 7 != 6):
+  raise SystemExit("Weekly design: every date in analysis_data.csv must fall on the test start's weekday, and the "
+                   "window must end on the last day of a week. Check the week labels (data prep) or the plan (CP7).")
+# Each weekly date stands for its week: the library takes the final week's first day as
+# analysis_end_date, and Meridian's GeoX adapter adds the other 6 days back.
+end = last_day - period + pd.Timedelta(days=1)  # daily: the window's last day
 excluded_dates = set()
 if CARRY_DESIGN_EXCLUDED_DATES and design.constraints is not None:
   excluded_dates = set(design.constraints.excluded_dates)
 # The library drops the excluded geos and dates, then checks the pretest length and
-# the geos but not the test period: a short export would silently analyze fewer days.
+# the geos but not the test period: a short export would silently analyze a shorter window.
 design_geos = set(design.control_geos).union(*(d.treatment_geos for d in design.designs.values()))
 design_rows = data[data["location"].isin(design_geos)]
-window_days = pd.date_range(window["start"], window["end"]).difference(pd.DatetimeIndex(list(excluded_dates)))
-missing = window_days.difference(pd.DatetimeIndex(design_rows["date"].unique()))
+window_dates = pd.date_range(start, end, freq=period).difference(pd.DatetimeIndex(list(excluded_dates)))
+missing = window_dates.difference(pd.DatetimeIndex(design_rows["date"].unique()))
 if len(missing):
   raise SystemExit(f"analysis_data.csv has no rows for the design's geos on {len(missing)} analysis-window "
                    f"dates (first: {missing[0].date()}): get the full post-test export; never analyze a "
                    "shorter window.")
 # A design geo without a row on a window date counts as 0 in the library. Warn, don't
 # stop: the user may have accepted that zero-fill at data prep.
-expected = pd.MultiIndex.from_product([window_days, sorted(design_geos)])
+expected = pd.MultiIndex.from_product([window_dates, sorted(design_geos)])
 gaps = expected.difference(pd.MultiIndex.from_frame(design_rows[["date", "location"]]))
 if len(gaps):
   print(f"WARNING: {len(gaps)} (date, geo) rows are missing in the analysis window (first: {gaps[0][0].date()}, "
@@ -191,8 +224,8 @@ if len(gaps):
 
 config = geox.AnalysisConfig(
     design=design,
-    analysis_start_date=pd.Timestamp(window["start"]),
-    analysis_end_date=pd.Timestamp(window["end"]),
+    analysis_start_date=start,
+    analysis_end_date=end,
     pretest_end_date=pd.Timestamp(window["pretest_end_date"]),
     excluded_dates=excluded_dates,
     **ADVANCED_OVERRIDES,
@@ -279,7 +312,7 @@ else:
         "total_spend": bau,
         "kpi_type": plan["primary_kpi"]["kpi_type"],
         "start_date": window["start"],
-        "end_date": window["end"],
+        "end_date": window["end"],  # the window's last day; weekly data: the final week's last day
     }
 
 out = {
@@ -290,6 +323,7 @@ out = {
                       "sha256": hashlib.sha256(data_path.read_bytes()).hexdigest()},
     "primary_kpi": plan["primary_kpi"],
     "analysis_window": window,
+    "time_granularity": "WEEKLY" if weekly else "DAILY",
     "pre_registered": plan.get("pre_registered", True),
     "alpha": alpha,
     "test_type": test_type,
@@ -330,6 +364,12 @@ Notes:
     dates first). It stops when a window date has no rows for them, and only
     warns when one design geo lacks a row on a window date, which the library
     counts as 0. Report the warning to the user and in the report.
+*   **Weekly data:** the period comes from the locked design. The script stops
+    when the data's most common date gap isn't that period, when a weekly date
+    isn't on the test start's weekday, or when the window doesn't end on the
+    last day of a week. The plan's dates are calendar days; the script passes
+    the final week's first day as `analysis_end_date`, the date that stands for
+    that week, and the calibration candidate ends on the window's last day.
 *   **Significance:** the lift CI decides, as in the library colabs. The script
     flags a lift p-value or a percent-lift CI that disagrees; report both
     numbers and call the result borderline.
