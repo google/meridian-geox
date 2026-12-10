@@ -2694,3 +2694,232 @@ def analysis_exclusions(result: api.AnalysisResult) -> AnalysisExclusions:
       outlier_dates=outlier_dates,
       outlier_dates_excluded=outlier_dates_excluded,
   )
+
+
+GEO_CSV_COLUMNS = ('location', 'geo_name', 'group', 'stratum')
+_EXCLUDED_LABEL = 'Excluded'
+_RESERVED_TARGETING_COLUMNS = frozenset({api.LOCATION, 'group', 'geo_name'})
+
+
+@dataclasses.dataclass(frozen=True)
+class GeoRosterGroup:
+  """One group row in a candidate's geo roster table."""
+
+  label: str
+  locations: tuple[str, ...]
+  share: float | None
+
+
+def _ordered_design_groups(
+    design: api.Design,
+) -> tuple[tuple[str, tuple[str, ...]], ...]:
+  """Returns `(group_label, sorted_locations)` in canonical display order."""
+  groups: list[tuple[str, tuple[str, ...]]] = [
+      (
+          label,
+          tuple(sorted({str(g) for g in design.designs[cell].treatment_geos})),
+      )
+      for cell, label in group_labels(design).items()
+  ]
+  groups.append((
+      _CONTROL_LABEL,
+      tuple(sorted({str(g) for g in design.control_geos})),
+  ))
+  if design.excluded_geos:
+    groups.append((
+        _EXCLUDED_LABEL,
+        tuple(sorted({str(g) for g in design.excluded_geos})),
+    ))
+  return tuple(groups)
+
+
+def geo_roster(
+    design: api.Design,
+    data: pd.DataFrame | None = None,
+) -> tuple[GeoRosterGroup, ...]:
+  """Computes per-group ID-sorted geo lists and pretest conversion shares."""
+  source = data if data is not None else design.data
+  totals = conversion_totals_by_geo(source, design.excluded_dates)
+  groups = _ordered_design_groups(design)
+  all_design_geos: set[str] = set()
+  for _, locs in groups:
+    all_design_geos.update(locs)
+  total_conversions = math.fsum(
+      totals.get(geo, 0.0) for geo in all_design_geos
+  )
+  return tuple(
+      GeoRosterGroup(
+          label=label,
+          locations=locs,
+          share=conversion_share(
+              math.fsum(totals.get(loc, 0.0) for loc in locs),
+              total_conversions,
+          ),
+      )
+      for label, locs in groups
+  )
+
+
+def geo_csv_rows(
+    design: api.Design,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+) -> tuple[dict[str, str], ...]:
+  """Builds per-geo export rows matching `GEO_CSV_COLUMNS`."""
+  names = normalize_geo_metadata(geo_metadata)
+  strata = _geo_strata(design)
+  rows: list[dict[str, str]] = []
+  for label, locs in _ordered_design_groups(design):
+    short_group = report_text.short_label(label)
+    ordered = sorted(locs, key=lambda loc: (names.get(loc, loc), loc))
+    for loc in ordered:
+      if loc in strata:
+        stratum = f'Stratum {strata[loc]}'
+      elif label == _EXCLUDED_LABEL and strata:
+        stratum = _EXCLUDED_LABEL
+      else:
+        stratum = ''
+      rows.append({
+          'location': loc,
+          'geo_name': names.get(loc, loc),
+          'group': short_group,
+          'stratum': stratum,
+      })
+  return tuple(rows)
+
+
+def _format_location(value: Any) -> str:
+  """Converts a non-null location value to a stripped string ID."""
+  if isinstance(value, (float, np.floating)) and value.is_integer():
+    return str(int(value))
+  return str(value).strip()
+
+
+def _normalize_targeting_frame(targeting_map: pd.DataFrame) -> pd.DataFrame:
+  """Validates and normalizes a non-None `targeting_map` DataFrame."""
+  if not isinstance(targeting_map, pd.DataFrame):
+    raise TypeError(
+        'targeting_map must be a DataFrame or None, got'
+        f' {type(targeting_map).__name__}.'
+    )
+  str_cols = [str(col) for col in targeting_map.columns]
+  if len(set(str_cols)) != len(str_cols):
+    raise ValueError('targeting_map contains duplicate column names.')
+  if api.LOCATION not in str_cols:
+    raise ValueError(f'targeting_map must contain a {api.LOCATION!r} column.')
+  extra_cols = [
+      col for col in str_cols if col not in _RESERVED_TARGETING_COLUMNS
+  ]
+  if not extra_cols:
+    raise ValueError(
+        'targeting_map must contain at least one target column besides'
+        f" {api.LOCATION!r}, 'group', and 'geo_name'."
+    )
+  renamed = targeting_map.copy()
+  renamed.columns = str_cols
+  raw_locs = renamed[api.LOCATION]
+  valid = raw_locs.notna()
+  cleaned = renamed.loc[valid, [api.LOCATION, *extra_cols]].copy()
+  cleaned[api.LOCATION] = (
+      cleaned[api.LOCATION].astype(object).map(_format_location)
+  )
+  return cleaned.loc[cleaned[api.LOCATION].ne('')].reset_index(drop=True)
+
+
+@dataclasses.dataclass(frozen=True)
+class TargetingIndex:
+  """Pre-grouped targeting rows keyed by location for repeated CSV exports."""
+
+  columns: tuple[str, ...]
+  records: Mapping[str, tuple[Mapping[str, Any], ...]]
+
+
+def _index_targeting_frame(targeting_map: pd.DataFrame) -> TargetingIndex:
+  """Normalizes and groups a non-None `targeting_map` DataFrame."""
+  normalized = _normalize_targeting_frame(targeting_map)
+  extra_cols = tuple(col for col in normalized.columns if col != api.LOCATION)
+  columns = ('group', 'location', 'geo_name', *extra_cols)
+  grouped: dict[str, tuple[Mapping[str, Any], ...]] = {}
+  for loc, sub in normalized.groupby(api.LOCATION, sort=False, observed=True):
+    grouped[str(loc)] = tuple(
+        types.MappingProxyType({
+            col: '' if pd.isna(val) else val
+            for col, val in zip(extra_cols, row)
+        })
+        for row in sub[list(extra_cols)].itertuples(index=False, name=None)
+    )
+  return TargetingIndex(
+      columns=columns, records=types.MappingProxyType(grouped)
+  )
+
+
+def index_targeting_map(
+    targeting_map: pd.DataFrame | None,
+) -> TargetingIndex | None:
+  """Validates and groups a `location`-keyed targeting map for CSV joins.
+
+  Args:
+    targeting_map: Optional DataFrame with a `location` column plus at least one
+      ad-platform target column (for example `postal_code`).
+
+  Returns:
+    A `TargetingIndex` keyed by stripped string `location`, or `None` when
+    `targeting_map` is `None`.
+
+  Raises:
+    TypeError: If `targeting_map` is neither a DataFrame nor `None`.
+    ValueError: If columns are duplicated, `location` is missing, or no target
+      column remains besides `location`, `group`, and `geo_name`.
+  """
+  if targeting_map is None:
+    return None
+  return _index_targeting_frame(targeting_map)
+
+
+def targeting_csv_rows(
+    design: api.Design,
+    targeting_map: pd.DataFrame | TargetingIndex,
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+) -> tuple[tuple[str, ...], tuple[dict[str, Any], ...]]:
+  """Joins a design's geo assignments onto `targeting_map` for CSV export.
+
+  Includes treatment, control, and any excluded geos (with `group='Excluded'`).
+
+  Args:
+    design: Experiment design providing group assignments.
+    targeting_map: DataFrame (or pre-built `TargetingIndex`) with `location`
+      plus one or more target columns.
+    geo_metadata: Optional `{location: geo_name}` mapping or DataFrame.
+
+  Returns:
+    `(columns, rows)` where `columns` starts with
+    `('group', 'location', 'geo_name')` followed by the target columns, and
+    `rows` is ordered by group and display name.
+  """
+  if isinstance(targeting_map, TargetingIndex):
+    index = targeting_map
+  elif isinstance(targeting_map, pd.DataFrame):
+    index = _index_targeting_frame(targeting_map)
+  else:
+    raise TypeError(
+        'targeting_map must be a DataFrame or TargetingIndex, got'
+        f' {type(targeting_map).__name__}.'
+    )
+
+  names = normalize_geo_metadata(geo_metadata)
+  rows: list[dict[str, Any]] = []
+  for label, locs in _ordered_design_groups(design):
+    short_group = report_text.short_label(label)
+    ordered = sorted(locs, key=lambda loc: (names.get(loc, loc), loc))
+    for loc in ordered:
+      matches = index.records.get(loc)
+      if not matches:
+        continue
+      geo_name = names.get(loc, loc)
+      for target_fields in matches:
+        rows.append({
+            'group': short_group,
+            'location': loc,
+            'geo_name': geo_name,
+            **target_fields,
+        })
+  return index.columns, tuple(rows)

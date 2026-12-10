@@ -2847,6 +2847,177 @@ class DesignScheduleAndChanceTest(parameterized.TestCase):
     )
     self.assertIsNone(report_data.market_bau_spend(bad_weekly))
 
+  def test_geo_roster_and_csv_exports(self):
+    single_design = report_test_utils.make_quality_design()
+    single_df = cast(pd.DataFrame, single_design.data)
+    excluded_geo = sorted(single_design.excluded_geos)[0]
+    roster = report_data.geo_roster(single_design)
+    self.assertEqual(
+        [g.label for g in roster], ['Treatment', 'Control', 'Excluded']
+    )
+    self.assertAlmostEqual(sum(g.share or 0.0 for g in roster), 1.0)
+    zero_roster = report_data.geo_roster(
+        single_design, data=single_df.assign(conversions=0.0)
+    )
+    self.assertTrue(all(g.share is None for g in zero_roster))
+    nodata_roster = report_data.geo_roster(
+        dataclasses.replace(single_design, data=None)
+    )
+    self.assertTrue(all(g.share is None for g in nodata_roster))
+    neg_df = single_df.copy()
+    neg_df.loc[
+        neg_df['location'].astype(str) == excluded_geo, 'conversions'
+    ] = -100.0
+    neg_roster = {
+        g.label: g.share
+        for g in report_data.geo_roster(single_design, data=neg_df)
+    }
+    self.assertIsNone(neg_roster['Excluded'])
+
+    metadata_df = pd.DataFrame(
+        {'location': [excluded_geo], 'geo_name': ['Zeta City']}
+    )
+    csv_rows = report_data.geo_csv_rows(single_design, geo_metadata=metadata_df)
+    total_geos = (
+        len(single_design.designs['cell_1'].treatment_geos)
+        + len(single_design.control_geos)
+        + len(single_design.excluded_geos)
+    )
+    self.assertLen(csv_rows, total_geos)
+    self.assertEqual(tuple(csv_rows[0].keys()), report_data.GEO_CSV_COLUMNS)
+    excluded_rows = [r for r in csv_rows if r['location'] == excluded_geo]
+    self.assertEqual(
+        excluded_rows,
+        [{
+            'location': excluded_geo,
+            'geo_name': 'Zeta City',
+            'group': 'Excluded',
+            'stratum': 'Excluded',
+        }],
+    )
+    self.assertTrue(
+        all(
+            r['stratum'].startswith('Stratum ')
+            for r in csv_rows
+            if r['group'] != 'Excluded'
+        )
+    )
+    unstratified = dataclasses.replace(single_design, geo_stratum_labels=None)
+    unstratified_rows = report_data.geo_csv_rows(unstratified)
+    self.assertTrue(all(not r['stratum'] for r in unstratified_rows))
+    self.assertTrue(
+        all(r['geo_name'] == r['location'] for r in unstratified_rows)
+    )
+
+    # Numeric location with None (float64 upcast) and Excluded group export.
+    numeric_tmap = pd.DataFrame({
+        'location': [int(excluded_geo), None],
+        'postal_code': ['90001', '00000'],
+    })
+    _, excl_trows = report_data.targeting_csv_rows(
+        single_design, numeric_tmap, geo_metadata=metadata_df
+    )
+    self.assertEqual(
+        excl_trows,
+        ({
+            'group': 'Excluded',
+            'location': excluded_geo,
+            'geo_name': 'Zeta City',
+            'postal_code': '90001',
+        },),
+    )
+
+    # Multi-cell labels and targeting_map normalization + CSV join.
+    multi_set = report_test_utils.make_design_set(
+        n_candidates=1, types=[_GO_DARK, _HEAVY_UP], target_budget=None
+    )
+    _, multi_design = report_test_utils.first_design(multi_set)
+    self.assertNotIn(
+        'Excluded',
+        {r['group'] for r in report_data.geo_csv_rows(multi_design)},
+    )
+    cell1_geo = sorted(multi_design.designs['cell_1'].treatment_geos)[0]
+    cell2_geo = sorted(multi_design.designs['cell_2'].treatment_geos)[0]
+    tmap = pd.DataFrame({
+        'location': [f' {cell2_geo} ', cell1_geo, cell1_geo, 'unknown', None],
+        'postal_code': ['20001', '10001', '10002', '99999', '00000'],
+        'note': ['ok', None, 'zip2', 'skip', 'skip'],
+    })
+    meta_df = pd.DataFrame({
+        'location': [cell1_geo, cell2_geo],
+        'geo_name': ['Alpha', 'Beta'],
+    })
+    cols, trows = report_data.targeting_csv_rows(
+        multi_design, tmap, geo_metadata=meta_df
+    )
+    index = report_data.index_targeting_map(tmap)
+    self.assertIsNotNone(index)
+    self.assertEqual(
+        report_data.targeting_csv_rows(multi_design, index, meta_df),
+        (cols, trows),
+    )
+    self.assertEqual(
+        cols, ('group', 'location', 'geo_name', 'postal_code', 'note')
+    )
+    self.assertEqual(
+        trows,
+        (
+            {
+                'group': 'Treatment 1',
+                'location': cell1_geo,
+                'geo_name': 'Alpha',
+                'postal_code': '10001',
+                'note': '',
+            },
+            {
+                'group': 'Treatment 1',
+                'location': cell1_geo,
+                'geo_name': 'Alpha',
+                'postal_code': '10002',
+                'note': 'zip2',
+            },
+            {
+                'group': 'Treatment 2',
+                'location': cell2_geo,
+                'geo_name': 'Beta',
+                'postal_code': '20001',
+                'note': 'ok',
+            },
+        ),
+    )
+    empty_cols, empty_rows = report_data.targeting_csv_rows(
+        multi_design,
+        pd.DataFrame({'location': ['  ', None], 'postal_code': ['1', '2']}),
+    )
+    self.assertEqual(
+        empty_cols, ('group', 'location', 'geo_name', 'postal_code')
+    )
+    self.assertEqual(empty_rows, ())
+
+    cat_tmap = pd.DataFrame({
+        'location': pd.Categorical([cell1_geo, f' {cell1_geo} ', '  ']),
+        'postal_code': ['10001', '10002', '00000'],
+    })
+    cat_index = report_data.index_targeting_map(cat_tmap)
+    self.assertIsNotNone(cat_index)
+    self.assertEqual(set(cat_index.records), {cell1_geo})
+    self.assertLen(cat_index.records[cell1_geo], 2)
+
+    self.assertIsNone(report_data.index_targeting_map(None))
+    with self.assertRaisesRegex(TypeError, 'DataFrame'):
+      report_data.index_targeting_map(cast(Any, {'location': ['1']}))
+    with self.assertRaisesRegex(TypeError, 'DataFrame'):
+      report_data.targeting_csv_rows(multi_design, cast(Any, None))
+    with self.assertRaisesRegex(ValueError, 'location'):
+      report_data.index_targeting_map(pd.DataFrame({'postal_code': ['1']}))
+    with self.assertRaisesRegex(ValueError, "target column.*'group'"):
+      report_data.index_targeting_map(
+          pd.DataFrame({'location': ['1'], 'group': ['T'], 'geo_name': ['A']})
+      )
+    dup_df = pd.DataFrame([['1', 'a', 'b']], columns=['location', 'zip', 'zip'])
+    with self.assertRaisesRegex(ValueError, 'duplicate'):
+      report_data.index_targeting_map(dup_df)
+
 
 class CumulativeSummaryTest(parameterized.TestCase):
 

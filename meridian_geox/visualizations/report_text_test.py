@@ -1114,6 +1114,112 @@ class DesignCardCopyTest(parameterized.TestCase):
     )
     self.assertEqual(no_readout, steps[:-1])
 
+  def test_candidate_details_copy_helpers(self):
+    text = report_text.DesignText(currency_symbol='€')
+    self.assertEqual(
+        text.candidate_spend_cell(
+            [('Treatment', api.ExperimentType.HOLDBACK, 8_900.0, None)],
+            total_spend=8_900.0,
+        ),
+        '€8.9k',
+    )
+    self.assertEqual(
+        text.candidate_spend_cell(
+            [('Treatment', api.ExperimentType.HEAVY_UP, 14_400.0, 0.34)],
+            total_spend=14_400.0,
+        ),
+        '+€14.4k (+34%)',
+    )
+    self.assertEqual(
+        text.candidate_spend_cell(
+            [
+                (
+                    'Treatment 1 · ads paused',
+                    api.ExperimentType.GO_DARK,
+                    -74_800.0,
+                    -1.0,
+                ),
+                (
+                    'Treatment 2 · spend increased',
+                    api.ExperimentType.HEAVY_UP,
+                    74_700.0,
+                    1.0,
+                ),
+            ],
+            total_spend=149_500.0,
+        ),
+        '-€74.8k (-100%) · +€74.7k (+100%)',
+    )
+    self.assertEqual(
+        text.candidate_spend_cell(
+            [('Treatment', api.ExperimentType.GO_DARK, 10_000.0, -1.0)],
+            total_spend=10_000.0,
+        ),
+        '-€10.0k (-100%)',
+    )
+    self.assertEqual(
+        text.candidate_spend_cell(
+            [('Treatment', api.ExperimentType.HEAVY_UP, 0.0, None)],
+            total_spend=0.0,
+        ),
+        '€0',
+    )
+    self.assertEqual(
+        text.candidate_spend_cell(
+            [('Treatment', api.ExperimentType.HEAVY_UP, float('nan'), None)],
+            total_spend=0.0,
+        ),
+        'n/a',
+    )
+    self.assertEqual(
+        text.candidate_spend_cell([], total_spend=8_900.0), '€8.9k'
+    )
+    self.assertIn(
+        'Pick another option below',
+        report_text.roster_note('Option 1 (Recommended)', 1),
+    )
+    self.assertIn(
+        'recommended design is Option 1',
+        report_text.roster_note('Option 2', 2),
+    )
+    self.assertEqual(
+        report_text.roster_title('Option 1 (Recommended)'),
+        'Geo roster of Option 1 (Recommended)',
+    )
+    self.assertEqual(report_text.chance_cell(0.96), 'High · 96%')
+    self.assertEqual(report_text.chance_cell(0.796), 'Medium · 79.6%')
+    self.assertEqual(report_text.chance_cell(None), 'n/a')
+    self.assertEqual(report_text.chance_cell(float('nan')), 'n/a')
+    self.assertEqual(report_text.chance_cell(float('inf')), 'n/a')
+    self.assertEqual(report_text.candidate_goals_status(None, None, None), '')
+    self.assertEqual(
+        report_text.candidate_goals_status(True, True, None), 'Meets goals'
+    )
+    self.assertEqual(
+        report_text.candidate_goals_status(False, True, False),
+        'Misses MDE & iCPA',
+    )
+    desc_full = report_text.candidates_table_description(
+        has_chance=True, has_targeting=True
+    )
+    self.assertIn('Chance:', desc_full)
+    self.assertIn('Copy design ID:', desc_full)
+    self.assertIn('Geos CSV:', desc_full)
+    self.assertIn('Targeting CSV:', desc_full)
+    self.assertIn('filter by group', desc_full)
+    desc_chance_only = report_text.candidates_table_description(
+        has_chance=True, has_targeting=False
+    )
+    self.assertIn('Chance:', desc_chance_only)
+    self.assertNotIn('Targeting CSV:', desc_chance_only)
+    desc_minimal = report_text.candidates_table_description(
+        has_chance=False, has_targeting=False
+    )
+    self.assertNotIn('Chance:', desc_minimal)
+    self.assertIn('Copy design ID:', desc_minimal)
+    self.assertIn('Geos CSV:', desc_minimal)
+    self.assertNotIn('Targeting CSV:', desc_minimal)
+
 
 class AnalysisTextTest(parameterized.TestCase):
 

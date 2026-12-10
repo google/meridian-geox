@@ -580,6 +580,31 @@ class DesignText:
       )
     return f'{prefix} {"; ".join(clauses)}.'
 
+  def candidate_spend_cell(
+      self,
+      changes: Sequence[tuple[str, api.ExperimentType, float, Optional[float]]],
+      total_spend: float,
+  ) -> str:
+    """Formats a candidate's spend summary for the ranked candidates table."""
+    if len(changes) > 1 or (
+        changes
+        and changes[0][1]
+        in (api.ExperimentType.HEAVY_UP, api.ExperimentType.GO_DARK)
+    ):
+      parts = []
+      for _, et, amount, planned in changes:
+        if not math.isfinite(amount):
+          parts.append(self.short(amount))
+          continue
+        sign = '-' if amount < 0 or et == api.ExperimentType.GO_DARK else '+'
+        money = self.short(abs(amount))
+        pct = change_percent(planned, signed=True)
+        pct_text = f' ({pct})' if pct else ''
+        prefix = '' if _is_zero(money) else sign
+        parts.append(f'{prefix}{money}{pct_text}')
+      return ' · '.join(parts)
+    return self.short(total_spend)
+
 
 def goals_sentence(
     any_goal: bool, missed: Sequence[str], n_feasible: int, n: int
@@ -687,6 +712,12 @@ RECOMMENDED_SUBTITLE = (
 )
 RECOMMENDED_TITLE = 'Recommended design'
 DESIGN_CHECKS_TITLE = 'Design checks and next steps'
+CANDIDATE_DETAILS_TITLE = 'Candidate details and export'
+CANDIDATES_TABLE_TITLE = 'All candidate designs (ranked)'
+SHOW_ALL_GEOS_SUMMARY = 'Show all geos'
+COPY_DESIGN_ID_LABEL = 'Copy design ID'
+GEOS_CSV_LABEL = 'Geos CSV'
+TARGETING_CSV_LABEL = 'Targeting CSV'
 DESIGN_REPORT_TITLE = 'GeoX experiment design'
 CHANCE_TILE_TITLE = 'Feasibility'
 CALENDAR_TITLE = 'When does the test run?'
@@ -1024,6 +1055,64 @@ def launch_plan_steps(
   if readout_step:
     steps.append(readout_step)
   return tuple(steps)
+
+
+def roster_note(name: str, rank: int) -> str:
+  """Context note above the per-candidate geo roster table."""
+  if rank == 1:
+    return f'Showing {name}. Pick another option below to see its geos.'
+  return f'Showing {name}. The recommended design is Option 1.'
+
+
+def roster_title(name: str) -> str:
+  """Heading for one candidate's collapsible geo roster table."""
+  return f'Geo roster of {name}'
+
+
+def chance_cell(chance: Optional[float]) -> str:
+  """Formats feasibility tier and percentage for a candidate table cell."""
+  if chance is None or not math.isfinite(chance):
+    return 'n/a'
+  return f'{chance_tier(chance).capitalize()} · {chance_text(chance)}'
+
+
+def candidate_goals_status(
+    meets_mde: Optional[bool],
+    meets_budget: Optional[bool],
+    meets_cpic: Optional[bool],
+) -> str:
+  """Summarizes goal status for a candidate table row."""
+  checks = (
+      ('MDE', meets_mde),
+      ('budget', meets_budget),
+      ('iCPA', meets_cpic),
+  )
+  if all(met is None for _, met in checks):
+    return ''
+  missed = [name for name, met in checks if met is not None and not met]
+  if not missed:
+    return 'Meets goals'
+  return 'Misses ' + ' & '.join(missed)
+
+
+def candidates_table_description(
+    *, has_chance: bool, has_targeting: bool
+) -> str:
+  """Footer glossary explaining columns and export buttons on Card 5."""
+  parts: list[str] = []
+  if has_chance:
+    parts.append('Chance: probability of a conclusive result at your goals.')
+  parts.append(
+      'Copy design ID: copies the full design ID to pick this design in your'
+      ' notebook.'
+  )
+  parts.append('Geos CSV: one row per geo with its group and stratum.')
+  if has_targeting:
+    parts.append(
+        'Targeting CSV: your targeting map rows for each geo with its group;'
+        ' filter by group before uploading to your ad platform.'
+    )
+  return ' '.join(parts)
 
 
 _CI_LINE = '{level:.0%} CI: {lower} – {upper}'
