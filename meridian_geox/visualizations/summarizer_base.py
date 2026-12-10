@@ -83,6 +83,66 @@ def boundary_coverage(
   )
 
 
+def format_geo_list(
+    locations: Iterable[str],
+    names: Mapping[str, str],
+    *,
+    include_ids: bool = False,
+    max_items: int | None = None,
+) -> str:
+  """Formats sorted, deduplicated geo display names as a comma list.
+
+  Args:
+    locations: Geo locations.
+    names: Display name per location; geos without one show their location.
+    include_ids: Whether to add the location after each display name.
+    max_items: Most geos to name; the others are counted as 'and N more'.
+
+  Returns:
+    The list, e.g. 'Berlin (1), Ulm (2), and 3 more'.
+  """
+  unique_locations = sorted(
+      {str(location) for location in locations},
+      key=lambda loc: (names.get(loc, loc), loc),
+  )
+  shown = unique_locations[:max_items]
+  formatted_geos = []
+  for location in shown:
+    name = names.get(location, location)
+    formatted_geos.append(
+        f'{name} ({location})' if include_ids and name != location else name
+    )
+  if len(unique_locations) > len(shown):
+    formatted_geos.append(f'and {len(unique_locations) - len(shown)} more')
+  return ', '.join(formatted_geos)
+
+
+def missing_boundaries_warning(
+    locations: Iterable[str],
+    map_config: maps.MapConfig,
+    names: Mapping[str, str],
+) -> str | None:
+  """Warning naming the geos of `locations` without a boundary polygon.
+
+  Args:
+    locations: Geo locations drawn on the map.
+    map_config: The map's boundary polygons.
+    names: Display name per location.
+
+  Returns:
+    The warning, or None if every location has a polygon.
+  """
+  missing = boundary_coverage(locations, map_config).missing
+  if not missing:
+    return None
+  return report_text.missing_boundaries_warning(
+      len(missing),
+      format_geo_list(
+          missing, names, include_ids=True, max_items=_MAX_MISSING_GEOS
+      ),
+  )
+
+
 @overload
 def chart_spec(
     chart_id: str,
@@ -129,35 +189,6 @@ def _clean_messages(messages: Sequence[str], name: str) -> tuple[str, ...]:
   return tuple(msg for msg in messages if msg.strip())
 
 
-def _geo_name(geo_metadata: Mapping[str, str], location: str) -> str:
-  location_key = str(location)
-  return geo_metadata.get(location_key, location_key)
-
-
-def _format_geo_list(
-    locations: Iterable[str],
-    geo_metadata: Mapping[str, str],
-    *,
-    include_ids: bool = False,
-    max_items: int | None = None,
-) -> str:
-  """Formats sorted, deduplicated geo display names as a comma list."""
-  unique_locations = sorted(
-      {str(location) for location in locations},
-      key=lambda loc: (_geo_name(geo_metadata, loc), loc),
-  )
-  shown = unique_locations[:max_items]
-  formatted_geos = []
-  for location in shown:
-    name = _geo_name(geo_metadata, location)
-    formatted_geos.append(
-        f'{name} ({location})' if include_ids and name != location else name
-    )
-  if len(unique_locations) > len(shown):
-    formatted_geos.append(f'and {len(unique_locations) - len(shown)} more')
-  return ', '.join(formatted_geos)
-
-
 def geo_assignment_blocks(
     designs: api.Design | Mapping[str, api.Design],
     *,
@@ -196,7 +227,7 @@ def geo_assignment_blocks(
   for candidate_id, design in design_items:
     note = None
     if design.excluded_geos:
-      geos = _format_geo_list(design.excluded_geos, normalized_metadata)
+      geos = format_geo_list(design.excluded_geos, normalized_metadata)
       note = f'Excluded geos: {geos}'
     excluded_by_candidate.append((candidate_id, note))
     legends.append(
@@ -279,20 +310,12 @@ def geo_assignment_blocks(
   all_locations: set[str] = set()
   for _, design in design_items:
     all_locations.update(_design_locations(design))
-  coverage = boundary_coverage(all_locations, map_config)
   warnings: list[str] = []
-  if coverage.missing:
-    noun = 'geo has' if len(coverage.missing) == 1 else 'geos have'
-    missing_geos = _format_geo_list(
-        coverage.missing,
-        normalized_metadata,
-        include_ids=True,
-        max_items=_MAX_MISSING_GEOS,
-    )
-    warnings.append(
-        f'{len(coverage.missing)} {noun} no matching boundary polygon and'
-        f' will be omitted from the map: {missing_geos}.'
-    )
+  missing_warning = missing_boundaries_warning(
+      all_locations, map_config, normalized_metadata
+  )
+  if missing_warning is not None:
+    warnings.append(missing_warning)
   warnings.extend(clean_warnings)
   infos = (
       [excluded_note, *clean_infos]

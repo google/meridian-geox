@@ -2252,6 +2252,24 @@ class DataQualityCopyTest(parameterized.TestCase):
           api.Constraints(budget_constraint={}, max_conversions_percent=0.3),
           "geox.Constraints(excluded_geos={'725'})",
       ),
+      (
+          # run_design rejects a geo both excluded and pinned to control.
+          'drops_excluded_controls',
+          ('725',),
+          (),
+          api.Constraints(included_control_geos={'501', '725'}),
+          (
+              "geox.Constraints(excluded_geos={'725'},"
+              " included_control_geos={'501'})"
+          ),
+      ),
+      (
+          'drops_controls_when_all_are_excluded',
+          ('725',),
+          (),
+          api.Constraints(included_control_geos={'725'}),
+          "geox.Constraints(excluded_geos={'725'})",
+      ),
   )
   def test_constraints_snippet_is_valid_python(
       self, geos, dates, existing, expected

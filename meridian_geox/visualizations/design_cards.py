@@ -16,14 +16,17 @@
 
 from collections.abc import Mapping, Sequence
 import dataclasses
+import datetime
 import math
 import types
 
 from meridian_geox import api
 from meridian_geox.visualizations import charts
 from meridian_geox.visualizations import design_charts
+from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_text
+from meridian_geox.visualizations import summarizer_base
 from meridian_geox.visualizations.templates import formatter
 
 _SpendChanges = Sequence[tuple[str, api.ExperimentType, float, float | None]]
@@ -40,6 +43,10 @@ _GOAL_TONES: Mapping[bool | None, formatter.Tone | None] = (
         None: None,
     })
 )
+# Fewest pretest weeks for the geo-week heatmaps; robust z-scores need a few.
+_MIN_HEATMAP_WEEKS = 4
+# Most geos named in a data quality finding; the table lists them all.
+_MAX_FINDING_NAMES = 8
 
 
 @dataclasses.dataclass(frozen=True)
@@ -480,10 +487,7 @@ def recommended_design_card(
             if config is not None
             else default_duration_days
         ),
-        is_weekly=(
-            config is not None
-            and config.time_granularity == api.TimeGranularity.WEEKLY
-        ),
+        is_weekly=report_data.is_weekly_design(design),
         spend_label=spend_label,
         spend_help=spend_help,
         has_holdback=any(
@@ -581,4 +585,333 @@ def recommended_design_card(
   return (
       formatter.CardSpec(id='scenario', title=report_text.RECOMMENDED_TITLE),
       tuple(blocks),
+  )
+
+
+def _geo_names(
+    geos: Sequence[str],
+    names: Mapping[str, str],
+    *,
+    with_ids: bool = False,
+) -> list[str]:
+  """Display names of `geos`, sorted, with locations if `with_ids`."""
+  labels = []
+  for geo in geos:
+    name = names.get(geo, geo)
+    labels.append(f'{name} ({geo})' if with_ids and name != geo else name)
+  return sorted(labels)
+
+
+def _geo_list(geos: Sequence[str], names: Mapping[str, str]) -> str:
+  """Sorted display names of `geos`, e.g. 'A, B, C, and 3 more'."""
+  return summarizer_base.format_geo_list(
+      geos, names, max_items=_MAX_FINDING_NAMES
+  )
+
+
+def _date_list(dates: Sequence[datetime.date]) -> str:
+  """ISO `dates`, e.g. '2024-01-01, 2024-01-08, and 3 more'.
+
+  Matches `_geo_list`, so long exclusions (such as a multi-week outage) stay
+  short in the banners; the copyable constraints keep every date.
+
+  Args:
+    dates: Dates to list, in order.
+
+  Returns:
+    The list, or '' if `dates` is empty.
+  """
+  shown = [f'{date:%Y-%m-%d}' for date in dates[:_MAX_FINDING_NAMES]]
+  if len(dates) > len(shown):
+    shown.append(f'and {len(dates) - len(shown)} more')
+  return ', '.join(shown)
+
+
+def _quality_findings(
+    quality: report_data.PretestQuality,
+    excluded_dates: Sequence[datetime.date],
+    names: Mapping[str, str],
+) -> tuple[list[str], list[str]]:
+  """Warnings about flagged geos and dates, and notes about exclusions."""
+  warnings = [
+      note.format(items)
+      for note, items in (
+          (
+              report_text.FLAGGED_GEOS_NOTE,
+              _geo_list(quality.flagged_geos, names),
+          ),
+          (
+              report_text.FLAGGED_DATES_NOTE,
+              _date_list(quality.flagged_dates),
+          ),
+      )
+      if items
+  ]
+  infos = [
+      note.format(items)
+      for note, items in (
+          (
+              report_text.USER_EXCLUDED_GEOS_NOTE,
+              _geo_list(quality.user_excluded_geos, names),
+          ),
+          (
+              report_text.EXCLUDED_DATES_NOTE,
+              _date_list(excluded_dates),
+          ),
+      )
+      if items
+  ]
+  return warnings, infos
+
+
+def _pretest_data_blocks(
+    design: api.Design,
+    quality: report_data.PretestQuality,
+    names: Mapping[str, str],
+    map_config: maps.MapConfig | None,
+    *,
+    is_weekly: bool,
+    currency_symbol: str,
+) -> list[formatter.Spec]:
+  """The usable-data map (or its takeaway) beside the pretest totals."""
+  # The flagged and excluded geos and dates show as full-width warnings and
+  # notes above the map-and-totals row, so both charts stay top-aligned.
+  warnings, infos = _quality_findings(
+      quality, sorted(design.excluded_dates), names
+  )
+  totals = report_data.pretest_totals(design, quality)
+  totals_chart = design_charts.pretest_totals_chart(
+      totals, is_weekly=is_weekly, currency_symbol=currency_symbol
+  )
+  totals_framing = charts.Framing(
+      title=report_text.unusual_periods_title(is_weekly),
+      reading_guide=report_text.totals_guide(is_weekly),
+      # Only the marked pretest dates count; the constraints can also exclude
+      # dates after the pretest.
+      takeaway=report_text.unusual_periods_takeaway(
+          list(totals.loc[totals['marked'], 'date']), is_weekly
+      ),
+  )
+  usable_takeaway = report_text.usable_geos_takeaway(
+      len(quality.geos),
+      len(quality.flagged_geos),
+      len(quality.empty_geos),
+      # Only user-excluded geos in the data count toward the usable total; the
+      # constraints can also exclude geos outside the data.
+      len(set(quality.geos) & set(quality.user_excluded_geos)),
+  )
+  totals_spec = summarizer_base.chart_spec(
+      'quality-totals', totals_chart, totals_framing
+  )
+  if map_config is None:
+    return [
+        formatter.RowSpec(
+            [
+                formatter.CalloutSpec(
+                    title=report_text.USABLE_GEOS_TITLE,
+                    text=usable_takeaway,
+                    tone='info',
+                ),
+                totals_spec,
+            ],
+            warnings=warnings,
+            infos=infos,
+        )
+    ]
+  # Same warning as the geo-assignment maps.
+  warning = summarizer_base.missing_boundaries_warning(
+      quality.geos, map_config, names
+  )
+  if warning is not None:
+    warnings = [*warnings, warning]
+  map_spec = summarizer_base.chart_spec(
+      'quality-map',
+      design_charts.usable_geos_map(
+          report_data.geo_quality_frame(design, quality),
+          map_config,
+          names,
+          is_weekly=is_weekly,
+      ),
+      charts.Framing(
+          title=report_text.USABLE_GEOS_TITLE,
+          reading_guide=report_text.USABLE_GEOS_GUIDE,
+          takeaway=usable_takeaway,
+      ),
+  )
+  return [
+      formatter.RowSpec([map_spec, totals_spec], warnings=warnings, infos=infos)
+  ]
+
+
+def _geo_week_heatmaps(
+    design: api.Design,
+    quality: report_data.PretestQuality,
+    names: Mapping[str, str],
+) -> formatter.RowSpec | None:
+  """The tracking-gap and unusual-week heatmaps, or None for short pretests."""
+  conversions = report_data.weekly_geo_conversions(design, quality)
+  if conversions.empty or len(conversions.columns) < _MIN_HEATMAP_WEEKS:
+    return None
+  anomalies = report_data.geo_week_anomalies(conversions)
+  geos = report_data.heatmap_geos(anomalies)
+  gap_geos = report_data.zero_week_geos(conversions)
+  excluded = {str(geo) for geo in design.excluded_geos}
+  gaps_spec = summarizer_base.chart_spec(
+      'tracking-gaps',
+      design_charts.tracking_gaps_heatmap(anomalies, geos, names),
+      charts.Framing(
+          title=report_text.TRACKING_GAPS_TITLE,
+          reading_guide=report_text.TRACKING_GAPS_GUIDE,
+          takeaway=report_text.tracking_gaps_takeaway(
+              [names.get(geo, geo) for geo in gap_geos],
+              n_excluded=len(excluded.intersection(gap_geos)),
+          ),
+      ),
+  )
+  n_unusual = int((anomalies['z'].abs() > report_data.STRONG_Z).sum())
+  unusual_geos = report_data.unusual_week_geos(anomalies)
+  unusual_spec = summarizer_base.chart_spec(
+      'unusual-weeks',
+      design_charts.unusual_weeks_heatmap(anomalies, geos, names),
+      charts.Framing(
+          title=report_text.UNUSUAL_WEEKS_TITLE,
+          reading_guide=report_text.UNUSUAL_WEEKS_GUIDE,
+          takeaway=report_text.unusual_weeks_takeaway(
+              n_unusual, [names.get(geo, geo) for geo in unusual_geos]
+          ),
+      ),
+  )
+  return formatter.RowSpec([gaps_spec, unusual_spec])
+
+
+def _flagged_rows(
+    quality: report_data.PretestQuality,
+    names: Mapping[str, str],
+    *,
+    is_weekly: bool,
+) -> list[tuple[tuple[str, str, str, str], formatter.Tone]]:
+  """(Type, geo or date, finding, status) and tone of each flagged item."""
+  geo_kept = not quality.geos_auto_excluded
+  date_kept = not quality.dates_auto_excluded
+  excluded = report_text.AUTO_EXCLUDED_STATUS
+  kept = report_text.NOT_EXCLUDED_STATUS
+  rows: list[tuple[tuple[str, str, str, str], formatter.Tone]] = []
+  for name in _geo_names(quality.flagged_geos, names, with_ids=True):
+    values = (
+        report_text.GEO_ROW_TYPE,
+        name,
+        report_text.FLAGGED_GEO_FINDING,
+        kept if geo_kept else excluded,
+    )
+    rows.append((values, 'warning' if geo_kept else 'neutral'))
+  for date in quality.flagged_dates:
+    values = (
+        report_text.DATE_ROW_TYPE,
+        report_text.date_list([date]),
+        report_text.flagged_date_finding(is_weekly),
+        kept if date_kept else excluded,
+    )
+    rows.append((values, 'warning' if date_kept else 'neutral'))
+  for name in _geo_names(quality.empty_geos, names, with_ids=True):
+    values = (
+        report_text.GEO_ROW_TYPE,
+        name,
+        report_text.EMPTY_GEO_FINDING,
+        report_text.SUGGESTED_STATUS,
+    )
+    rows.append((values, 'warning'))
+  return rows
+
+
+def _flagged_table_blocks(
+    quality: report_data.PretestQuality,
+    names: Mapping[str, str],
+    *,
+    is_weekly: bool,
+    constraints: api.Constraints | None,
+) -> list[formatter.Spec]:
+  """The re-run constraints, if any, then the flagged geos and dates table."""
+  rows = _flagged_rows(quality, names, is_weekly=is_weekly)
+  if not rows:
+    return []
+  infos = None
+  if quality.has_suggestions:
+    snippet = report_text.constraints_snippet(
+        *quality.suggested_exclusions(), existing=constraints
+    )
+    infos = [
+        formatter.Finding(
+            report_text.SUGGESTION_LEAD,
+            code=snippet,
+            buttons=[
+                formatter.Button(
+                    report_text.COPY_CONSTRAINTS_LABEL, snippet, action='copy'
+                )
+            ],
+        )
+    ]
+  return [
+      formatter.TableSpec(
+          column_headers=report_text.FLAGGED_TABLE_HEADERS,
+          row_values=[values for values, _ in rows],
+          row_tones=[tone for _, tone in rows],
+          title=report_text.FLAGGED_TABLE_TITLE,
+          id='flagged-geos-and-dates',
+          infos=infos,
+      ),
+      formatter.TextSpec(
+          report_text.QUALITY_TABLE_NOTE,
+          detail=True,
+          links=(('Data quality checks', report_text.DOCS_DATA_QUALITY),),
+      ),
+  ]
+
+
+def data_quality_card(
+    design: api.Design,
+    *,
+    names: Mapping[str, str],
+    map_config: maps.MapConfig | None = None,
+    currency_symbol: str = '',
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]] | None:
+  """Builds Card 6 (`Pretest data quality`) of the design report.
+
+  The data quality checks run before the design search, so the card shows them
+  once, for `design`, rather than per candidate.
+
+  Args:
+    design: Design whose pretest data, constraints and data quality check
+      result to show, usually the recommended one.
+    names: Display name per geo location.
+    map_config: Optional boundary map for the usable-data map; without it the
+      card states the usable-data counts instead.
+    currency_symbol: Currency prefix of the spend axis.
+
+  Returns:
+    `(card_spec, blocks)` ready for `BaseSummarizer._render_html(...)`, or
+    None if the design has no pretest data.
+  """
+  quality = report_data.pretest_quality(design)
+  if quality is None:
+    return None
+  is_weekly = report_data.is_weekly_design(design)
+  blocks: list[formatter.Spec | None] = [
+      *_pretest_data_blocks(
+          design,
+          quality,
+          names,
+          map_config,
+          is_weekly=is_weekly,
+          currency_symbol=currency_symbol,
+      ),
+      _geo_week_heatmaps(design, quality, names),
+      *_flagged_table_blocks(
+          quality, names, is_weekly=is_weekly, constraints=design.constraints
+      ),
+  ]
+  return (
+      formatter.CardSpec(
+          id='quality', title=report_text.QUALITY_TITLE, report_view='full_only'
+      ),
+      tuple(block for block in blocks if block is not None),
   )

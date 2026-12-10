@@ -17,21 +17,51 @@
 from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
+import html as html_lib
 import json
 from typing import Any, cast
 
 from absl.testing import absltest
+from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import design_cards
+from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+from meridian_geox.visualizations import report_text
 from meridian_geox.visualizations import summarizer_base
 from meridian_geox.visualizations.templates import formatter
+import pandas as pd
+
+
+_FLAGGED = report_test_utils.FLAGGED_GEO
+_EMPTY = report_test_utils.EMPTY_GEO
+_USER_GEO = report_test_utils.USER_EXCLUDED_GEO
+_GAP = report_test_utils.GAP_GEO
+_SPIKE = report_test_utils.SPIKE_DATE
+_USER_DATE = report_test_utils.USER_EXCLUDED_DATE
 
 
 def _extract_chart_specs(html: str) -> dict[str, Any]:
   marker = '<script type="application/json" id="geox-specs">'
   return json.loads(html.split(marker)[1].split('</script>')[0])
+
+
+def _render_card(
+    card: tuple[formatter.CardSpec, tuple[formatter.Spec, ...]],
+    *,
+    default_candidate: str | None = None,
+    unescape: bool = False,
+) -> str:
+  """Renders one card into a report HTML page."""
+  page = summarizer_base.BaseSummarizer()._render_html(
+      title='GeoX experiment design',
+      subtitle='',
+      chips=[],
+      cards=[card],
+      default_candidate=default_candidate,
+  )
+  return html_lib.unescape(page) if unescape else page
 
 
 class DesignCardsTest(absltest.TestCase):
@@ -50,20 +80,6 @@ class DesignCardsTest(absltest.TestCase):
       self, blocks: Sequence[formatter.Spec]
   ) -> Mapping[str, formatter.StatsSpec]:
     return {tile.title: tile for tile in self._stats_section(blocks).stats}
-
-  def _render_card(
-      self,
-      card: tuple[formatter.CardSpec, tuple[formatter.Spec, ...]],
-      default_candidate: str,
-  ) -> str:
-    summarizer = summarizer_base.BaseSummarizer()
-    return summarizer._render_html(
-        title='GeoX experiment design',
-        subtitle='',
-        chips=[],
-        cards=[card],
-        default_candidate=default_candidate,
-    )
 
   def test_holdback_card_with_schedule_goals_and_diagnostics(self):
     design_set = report_test_utils.make_design_set(
@@ -121,7 +137,9 @@ class DesignCardsTest(absltest.TestCase):
     self.assertIn(
         'You selected this option in the comparison below', banners[1]
     )
-    html = self._render_card((card_spec, blocks), summaries[0].design_id)
+    html = _render_card(
+        (card_spec, blocks), default_candidate=summaries[0].design_id
+    )
 
     self.assertIn(
         'Option 1 (Recommended): high chance of a conclusive result', html
@@ -177,7 +195,7 @@ class DesignCardsTest(absltest.TestCase):
     )
     self.assertEqual(low_tiles['Pretest fit'].tone, 'warning')
     self.assertEqual(low_tiles['Pre-test AA check'].tone, 'error')
-    html = self._render_card((card_spec, low_blocks), design_id)
+    html = _render_card((card_spec, low_blocks), default_candidate=design_id)
     self.assertIn('class="geox-banner geox-banner-warn"', html)
 
     _, medium_blocks = design_cards.recommended_design_card(
@@ -218,7 +236,7 @@ class DesignCardsTest(absltest.TestCase):
         ),
     )
     self.assertIsNone(self._stats_tiles(card[1])['Campaign spend'].note)
-    html = self._render_card(card, first_id)
+    html = _render_card(card, default_candidate=first_id)
     self.assertIn('Run the 14-day test window. Hold', html)
     self.assertNotIn('14-day test window, including a 20-day ramp-up', html)
     self.assertEqual(list(_extract_chart_specs(html)), ['calendar-chart-1'])
@@ -230,7 +248,7 @@ class DesignCardsTest(absltest.TestCase):
             '2020-04-01', datetime.timedelta(days=30), ramp_days=5
         ),
     )
-    both_html = self._render_card(both_dated, first_id)
+    both_html = _render_card(both_dated, default_candidate=first_id)
     self.assertEqual(
         list(_extract_chart_specs(both_html)),
         ['calendar-chart-1', 'calendar-chart-2'],
@@ -256,7 +274,7 @@ class DesignCardsTest(absltest.TestCase):
         cooldown_days=7,
     )
     self.assertEqual(self._stats_section(card[1]).executive_columns, 3)
-    html = self._render_card(card, summaries[0].design_id)
+    html = _render_card(card, default_candidate=summaries[0].design_id)
 
     self.assertEqual(_extract_chart_specs(html), {})
     self.assertIn('Option 1 (Recommended)', html)
@@ -271,7 +289,9 @@ class DesignCardsTest(absltest.TestCase):
     oversized = design_cards.recommended_design_card(
         design_set, goals=goals, summaries=summaries, ramp_days=40
     )
-    self.assertIn('Test: 30 days.', self._render_card(oversized, first_id))
+    self.assertIn(
+        'Test: 30 days.', _render_card(oversized, default_candidate=first_id)
+    )
     for ramp, cooldown in ((-1, 0), (0, -1)):
       with self.assertRaises(ValueError):
         design_cards.recommended_design_card(
@@ -314,7 +334,7 @@ class DesignCardsTest(absltest.TestCase):
     self.assertEqual(tiles['Pre-test AA check'].tone, 'warning')
     self.assertIn('AA p-value n/a', tiles['Pre-test AA check'].note or '')
     self.assertIn('Treatment 2', tiles['Minimum detectable effect'].note or '')
-    html = self._render_card((card_spec, blocks), design_id)
+    html = _render_card((card_spec, blocks), default_candidate=design_id)
     for expected in (
         'one-sided',
         '4-week test window',
@@ -365,6 +385,364 @@ class DesignCardsTest(absltest.TestCase):
       design_cards.recommended_design_card(
           empty, goals=report_data.DesignGoals()
       )
+
+
+class DataQualityCardTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    # No test mutates these, so they are built once.
+    cls.design = report_test_utils.make_quality_design()
+    cls.geos = report_test_utils.locations(len(report_test_utils.DMA_CODES))
+    cls.map_config, cls.names = maps.map_config_from_table(
+        report_test_utils.boundary_table(cls.geos),
+        region_name='United States',
+    )
+
+  def _render_quality(
+      self,
+      card: tuple[formatter.CardSpec, tuple[formatter.Spec, ...]] | None,
+  ) -> str:
+    """Renders the data quality card and returns its unescaped HTML page."""
+    if card is None:
+      self.fail('data_quality_card returned no card.')
+    return _render_card(card, unescape=True)
+
+  def test_card_with_map_findings_table_and_suggestions(self):
+    page = self._render_quality(
+        design_cards.data_quality_card(
+            self.design,
+            names=self.names,
+            map_config=self.map_config,
+            currency_symbol='$',
+        )
+    )
+
+    for expected in (
+        '<card id="quality" data-report-view="full_only">',
+        report_text.QUALITY_TITLE,
+        report_text.FLAGGED_GEOS_NOTE.format(f'Geo {_FLAGGED}'),
+        report_text.FLAGGED_DATES_NOTE.format(f'{_SPIKE:%Y-%m-%d}'),
+        report_text.USER_EXCLUDED_GEOS_NOTE.format(f'Geo {_USER_GEO}'),
+        report_text.EXCLUDED_DATES_NOTE.format(
+            f'{_SPIKE:%Y-%m-%d}, {_USER_DATE:%Y-%m-%d}'
+        ),
+        report_text.usable_geos_takeaway(12, 1, 1, 1),
+        report_text.unusual_periods_takeaway(
+            [_SPIKE, _USER_DATE], is_weekly=False
+        ),
+        report_text.FLAGGED_TABLE_TITLE,
+        f'Geo {_FLAGGED} ({_FLAGGED})',
+        f'Geo {_EMPTY} ({_EMPTY})',
+        report_text.AUTO_EXCLUDED_STATUS,
+        report_text.SUGGESTED_STATUS,
+        (
+            f"geox.Constraints(excluded_geos={{'{_EMPTY}', '{_USER_GEO}'}},"
+            f" excluded_dates={{pd.Timestamp('{_USER_DATE:%Y-%m-%d}')}},"
+            " budget_constraint={'cell_1': geox.Budget(budget=12000.0)})"
+        ),
+        report_text.COPY_CONSTRAINTS_LABEL,
+        report_text.DOCS_DATA_QUALITY,
+        # Of the three geos with tracking gaps, the flagged one is excluded.
+        report_text.tracking_gaps_takeaway(
+            [f'Geo {_EMPTY}', f'Geo {_FLAGGED}', f'Geo {_GAP}'], n_excluded=1
+        ),
+        # The noise of the seeded fixture makes more geos unusual; the
+        # takeaway names the three with the most unusual weeks.
+        (
+            '4 geo-weeks deviate strongly (|z| > 3), most often in Geo'
+            f' 200602, Geo {_GAP}, Geo 200803.'
+        ),
+    ):
+      self.assertIn(expected, page)
+    specs = _extract_chart_specs(page)
+    self.assertCountEqual(
+        specs,
+        ['quality-map', 'quality-totals', 'tracking-gaps', 'unusual-weeks'],
+    )
+    self.assertEqual(
+        specs['quality-totals']['vconcat'][0]['layer'][0]['encoding']['y'][
+            'title'
+        ],
+        'Daily spend ($)',
+    )
+    # Only the geo without conversions is still in the design.
+    self.assertEqual(
+        page.count('<tr class="chart-table-row-values geox-row-warning">'), 1
+    )
+    # Findings span full width above the map-and-totals row, and the
+    # constraints come before the table and its note.
+    self.assertLess(
+        page.index(
+            '<p class="warning-text">Geos flagged by data quality checks:'
+        ),
+        page.index('<div class="geox-row">'),
+    )
+    self.assertLess(
+        page.index(
+            f'<p class="info-text">User-excluded geos: Geo {_USER_GEO}'
+        ),
+        page.index('<div class="geox-row">'),
+    )
+    self.assertLess(
+        page.index('<div class="geox-row">'),
+        page.index('<chart-embed id="quality-map">'),
+    )
+    self.assertIn(
+        f'<p class="info-text">{report_text.SUGGESTION_LEAD}'
+        ' <code class="geox-code">geox.Constraints(',
+        page,
+    )
+    self.assertIn('class="geox-button geox-button-inline"', page)
+    self.assertLess(
+        page.index(report_text.COPY_CONSTRAINTS_LABEL),
+        page.index(report_text.FLAGGED_TABLE_TITLE),
+    )
+    self.assertLess(
+        page.index(report_text.FLAGGED_TABLE_TITLE),
+        page.index(report_text.QUALITY_TABLE_NOTE),
+    )
+
+  def test_missing_boundary_polygon_warns_on_map(self):
+    missing_geo = self.geos[0]
+    map_config, names = maps.map_config_from_table(
+        report_test_utils.boundary_table(self.geos[1:]),
+        region_name='United States',
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(
+            self.design, names=names, map_config=map_config
+        )
+    )
+
+    warning = (
+        '1 geo has no matching boundary polygon and will be omitted from the'
+        f' map: {missing_geo}.'
+    )
+    self.assertIn(f'<p class="warning-text">{warning}</p>', page)
+    self.assertLess(page.index(warning), page.index('<div class="geox-row">'))
+
+  def test_long_date_lists_are_capped_in_findings(self):
+    extra_dates = {
+        _USER_DATE + datetime.timedelta(days=365 + day) for day in range(10)
+    }
+    design = dataclasses.replace(
+        self.design, excluded_dates={*self.design.excluded_dates, *extra_dates}
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(design, names=self.names)
+    )
+
+    shown = ', '.join(
+        f'{date:%Y-%m-%d}' for date in sorted(design.excluded_dates)[:8]
+    )
+    self.assertIn(
+        report_text.EXCLUDED_DATES_NOTE.format(f'{shown}, and 4 more'), page
+    )
+
+  def test_flags_the_design_kept_are_suggested(self):
+    design = report_test_utils.make_quality_design(auto_exclude=False)
+    page = self._render_quality(
+        design_cards.data_quality_card(design, names={})
+    )
+
+    self.assertIn(report_text.NOT_EXCLUDED_STATUS, page)
+    self.assertNotIn(report_text.AUTO_EXCLUDED_STATUS, page)
+    # The flagged geo and date and the geo without conversions stay in.
+    self.assertEqual(
+        page.count('<tr class="chart-table-row-values geox-row-warning">'), 3
+    )
+    self.assertIn(
+        f"geox.Constraints(excluded_geos={{'{_EMPTY}', '{_FLAGGED}',"
+        f" '{_USER_GEO}'}},"
+        f" excluded_dates={{pd.Timestamp('{_SPIKE:%Y-%m-%d}'),"
+        f" pd.Timestamp('{_USER_DATE:%Y-%m-%d}')}},"
+        " budget_constraint={'cell_1': geox.Budget(budget=12000.0)})",
+        page,
+    )
+    # Without boundaries the card shows the usable-data callout in the row,
+    # before the totals chart, with findings spanning full width above it.
+    self.assertIn('9 of 12 geos have usable data', page)
+    self.assertNotIn('quality-map', _extract_chart_specs(page))
+    positions = [
+        page.index(marker)
+        for marker in (
+            '<p class="warning-text">',
+            '<div class="geox-row">',
+            '<div class="geox-callout geox-tone-info"',
+            report_text.USABLE_GEOS_TITLE,
+            '<chart-embed id="quality-totals">',
+        )
+    ]
+    self.assertEqual(positions, sorted(positions))
+
+  def test_auto_excluded_flags_without_empty_geos_omit_suggestions(self):
+    data = cast(pd.DataFrame, self.design.data)
+    design = dataclasses.replace(
+        self.design, data=data[data['location'] != _EMPTY]
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(design, names={})
+    )
+
+    self.assertIn(report_text.FLAGGED_TABLE_TITLE, page)
+    self.assertIn(report_text.AUTO_EXCLUDED_STATUS, page)
+    self.assertNotIn('geox.Constraints(', page)
+    self.assertNotIn(report_text.COPY_CONSTRAINTS_LABEL, page)
+
+  def test_weekly_design_uses_weekly_copy_and_tooltips(self):
+    data = cast(pd.DataFrame, self.design.data)
+    weekly_data = data[data['date'].dt.dayofweek == 0].copy()
+    # The Monday weeks of the flagged and user-excluded days.
+    flagged_week = _SPIKE.to_period('W-SUN').start_time
+    user_week = _USER_DATE.to_period('W-SUN').start_time
+    config = dataclasses.replace(
+        cast(api.DesignConfig, self.design.design_config),
+        time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=4),
+    )
+    constraints = dataclasses.replace(
+        cast(api.Constraints, self.design.constraints),
+        excluded_dates={user_week},
+    )
+    result = dataclasses.replace(
+        cast(api.QualityCheckResult, self.design.quality_check_result),
+        outlier_dates={flagged_week},
+    )
+    weekly_design = dataclasses.replace(
+        self.design,
+        data=weekly_data,
+        design_config=config,
+        constraints=constraints,
+        excluded_dates={flagged_week, user_week},
+        quality_check_result=result,
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(
+            weekly_design, names=self.names, map_config=self.map_config
+        )
+    )
+
+    self.assertIn(report_text.unusual_periods_title(is_weekly=True), page)
+    self.assertIn('Weekly totals', page)
+    self.assertIn(report_text.flagged_date_finding(is_weekly=True), page)
+    self.assertIn(
+        report_text.unusual_periods_takeaway(
+            [flagged_week, user_week], is_weekly=True
+        ),
+        page,
+    )
+    specs = _extract_chart_specs(page)
+    self.assertCountEqual(
+        specs,
+        ['quality-map', 'quality-totals', 'tracking-gaps', 'unusual-weeks'],
+    )
+    map_tooltips = [
+        tooltip['title']
+        for tooltip in specs['quality-map']['layer'][1]['encoding']['tooltip']
+    ]
+    self.assertIn('Avg weekly conversions', map_tooltips)
+    self.assertEqual(
+        specs['quality-totals']['vconcat'][1]['layer'][0]['encoding']['y'][
+            'title'
+        ],
+        'Weekly conversions',
+    )
+
+  def test_clean_data_has_no_findings_table_or_suggestions(self):
+    problem_geos = (_FLAGGED, _EMPTY, _GAP)
+    data = cast(pd.DataFrame, self.design.data)
+    clean = dataclasses.replace(
+        self.design,
+        data=data[~data['location'].isin(problem_geos)],
+        excluded_geos=set(),
+        excluded_dates=set(),
+        constraints=api.Constraints(),
+        quality_check_result=None,
+        geo_stratum_labels=None,
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(clean, names={})
+    )
+
+    self.assertIn(report_text.usable_geos_takeaway(9, 0, 0, 0), page)
+    self.assertIn(
+        report_text.unusual_periods_takeaway([], is_weekly=False), page
+    )
+    self.assertIn(report_text.tracking_gaps_takeaway([], n_excluded=0), page)
+    for unexpected in (
+        '<p class="warning-text">',
+        '<p class="info-text">',
+        report_text.FLAGGED_TABLE_TITLE,
+        'Constraints(',
+    ):
+      self.assertNotIn(unexpected, page)
+
+  @parameterized.named_parameters(
+      (
+          'dates_after_the_pretest',
+          (),
+          (pd.Timestamp('2020-06-01'),),
+          report_text.unusual_periods_takeaway(
+              [_SPIKE, _USER_DATE], is_weekly=False
+          ),
+          "pd.Timestamp('2020-06-01')",
+      ),
+      (
+          'geos_outside_the_data',
+          ('299998',),
+          (),
+          report_text.usable_geos_takeaway(12, 1, 1, 1),
+          "'299998'",
+      ),
+  )
+  def test_exclusions_outside_the_pretest_data(
+      self, geos, dates, takeaway, code
+  ):
+    # As `run_design` does, the design excludes what its constraints exclude.
+    constraints = cast(api.Constraints, self.design.constraints)
+    design = dataclasses.replace(
+        self.design,
+        constraints=dataclasses.replace(
+            constraints,
+            excluded_geos={*constraints.excluded_geos, *geos},
+            excluded_dates={*constraints.excluded_dates, *dates},
+        ),
+        excluded_geos={*self.design.excluded_geos, *geos},
+        excluded_dates={*self.design.excluded_dates, *dates},
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(design, names={})
+    )
+
+    # The takeaway counts only the pretest data, while the constraints code
+    # keeps every exclusion of the user's.
+    self.assertIn(takeaway, page)
+    self.assertIn(code, page)
+
+  @parameterized.named_parameters(
+      # Jan 1 to 26 hold 3 full calendar weeks, fewer than the 4 needed.
+      ('three_weeks', '2020-01-27', ['quality-totals']),
+      (
+          'four_weeks',
+          '2020-02-03',
+          ['quality-totals', 'tracking-gaps', 'unusual-weeks'],
+      ),
+  )
+  def test_heatmaps_need_four_pretest_weeks(self, cutoff, expected):
+    data = cast(pd.DataFrame, self.design.data)
+    short = dataclasses.replace(
+        self.design, data=data[data['date'] < pd.Timestamp(cutoff)]
+    )
+    page = self._render_quality(
+        design_cards.data_quality_card(short, names={})
+    )
+    self.assertCountEqual(_extract_chart_specs(page), expected)
+
+  def test_without_pretest_data(self):
+    design = dataclasses.replace(self.design, data=None)
+    self.assertIsNone(design_cards.data_quality_card(design, names={}))
 
 
 if __name__ == '__main__':

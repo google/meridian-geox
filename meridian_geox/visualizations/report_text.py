@@ -2347,6 +2347,20 @@ class AnalysisText:
 
 
 # --------------------------------------------------------------------------
+# Maps.
+# --------------------------------------------------------------------------
+
+
+def missing_boundaries_warning(n_missing: int, geo_list: str) -> str:
+  """Warning that `n_missing` geos, named in `geo_list`, are off the map."""
+  verb = 'has' if n_missing == 1 else 'have'
+  return (
+      f'{plural(n_missing, "geo")} {verb} no matching boundary polygon and'
+      f' will be omitted from the map: {geo_list}.'
+  )
+
+
+# --------------------------------------------------------------------------
 # Pretest data quality card.
 # --------------------------------------------------------------------------
 
@@ -2497,7 +2511,7 @@ def tracking_gaps_takeaway(names: Sequence[str], n_excluded: int) -> str:
 
 
 _MAX_UNUSUAL_GEO_NAMES = 3
-_DEFAULT_MAX_CONVERSIONS_PERCENT = 0.3
+_DEFAULT_MAX_CONVERSIONS_PERCENT = api.Constraints().max_conversions_percent
 
 
 def unusual_weeks_takeaway(n_weeks: int, names: Sequence[str]) -> str:
@@ -2545,8 +2559,9 @@ def constraints_snippet(
   """Python code for `geox.Constraints` that excludes `geos` and `dates`.
 
   Geo IDs are written with `repr`, so the code is valid for any ID. When
-  `existing` is provided, its non-default `included_control_geos`,
-  `budget_constraint`, and `max_conversions_percent` are preserved.
+  `existing` is provided, its non-default `included_control_geos` (except
+  `geos`, which `run_design` rejects in both), `budget_constraint`, and
+  `max_conversions_percent` are preserved.
 
   Args:
     geos: Geos to exclude.
@@ -2564,10 +2579,9 @@ def constraints_snippet(
     date_set = ', '.join(f"pd.Timestamp('{date:%Y-%m-%d}')" for date in dates)
     args.append(f'excluded_dates={{{date_set}}}')
   if existing is not None:
-    if existing.included_control_geos:
-      control_set = ', '.join(
-          repr(geo) for geo in sorted(existing.included_control_geos)
-      )
+    controls = sorted(set(existing.included_control_geos) - set(geos))
+    if controls:
+      control_set = ', '.join(repr(geo) for geo in controls)
       args.append(f'included_control_geos={{{control_set}}}')
     bc = existing.budget_constraint
     if isinstance(bc, api.Budget):

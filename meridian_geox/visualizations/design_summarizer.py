@@ -67,12 +67,12 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
       )
     config = design.design_config
     if config is not None:
-      is_weekly = config.time_granularity == api.TimeGranularity.WEEKLY
       chips.append(
           formatter.ChipSpec(
               'Duration',
               report_text.duration_label(
-                  config.experiment_duration.days, is_weekly=is_weekly
+                  config.experiment_duration.days,
+                  is_weekly=report_data.is_weekly_design(design),
               ),
           )
       )
@@ -193,10 +193,16 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         cooldown_days=cooldown_days,
         currency_symbol=self._currency_symbol,
     )
+    card_6 = design_cards.data_quality_card(
+        recommended_design,
+        names=self._geo_metadata,
+        map_config=self._map_config,
+        currency_symbol=self._currency_symbol,
+    )
     return self._render_html(
         title=report_text.DESIGN_REPORT_TITLE,
         subtitle='',
         chips=chips,
-        cards=[card_1],
+        cards=[card_1, card_6],
         default_candidate=recommended_summary.design_id,
     )

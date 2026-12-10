@@ -228,6 +228,28 @@ class DesignSummarizerTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
         summarizer.summarize(empty_set)
 
+  def test_summarize_adds_the_data_quality_card(self):
+    design_id = 'cand0000-0000-0000-0000-000000000000'
+    design_set = api.DesignSet(
+        designs={design_id: report_test_utils.make_quality_design()},
+        design_metrics=pd.DataFrame([{
+            'design_id': design_id,
+            'cell': 'cell_1',
+            'mde': 0.02,
+            'mde_abs': 8_000.0,
+        }]),
+    )
+    html = design_summarizer.DesignSummarizer().summarize(design_set)
+
+    self.assertIn('<card id="quality" data-report-view="full_only">', html)
+    self.assertIn('Pretest data quality', html)
+    self.assertIn('quality-totals', _extract_chart_specs(html))
+
+  def test_summarize_omits_the_data_quality_card_without_conversions(self):
+    design_set = report_test_utils.make_design_set(n_candidates=1)
+    html = design_summarizer.DesignSummarizer().summarize(design_set)
+    self.assertNotIn('id="quality"', html)
+
 
 if __name__ == '__main__':
   absltest.main()

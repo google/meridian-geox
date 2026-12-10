@@ -140,6 +140,22 @@ class SummarizerBaseTest(parameterized.TestCase):
           ('501',),
       )
 
+  def test_missing_boundaries_warning(self):
+    map_config, _ = _map_config()
+    names = {'999': 'Nowhere', '998': '998'}
+
+    self.assertIsNone(
+        summarizer_base.missing_boundaries_warning(['501'], map_config, names)
+    )
+    # Named geos show their location too; the list is sorted by name.
+    self.assertEqual(
+        summarizer_base.missing_boundaries_warning(
+            ['999', '501', '998'], map_config, names
+        ),
+        '2 geos have no matching boundary polygon and will be omitted from the'
+        ' map: 998, Nowhere (999).',
+    )
+
   def test_renders_html_chips_and_warnings(self):
     map_config, geo_metadata = _map_config()
     html = self._render(
