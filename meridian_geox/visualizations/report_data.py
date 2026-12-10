@@ -28,7 +28,7 @@ import numbers
 import re
 import statistics
 import types
-from typing import Any
+from typing import Any, TypeGuard
 
 from meridian_geox import api
 from meridian_geox import util
@@ -1237,6 +1237,16 @@ class AnalysisWindow:
     """Whether each period spans one week."""
     return self.interval_days == 7
 
+  @property
+  def complete(self) -> bool:
+    """Whether the analysis covers every planned test period."""
+    return self.observed_periods >= self.planned_periods
+
+  @property
+  def test_days(self) -> int:
+    """Calendar days of the planned test that the analysis covers."""
+    return min(self.observed_days, self.planned_days)
+
 
 def analysis_window(result: api.AnalysisResult) -> AnalysisWindow:
   """Returns the planned and observed date window of `result`.
@@ -1277,15 +1287,20 @@ def analysis_window(result: api.AnalysisResult) -> AnalysisWindow:
   )
 
 
-def confidence_level(result: api.AnalysisResult) -> float:
-  """Returns the confidence level (`1 - alpha`) of `result`."""
+def _alpha(result: api.AnalysisResult) -> float:
+  """Returns the exact alpha of `result` (from its config or its design)."""
   config = result.analysis_config
   alpha = config.alpha
   if alpha is None and config.design.design_config is not None:
     alpha = config.design.design_config.alpha
   if alpha is None:
     raise ValueError('Analysis confidence level requires alpha.')
-  return 1.0 - float(alpha)
+  return float(alpha)
+
+
+def confidence_level(result: api.AnalysisResult) -> float:
+  """Returns the confidence level (`1 - alpha`) of `result`."""
+  return 1.0 - _alpha(result)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1610,6 +1625,8 @@ class ExecutionCheck:
     issue_geos: Sorted display names of treatment geos whose spend violated the
       experiment type during the test period.
     control_change: Raw per-period control spend change vs. pretest, or `None`.
+    treatment_change: Raw per-period treatment spend change vs. pretest, or
+      `None` without a pretest baseline.
   """
 
   cell: str
@@ -1621,6 +1638,7 @@ class ExecutionCheck:
   verified: bool | None = None
   issue_geos: tuple[str, ...] = ()
   control_change: float | None = None
+  treatment_change: float | None = None
 
   @property
   def status(self) -> bool | None:
@@ -1781,6 +1799,7 @@ def _check_cell_execution(
       verified=verified,
       issue_geos=issue_geos,
       control_change=_relative_change(pre_control, test_control),
+      treatment_change=_relative_change(pre_spend, test_spend),
   )
 
 
@@ -2923,3 +2942,201 @@ def targeting_csv_rows(
             **target_fields,
         })
   return index.columns, tuple(rows)
+
+
+# --------------------------------------------------------------------------
+# Executive summary readouts.
+# --------------------------------------------------------------------------
+
+
+class Verdict(enum.Enum):
+  """Plain-language verdict of an analysis readout."""
+
+  YES = 'YES'
+  NO = 'NO'
+  TOO_EARLY = 'TOO EARLY'
+  NEEDS_REVIEW = 'NEEDS REVIEW'
+
+
+def _in_interval(point: float, low: float, high: float) -> bool:
+  """Whether `low <= point <= high`, within a relative float tolerance."""
+  tolerance = 1e-6 * abs(point)
+  return low - tolerance <= point <= high + tolerance
+
+
+def _estimate_consistent(estimate: api.Estimate) -> bool:
+  """Whether the point estimate is finite and inside its CI."""
+  point, p_value = estimate.point_estimate, estimate.p_value
+  low, high = estimate.lower_bound, estimate.upper_bound
+  if point is None or p_value is None or math.isnan(low) or math.isnan(high):
+    return False
+  if not math.isfinite(point + p_value):
+    return False
+  if not _in_interval(point, low, high):
+    return False
+  # A CI that excludes zero must agree with the sign of the point estimate.
+  return not ((low > 0 and point <= 0) or (high < 0 and point >= 0))
+
+
+def _effect(estimate: api.Estimate, alpha: float) -> report_text.Effect:
+  """What a lift estimate, its CI and its p-value show."""
+  if not _estimate_consistent(estimate):
+    return report_text.Effect.OUTSIDE_CI
+  if estimate.lower_bound <= 0 <= estimate.upper_bound:
+    return report_text.Effect.INCONCLUSIVE
+  if estimate.p_value >= alpha:
+    return report_text.Effect.MIXED
+  if estimate.point_estimate > 0:
+    return report_text.Effect.LIFT
+  return report_text.Effect.DECREASE
+
+
+def icpd_usable(icpd: api.Estimate | None) -> TypeGuard[api.Estimate]:
+  """Whether an iCPD is finite, nonzero and inside its interval.
+
+  A bound may be infinite (one-sided tests), but not NaN.
+
+  Args:
+    icpd: The iCPD estimate, if any.
+
+  Returns:
+    Whether the iCPD can be shown.
+  """
+  # TBR divides by the incremental spend; when that is about zero, the
+  # interval comes out flipped across zero and the iCPD is not estimable.
+  if icpd is None:
+    return False
+  point, low, high = icpd.point_estimate, icpd.lower_bound, icpd.upper_bound
+  if not point or not math.isfinite(point):
+    return False
+  if math.isnan(low) or math.isnan(high):
+    return False
+  lo, hi = sorted((low, high))
+  return _in_interval(point, lo, hi) and not (low > high and lo < 0 < hi)
+
+
+def _efficiency(
+    metrics: api.AnalysisMetrics, response_is_value: bool = False
+) -> tuple[float, float, float] | None:
+  """iCPA (the reciprocal of iCPD) or iROAS, as (point, lower, upper).
+
+  Args:
+    metrics: Analysis metrics of one cell.
+    response_is_value: Whether conversions are monetary value (iROAS).
+
+  Returns:
+    The estimate and its CI bounds, or None if the iCPD is not usable.
+  """
+  icpd = metrics.icpd
+  if not icpd_usable(icpd):
+    return None
+  # A negative iCPD has no meaningful cost per incremental conversion.
+  if not response_is_value and icpd.point_estimate <= 0:
+    return None
+  lower, upper = sorted((icpd.lower_bound, icpd.upper_bound))
+  if response_is_value:
+    return icpd.point_estimate, lower, upper
+
+  def reciprocal(value: float) -> float:
+    return 1.0 / value if value > 0 else float('inf')
+
+  return reciprocal(icpd.point_estimate), reciprocal(upper), reciprocal(lower)
+
+
+@dataclasses.dataclass(frozen=True)
+class CellReadout:
+  """Numbers and decisions the analysis report shows for one cell.
+
+  Attributes:
+    cell: Cell name.
+    label: Short cell label, e.g. 'Treatment 1'.
+    metrics: Analysis metrics of the cell.
+    verdict: Verdict of the cell.
+    effect: What the lift estimate and its CI show.
+    efficiency: iCPA (iROAS) point and CI bounds, or None if not estimable.
+    spend: Incremental spend implied by lift / iCPD, if estimable.
+    split: Effect during the test vs. the cooldown; None without a cooldown.
+    check: Spend execution check of the cell.
+    observed_total: Observed treatment total over the analysis window.
+    counterfactual_total: Counterfactual treatment total over the window.
+  """
+
+  cell: str
+  label: str
+  metrics: api.AnalysisMetrics
+  verdict: Verdict
+  effect: report_text.Effect
+  efficiency: tuple[float, float, float] | None
+  spend: float | None
+  split: EffectSplit | None
+  check: ExecutionCheck
+  observed_total: float
+  counterfactual_total: float
+
+  @property
+  def significant(self) -> bool:
+    """Whether the effect is a significant lift."""
+    return self.effect is report_text.Effect.LIFT
+
+  @property
+  def efficiency_value(self) -> float | None:
+    """iCPA (iROAS) point, or None when it is not meaningful."""
+    if self.efficiency is None or not self.significant:
+      return None
+    point = self.efficiency[0]
+    # icpd_usable() already rejects non-finite iCPDs.
+    return point if point > 0 else None
+
+
+def cell_readouts(
+    result: api.AnalysisResult,
+    data: pd.DataFrame | None = None,
+    names: Mapping[str, str] | None = None,
+    response_is_value: bool = False,
+) -> list[CellReadout]:
+  """Returns the readout of each cell, in cell order (`data` adds checks)."""
+  window = analysis_window(result)
+  # The exact alpha: 1 - confidence_level() carries float error.
+  alpha = _alpha(result)
+  checks = {c.cell: c for c in execution_checks(result, data, names)}
+  readouts = []
+  for cell in sorted(result.results, key=util.cell_id_from_cell_name):
+    metrics = result.results[cell]
+    check = checks[cell]
+    totals = window_totals(metrics, window)
+    lift = metrics.lift
+    effect = _effect(lift, alpha)
+    # Spend anomalies do not change the verdict; the report flags them next
+    # to it. A significant decrease or an estimate outside its CI needs a
+    # review (the v3 NEEDS REVIEW verdict).
+    if not window.complete:
+      verdict = Verdict.TOO_EARLY
+    elif effect is report_text.Effect.LIFT:
+      verdict = Verdict.YES
+    elif effect in report_text.REVIEW_EFFECTS:
+      verdict = Verdict.NEEDS_REVIEW
+    else:
+      verdict = Verdict.NO
+    # The incremental spend implied by lift / iCPD.
+    icpd, spend = metrics.icpd, None
+    if icpd_usable(icpd):
+      spend = float(lift.point_estimate / icpd.point_estimate)
+      spend = spend if math.isfinite(spend) else None
+    readouts.append(
+        CellReadout(
+            cell=cell,
+            label=check.label,
+            metrics=metrics,
+            verdict=verdict,
+            effect=effect,
+            efficiency=_efficiency(metrics, response_is_value),
+            spend=spend,
+            split=effect_split(metrics, window),
+            check=check,
+            observed_total=totals.observed if totals else math.nan,
+            counterfactual_total=(
+                totals.counterfactual if totals else math.nan
+            ),
+        )
+    )
+  return readouts

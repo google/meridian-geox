@@ -25,6 +25,7 @@ from absl.testing import parameterized
 from meridian_geox import api
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+from meridian_geox.visualizations import report_text
 import numpy as np
 import pandas as pd
 
@@ -1221,6 +1222,8 @@ class SpendPacingAndExecutionChecksTest(parameterized.TestCase):
     _, heavy_up = report_data.execution_checks(result, data)
     self.assertAlmostEqual(cast(float, heavy_up.control_change), 1.0)
     self.assertAlmostEqual(cast(float, heavy_up.observed_change), 1.0)
+    # Raw change without the control trend: 2x plan * 2x season - 1.
+    self.assertAlmostEqual(cast(float, heavy_up.treatment_change), 3.0)
     self.assertIs(heavy_up.verified, True)
 
   @parameterized.named_parameters(
@@ -3017,6 +3020,188 @@ class DesignScheduleAndChanceTest(parameterized.TestCase):
     dup_df = pd.DataFrame([['1', 'a', 'b']], columns=['location', 'zip', 'zip'])
     with self.assertRaisesRegex(ValueError, 'duplicate'):
       report_data.index_targeting_map(dup_df)
+
+
+_EFFECT = report_text.Effect
+
+
+class CellReadoutsTest(parameterized.TestCase):
+  """Card 1 readouts: verdict, effect, efficiency and spend."""
+
+  def setUp(self):
+    super().setUp()
+    geos = report_test_utils.locations(10)
+    self.design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:2]}, target_budget=None
+    )
+    self.result = report_test_utils.make_analysis_result(self.design, icpd=0.5)
+
+  def test_window_coverage(self):
+    window = report_data.analysis_window(self.result)
+    self.assertEqual(
+        (window.complete, window.test_days, window.cooldown_periods),
+        (True, 30, 7),
+    )
+    early = report_data.analysis_window(
+        report_test_utils.make_analysis_result(self.design, observed_days=14)
+    )
+    self.assertEqual((early.complete, early.test_days), (False, 14))
+
+  @parameterized.parameters(
+      (dict(), report_data.Verdict.YES),
+      (dict(lift=100, half_width=400), report_data.Verdict.NO),
+      (dict(lift=-1_000, half_width=100), report_data.Verdict.NEEDS_REVIEW),
+      (dict(observed_days=14), report_data.Verdict.TOO_EARLY),
+  )
+  def test_verdict(self, kwargs, expected):
+    result = report_test_utils.make_analysis_result(self.design, **kwargs)
+    (readout,) = report_data.cell_readouts(result)
+    self.assertEqual(readout.verdict, expected)
+    early = expected == report_data.Verdict.TOO_EARLY
+    self.assertEqual(report_data.analysis_window(result).complete, not early)
+    if early:
+      self.assertIsNone(readout.split)
+
+  @parameterized.parameters(
+      ((1_000, 600, 1_400, 0.01), _EFFECT.LIFT, report_data.Verdict.YES),
+      ((-1_000, -1_100, -900, 0.01), _EFFECT.DECREASE,
+       report_data.Verdict.NEEDS_REVIEW),
+      # The point estimate lies outside its interval.
+      ((10, 20, 30, 0.01), _EFFECT.OUTSIDE_CI,
+       report_data.Verdict.NEEDS_REVIEW),
+      ((100, -300, 500, 0.4), _EFFECT.INCONCLUSIVE, report_data.Verdict.NO),
+      # The CI excludes zero but the p-value is not below alpha.
+      ((900, 100, 1_700, 0.2), _EFFECT.MIXED, report_data.Verdict.NO),
+      # One-sided test: an infinite upper bound.
+      ((1_000, 600, math.inf, 0.01), _EFFECT.LIFT, report_data.Verdict.YES),
+      # Within the 1e-6 relative tolerance of the bound.
+      ((1_000, 1_000.0005, 1_400, 0.01), _EFFECT.LIFT,
+       report_data.Verdict.YES),
+      # The point and a CI that excludes zero disagree on the sign.
+      ((10, -30, -20, 0.01), _EFFECT.OUTSIDE_CI,
+       report_data.Verdict.NEEDS_REVIEW),
+      ((0.0, 1e-7, 1.0, 0.01), _EFFECT.OUTSIDE_CI,
+       report_data.Verdict.NEEDS_REVIEW),
+      ((1e-8, -1.0, -1e-7, 0.01), _EFFECT.OUTSIDE_CI,
+       report_data.Verdict.NEEDS_REVIEW),
+  )
+  def test_effect(self, lift, effect, verdict):
+    point, low, high, p_value = lift
+    estimate = api.Estimate(point, low, high, 1.0, p_value)
+    result = dataclasses.replace(self.result, results={
+        cell: dataclasses.replace(metrics, lift=estimate)
+        for cell, metrics in self.result.results.items()
+    })
+    (readout,) = report_data.cell_readouts(result)
+    self.assertEqual((readout.effect, readout.verdict), (effect, verdict))
+    self.assertEqual(readout.significant, effect is _EFFECT.LIFT)
+
+  def _with(
+      self, result: api.AnalysisResult | None = None, **changes
+  ) -> api.AnalysisResult:
+    result = result or self.result
+    return dataclasses.replace(result, results={
+        cell: dataclasses.replace(metrics, **changes)
+        for cell, metrics in result.results.items()
+    })
+
+  def test_alpha_sources(self):
+    # p = 0.05 is significant at the default alpha of 0.1; at alpha 0.05 the
+    # exact boundary is not.
+    lift = api.Estimate(1_000, 600, 1_400, 1.0, 0.05)
+
+    def effect(result: api.AnalysisResult) -> report_text.Effect:
+      (readout,) = report_data.cell_readouts(self._with(result, lift=lift))
+      return readout.effect
+
+    self.assertIs(effect(self.result), _EFFECT.LIFT)
+    override = report_test_utils.make_analysis_result(self.design, alpha=0.05)
+    self.assertIs(effect(override), _EFFECT.MIXED)
+    design_config = self.design.design_config
+    assert design_config is not None
+    design = dataclasses.replace(
+        self.design,
+        design_config=dataclasses.replace(design_config, alpha=0.05),
+    )
+    result = report_test_utils.make_analysis_result(design)
+    unset = dataclasses.replace(
+        result,
+        analysis_config=dataclasses.replace(result.analysis_config, alpha=None),
+    )
+    self.assertIs(effect(unset), _EFFECT.MIXED)
+
+  def test_negative_icpd_and_non_finite_lift(self):
+    negative = self._with(icpd=api.Estimate(-0.5, -0.7, -0.3, 0.1, 0.01))
+    (readout,) = report_data.cell_readouts(negative)
+    self.assertTrue(readout.significant)
+    self.assertIsNone(readout.efficiency)
+    infinite = self._with(lift=api.Estimate(math.inf, 600, math.inf, 1, 0.01))
+    (readout,) = report_data.cell_readouts(infinite)
+    self.assertIsNotNone(readout.efficiency)
+    self.assertIsNone(readout.spend)
+
+  def test_efficiency(self):
+    (readout,) = report_data.cell_readouts(self.result)
+    assert readout.efficiency is not None
+    point, lower, upper = readout.efficiency
+    self.assertAlmostEqual(point, 2.0)
+    self.assertLess(lower, point)
+    self.assertGreater(upper, point)
+    self.assertEqual(readout.efficiency_value, point)
+    (roas,) = report_data.cell_readouts(self.result, response_is_value=True)
+    assert roas.efficiency is not None
+    self.assertAlmostEqual(roas.efficiency[0], 0.5)
+    assert readout.spend is not None
+    self.assertAlmostEqual(readout.spend, 2_000.0)
+    # A CI that reaches zero lift gives an unbounded iCPA.
+    weak = report_test_utils.make_analysis_result(
+        self.design, lift=100, half_width=400, icpd=0.5
+    )
+    (weak_readout,) = report_data.cell_readouts(weak)
+    assert weak_readout.efficiency is not None
+    self.assertTrue(math.isinf(weak_readout.efficiency[2]))
+    self.assertIsNone(weak_readout.efficiency_value)
+
+  @parameterized.parameters(
+      (0.5, 0.3, 0.7, True),
+      (0.5, 0.7, 0.3, True),  # Flipped by a spend cut, not across zero.
+      (5.0, 0.3, 0.7, False),
+      (-1120.55, 1932.77, -3667.16, False),
+      (0.0, -0.1, 0.1, False),
+      (math.nan, 0.3, 0.7, False),
+      (0.5, 0.3, math.inf, True),  # One-sided test.
+      (0.5, -math.inf, 0.7, True),
+      (math.inf, 0.3, math.inf, False),
+      (0.5, math.nan, 0.7, False),
+      # A float32 point one ULP past its bound is still inside.
+      (0.7 * (1 + 1e-7), 0.3, 0.7, True),
+  )
+  def test_icpd_usable(self, point, low, high, usable):
+    icpd = api.Estimate(point, low, high, 1.0, 0.5)
+    self.assertEqual(report_data.icpd_usable(icpd), usable)
+
+  def test_one_sided_efficiency(self):
+    icpd = api.Estimate(0.5, 0.3, math.inf, 0.1, 0.01)
+    one_sided = dataclasses.replace(self.result, results={
+        cell: dataclasses.replace(metrics, icpd=icpd)
+        for cell, metrics in self.result.results.items()
+    })
+    (readout,) = report_data.cell_readouts(one_sided)
+    # iCPA = 1 / iCPD: an unbounded iCPD gives an iCPA bound of zero.
+    self.assertEqual(readout.efficiency, (2.0, 0.0, 1 / 0.3))
+    assert readout.spend is not None
+    self.assertAlmostEqual(readout.spend, 2_000.0)
+
+  def test_unusable_icpd(self):
+    no_spend = report_test_utils.make_analysis_result(self.design, icpd=None)
+    degenerate = report_test_utils.with_degenerate_icpd(self.result)
+    zero = report_test_utils.make_analysis_result(
+        self.design, lift=0.0, icpd=0.0
+    )
+    for result in (no_spend, degenerate, zero):
+      (readout,) = report_data.cell_readouts(result)
+      self.assertIsNone(readout.efficiency)
+      self.assertIsNone(readout.spend)
 
 
 class CumulativeSummaryTest(parameterized.TestCase):

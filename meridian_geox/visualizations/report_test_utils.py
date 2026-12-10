@@ -664,3 +664,12 @@ def make_quality_design(*, auto_exclude: bool = True) -> api.Design:
       ),
       geo_stratum_labels=jnp.arange(n_kept) % 4,
   )
+
+
+def with_degenerate_icpd(result: api.AnalysisResult) -> api.AnalysisResult:
+  """Copy of a result whose iCPD is degenerate (spend barely changed)."""
+  icpd = api.Estimate(-1120.55, 1932.77, -3667.16, 1000.0, 0.5)
+  return dataclasses.replace(result, results={
+      cell: dataclasses.replace(metrics, icpd=icpd)
+      for cell, metrics in result.results.items()
+  })
