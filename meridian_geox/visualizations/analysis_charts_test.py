@@ -17,6 +17,7 @@
 import dataclasses
 import datetime
 import json
+import math
 from typing import Any, cast
 
 from absl.testing import absltest
@@ -27,6 +28,7 @@ from meridian_geox.visualizations import analysis_charts
 from meridian_geox.visualizations import charts
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+from meridian_geox.visualizations import report_text
 import numpy as np
 import pandas as pd
 
@@ -39,6 +41,12 @@ def _spec(chart: alt.TopLevelMixin) -> dict[str, Any]:
   return json.loads(
       charts.to_json(chart), parse_constant=_reject_non_finite
   )
+
+
+def _require_spec(chart: alt.TopLevelMixin | None) -> dict[str, Any]:
+  """Spec of `chart` (None fails the test)."""
+  assert chart is not None
+  return _spec(chart)
 
 
 def _data_values(
@@ -121,13 +129,8 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.metrics = self.result.results['cell_1']
     self.window = report_data.analysis_window(self.result)
 
-  def _require_spec(self, chart: alt.TopLevelMixin | None) -> dict[str, Any]:
-    self.assertIsNotNone(chart)
-    assert chart is not None
-    return _spec(chart)
-
   def test_observed_counterfactual_with_cooldown(self):
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.observed_counterfactual_chart(
             self.metrics, self.window, group_label='Treatment 1'
         )
@@ -175,7 +178,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         self.design, observed_days=30
     )
     window = report_data.analysis_window(no_cd)
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.observed_counterfactual_chart(
             no_cd.results['cell_1'], window, response_is_value=True
         )
@@ -200,7 +203,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         [cf['observed'], cf['counterfactual'], cf['lower_bound'].dropna()]
     )
     cf_high = float(cf_finite.max())
-    cf_spec = self._require_spec(
+    cf_spec = _require_spec(
         analysis_charts.observed_counterfactual_chart(metrics, self.window)
     )
     cf_band_rows = _data_values(cf_spec, _find_layer(cf_spec, 'area'))
@@ -209,7 +212,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertTrue(all(row['upper_label'] == '∞' for row in cf_band_rows))
 
     pw_low = float(pw['difference'].min())
-    pw_spec = self._require_spec(
+    pw_spec = _require_spec(
         analysis_charts.pointwise_chart(metrics, self.window)
     )
     pw_band_rows = _data_values(pw_spec, _find_layer(pw_spec, 'area'))
@@ -225,7 +228,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     pw_unbounded.loc[pw_unbounded['upper_bound'].notna(), 'upper_bound'] = (
         np.inf
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.pointwise_chart(
             dataclasses.replace(
                 self.metrics, pointwise_difference=pw_unbounded
@@ -245,7 +248,7 @@ class AnalysisChartsTest(parameterized.TestCase):
   def test_pointwise_chart_axis_labels_and_layers(
       self, experiment_type: api.ExperimentType, expected_y_title: str
   ):
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.pointwise_chart(
             self.metrics, self.window, experiment_type=experiment_type
         )
@@ -289,7 +292,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         design, observed_days=observed_days
     )
     window = report_data.analysis_window(result)
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.pointwise_chart(result.results['cell_1'], window)
     )
     self.assertEqual(_phase_spans(spec), expected_spans)
@@ -306,7 +309,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         weekly_design
     )
     weekly_window = report_data.analysis_window(weekly_result)
-    pw_spec = self._require_spec(
+    pw_spec = _require_spec(
         analysis_charts.pointwise_chart(
             weekly_result.results['cell_1'], weekly_window
         )
@@ -316,7 +319,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         [t['title'] for t in tooltips if 'title' in t], ['Weekly gap']
     )
     spend = report_data.spend_by_group(weekly_result, weekly_data, 'cell_1')
-    spend_spec = self._require_spec(
+    spend_spec = _require_spec(
         analysis_charts.spend_pacing_chart(spend, weekly_window, 'Treatment')
     )
     self.assertEqual(
@@ -331,7 +334,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     window = report_data.analysis_window(multi_result)
     spend = report_data.spend_by_group(multi_result, multi_data, 'cell_1')
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.spend_pacing_chart(
             spend, window, 'Treatment 1', planned_change=-1.0
         )
@@ -371,7 +374,7 @@ class AnalysisChartsTest(parameterized.TestCase):
       expected_label: str,
   ):
     spend = report_data.spend_by_group(self.result, self.data, 'cell_1')
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.spend_pacing_chart(
             spend, self.window, 'Treatment', planned_change=planned_change
         )
@@ -384,7 +387,7 @@ class AnalysisChartsTest(parameterized.TestCase):
 
   def test_spend_pacing_without_plan(self):
     spend = report_data.spend_by_group(self.result, self.data, 'cell_1')
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.spend_pacing_chart(spend, self.window, 'Treatment')
     )
     self.assertEmpty(_layers(spec, 'rule', has_encoding='y'))
@@ -425,7 +428,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         api.SPEND,
     ] = 0.0
     partial = report_data.spend_by_group(self.result, partial_data, 'cell_1')
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.spend_pacing_chart(partial, self.window, 'Treatment')
     )
     line_layer = _find_layer(spec, 'line')
@@ -460,7 +463,7 @@ class AnalysisChartsTest(parameterized.TestCase):
           'spend': 100.0,
           'index': 100.0,
       })
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.spend_pacing_chart(
             pd.DataFrame(gap_rows), gap_window, 'Treatment'
         )
@@ -471,7 +474,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertEqual(min(r['date'] for r in pre_plotted), '2020-03-03T00:00:00')
 
   def test_milestone_pills_stagger_on_compressed_horizon(self):
-    standard_spec = self._require_spec(
+    standard_spec = _require_spec(
         analysis_charts.observed_counterfactual_chart(
             self.metrics, self.window
         )
@@ -496,7 +499,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     compressed_window = report_data.AnalysisWindow(
         start=test_start, end=test_dates[-1], planned_days=14
     )
-    compressed_spec = self._require_spec(
+    compressed_spec = _require_spec(
         analysis_charts.observed_counterfactual_chart(
             dataclasses.replace(
                 self.metrics, counterfactual_conversions=compressed_cf
@@ -530,7 +533,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     positive = report_test_utils.make_analysis_result(
         self.design, observed_days=37, lift=3_700.0
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             positive.results['cell_1'], report_data.analysis_window(positive)
         )
@@ -561,7 +564,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         experiment_duration=datetime.timedelta(days=28),
     )
     result = report_test_utils.make_analysis_result(design, observed_days=42)
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             result.results['cell_1'], report_data.analysis_window(result)
         )
@@ -573,7 +576,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     negative = report_test_utils.make_analysis_result(
         self.design, observed_days=30, lift=-2_000.0, half_width=400.0
     )
-    neg_spec = self._require_spec(
+    neg_spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             negative.results['cell_1'], report_data.analysis_window(negative)
         )
@@ -583,7 +586,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertEqual(neg_rule['mark']['color'], charts.GREY_700)
 
     # Positive point estimates whose CI lower bound dips below zero also show 0.
-    dip_spec = self._require_spec(
+    dip_spec = _require_spec(
         analysis_charts.cumulative_lift_chart(self.metrics, self.window)
     )
     dip_rule = _find_layer(dip_spec, 'rule', has_encoding='y')
@@ -593,7 +596,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     no_cd = report_test_utils.make_analysis_result(
         self.design, observed_days=30
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             no_cd.results['cell_1'],
             report_data.analysis_window(no_cd),
@@ -616,7 +619,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     interim = report_test_utils.make_analysis_result(
         self.design, observed_days=1
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             interim.results['cell_1'], report_data.analysis_window(interim)
         )
@@ -635,7 +638,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         cum,
         cum.iloc[:3].set_axis(cum.index[-3:] + pd.Timedelta(days=30)),
     ]).iloc[::-1]
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             dataclasses.replace(self.metrics, cumulative_lift=padded),
             self.window,
@@ -653,7 +656,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     cum = self.metrics.cumulative_lift.copy()
     cum['upper_bound'] = np.inf
     metrics = dataclasses.replace(self.metrics, cumulative_lift=cum)
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(metrics, self.window)
     )
     band_rows = _data_values(spec, _find_layer(spec, 'area'))
@@ -667,7 +670,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     neg_metrics = neg.results['cell_1']
     neg_cum = neg_metrics.cumulative_lift.copy()
     neg_cum['upper_bound'] = np.inf
-    neg_spec = self._require_spec(
+    neg_spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             dataclasses.replace(neg_metrics, cumulative_lift=neg_cum),
             report_data.analysis_window(neg),
@@ -679,7 +682,7 @@ class AnalysisChartsTest(parameterized.TestCase):
   def test_cumulative_lift_without_ci_still_plots_line(self):
     cum = self.metrics.cumulative_lift.copy()
     cum[['lower_bound', 'upper_bound']] = np.nan
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_lift_chart(
             dataclasses.replace(self.metrics, cumulative_lift=cum), self.window
         )
@@ -709,7 +712,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     result = report_test_utils.make_analysis_result(
         self.design, observed_days=37, lift=3_700.0, icpd=2.773
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             result.results['cell_1'],
             report_data.analysis_window(result),
@@ -751,7 +754,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     result = report_test_utils.make_analysis_result(
         self.design, observed_days=30, icpd=0.0012
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             result.results['cell_1'],
             report_data.analysis_window(result),
@@ -769,7 +772,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     result = report_test_utils.make_analysis_result(
         self.design, observed_days=30, lift=3_000.0, icpd=2.0
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             result.results['cell_1'],
             report_data.analysis_window(result),
@@ -793,7 +796,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     window = report_data.analysis_window(result)
     metrics = result.results['cell_1']
 
-    no_target = self._require_spec(
+    no_target = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             metrics, window, response_is_value=True, currency_symbol='$'
         )
@@ -814,7 +817,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         ['Cumulative iROAS'],
     )
 
-    with_target = self._require_spec(
+    with_target = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             metrics,
             window,
@@ -830,7 +833,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         [{'y': 4.0, 'label': 'Target iROAS = 4.000'}],
     )
 
-    no_currency = self._require_spec(
+    no_currency = _require_spec(
         analysis_charts.cumulative_icpd_chart(metrics, window)
     )
     self.assertEqual(
@@ -849,7 +852,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     icpd_df.iloc[:3] = np.nan  # Zero ramp-up spend.
     icpd_df.iloc[10, icpd_df.columns.get_loc('icpd')] = np.inf
     icpd_df.iloc[3:, icpd_df.columns.get_loc('lower_bound')] = -np.inf
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             dataclasses.replace(metrics, cumulative_icpd=icpd_df), window
         )
@@ -866,7 +869,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     # One-sided upper_bound=+inf must extend past a target line above the data.
     pos_inf_df = metrics.cumulative_icpd.copy()
     pos_inf_df['upper_bound'] = np.inf
-    target_spec = self._require_spec(
+    target_spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             dataclasses.replace(metrics, cumulative_icpd=pos_inf_df),
             window,
@@ -881,7 +884,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     result = report_test_utils.make_analysis_result(
         self.design, observed_days=30, icpd=-0.5
     )
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             result.results['cell_1'],
             report_data.analysis_window(result),
@@ -901,7 +904,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         self.design, observed_days=1, icpd=0.0004
     )
     window = report_data.analysis_window(interim)
-    spec = self._require_spec(
+    spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             interim.results['cell_1'],
             window,
@@ -918,7 +921,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     self.assertLen(_layers(spec, 'bar', has_encoding='y2'), 1)
 
-    no_target_spec = self._require_spec(
+    no_target_spec = _require_spec(
         analysis_charts.cumulative_icpd_chart(
             interim.results['cell_1'], window, currency_symbol='$'
         )
@@ -984,6 +987,263 @@ class AnalysisChartsTest(parameterized.TestCase):
       analysis_charts.cumulative_icpd_chart(
           self.metrics, self.window, target_cpic=bad_target
       )
+
+
+class EffectTotalsChartTest(absltest.TestCase):
+
+  def _result(self, types=None, lift=None):
+    geos = report_test_utils.locations(8)
+    design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:2]}, types, target_budget=None
+    )
+    result = report_test_utils.make_analysis_result(design)
+    if lift is None:
+      return result
+    return dataclasses.replace(result, results={
+        cell: dataclasses.replace(metrics, lift=lift)
+        for cell, metrics in result.results.items()
+    })
+
+  def _spec(self, result=None, **kwargs):
+    return _require_spec(analysis_charts.effect_totals_chart(
+        result or self._result(), 'cell_1', **kwargs
+    ))
+
+  def _rows(self, spec, panel, layer=0):
+    """Data rows of one layer of the left (0) or right (1) panel."""
+    node = spec['hconcat'][panel]
+    if 'data' in node['layer'][layer]:
+      node = node['layer'][layer]
+    return _data_values(spec, node)
+
+  def test_effect_totals(self):
+    spec = self._spec()
+    left, right = spec['hconcat']
+    self.assertEqual(left['layer'][0]['mark']['type'], 'bar')
+    self.assertEqual(
+        (left['title']['text'], right['title']['text']),
+        ('Counterfactual vs. observed',
+         'Incremental = observed − counterfactual'),
+    )
+    self.assertEqual(right['title']['anchor'], 'start')
+    # Axis titles keep the shared chart weight.
+    for panel in (left, right):
+      self.assertNotIn(
+          'titleFontWeight', panel['layer'][0]['encoding']['x']['axis']
+      )
+
+  def test_go_dark_effect_is_counterfactual_minus_observed(self):
+    spec = self._spec(self._result({'cell_1': api.ExperimentType.GO_DARK}))
+    self.assertEqual(
+        spec['hconcat'][1]['title']['text'],
+        'Incremental = counterfactual − observed',
+    )
+
+  def test_windowed_totals_and_panel_sizes(self):
+    result = self._result()
+    spec = self._spec(result)
+    window = report_data.analysis_window(result)
+    totals = report_data.window_totals(result.results['cell_1'], window)
+    assert totals is not None
+    self.assertEqual(
+        [(r['row'], r['total'], r['total_label'])
+         for r in self._rows(spec, 0)],
+        [('Counterfactual', totals.counterfactual,
+          report_text.short_money(totals.counterfactual)),
+         ('Observed', totals.observed,
+          report_text.short_money(totals.observed))],
+    )
+    self.assertEqual(
+        spec['hconcat'][0]['layer'][0]['encoding']['x']['title'],
+        f'Conversions in treatment geos, {window.observed_days} days',
+    )
+    lift = result.results['cell_1'].lift
+    (row,) = self._rows(spec, 1)
+    self.assertEqual(
+        (row['row'], row['point'], row['lower'], row['upper'],
+         row['lower_cap'], row['upper_cap'], row['label_x']),
+        ('Incremental', lift.point_estimate, lift.lower_bound,
+         lift.upper_bound, lift.lower_bound, lift.upper_bound,
+         lift.upper_bound),
+    )
+    left, right = spec['hconcat']
+    self.assertEqual((left['height'], right['height']), (52, 52))
+    self.assertEqual(
+        (left['width'], right['width']),
+        (charts.DEFAULT_WIDTH // 2, charts.DEFAULT_WIDTH // 2),
+    )
+
+  def test_weekly_axis_title(self):
+    geos = report_test_utils.locations(8)
+    design = report_test_utils.make_design(
+        geos, {'cell_1': geos[:2]}, target_budget=None,
+        time_granularity=api.TimeGranularity.WEEKLY,
+    )
+    result, _ = report_test_utils.make_analysis_inputs(design)
+    window = report_data.analysis_window(result)
+    spec = self._spec(result)
+    self.assertEqual(
+        spec['hconcat'][0]['layer'][0]['encoding']['x']['title'],
+        'Conversions in treatment geos,'
+        f' {report_text.duration_label(window.observed_days, True)}',
+    )
+
+  def test_tooltip_on_every_layer(self):
+    spec = self._spec()
+    # Bar, whisker, both caps and label (not the zero rule).
+    for layer in spec['hconcat'][1]['layer'][:5]:
+      self.assertEqual(
+          [t['field'] for t in layer['encoding']['tooltip']],
+          ['point_tip', 'lower_tip', 'upper_tip'],
+      )
+
+  def test_one_sided_bounds_are_clamped_without_cap(self):
+    spec = self._spec(self._result(
+        lift=api.Estimate(1_000, 600, math.inf, 1.0, 0.01)
+    ))
+    (row,) = self._rows(spec, 1)
+    self.assertTrue(math.isfinite(row['upper']))
+    self.assertGreater(row['upper'], 1_000)
+    # The unbounded side keeps its whisker but gets no end cap.
+    self.assertEqual((row['lower_cap'], row['upper_cap']), (600, None))
+    self.assertEqual((row['lower_tip'], row['upper_tip']), ('600', '∞'))
+    self.assertEqual(row['label_x'], 1_000)  # The finite point estimate.
+    with self.assertRaises(ValueError):
+      analysis_charts.effect_totals_chart(self._result(), 'cell_9')
+
+  def test_unbounded_both_sides_pads_one_unit(self):
+    (row,) = self._rows(self._spec(self._result(
+        lift=api.Estimate(0.0, -math.inf, math.inf, 1.0, 0.5)
+    )), 1)
+    self.assertEqual(
+        (row['lower'], row['upper'], row['lower_cap'], row['upper_cap']),
+        (-1.0, 1.0, None, None),
+    )
+
+  def test_invalid_ci_drops_whisker_and_caps(self):
+    for lower, upper in (
+        (math.nan, 1_400.0),
+        (600.0, math.nan),
+        (math.inf, math.inf),
+        (-math.inf, -math.inf),
+        (1_400.0, 600.0),
+    ):
+      with self.subTest(lower=lower, upper=upper):
+        (row,) = self._rows(self._spec(self._result(
+            lift=api.Estimate(1_000, lower, upper, 1.0, 0.01)
+        )), 1)
+        self.assertEqual(
+            (row['lower'], row['upper'], row['lower_cap'], row['upper_cap']),
+            (None, None, None, None),
+        )
+        # The label stays at the point, not at an undrawn bound.
+        self.assertEqual(row['label_x'], 1_000)
+        self.assertEqual(
+            (row['lower_tip'], row['upper_tip']),
+            (report_text.format_money(lower, ''),
+             report_text.format_money(upper, '')),
+        )
+
+  def test_totals_tooltip_on_bars_and_labels(self):
+    spec = self._spec()
+    # Bars and their labels.
+    for layer in spec['hconcat'][0]['layer']:
+      self.assertEqual(
+          [t['field'] for t in layer['encoding']['tooltip']],
+          ['row', 'total_tip'],
+      )
+    self.assertNotIn('series', self._rows(spec, 0)[0])
+
+  def test_cell_missing_from_design(self):
+    result = self._result()
+    metrics = result.results['cell_1']
+    extra = dataclasses.replace(
+        result, results={**result.results, 'cell_9': metrics}
+    )
+    with self.assertRaises(ValueError):
+      analysis_charts.effect_totals_chart(extra, 'cell_9')
+
+  def test_count_labels_use_report_text(self):
+    spec = self._spec(self._result(
+        lift=api.Estimate(2.5e9, 1e9, 4e9, 1.0, 0.01)
+    ))
+    (row,) = self._rows(spec, 1)
+    self.assertEqual((row['point_label'], row['point_tip']),
+                     ('2.5B', '2,500,000,000'))
+    self.assertNotIn('calculate', json.dumps(spec))
+
+  def test_value_mode(self):
+    spec = self._spec(response_is_value=True, currency_symbol='$')
+    left, right = spec['hconcat']
+    self.assertStartsWith(
+        left['layer'][0]['encoding']['x']['title'],
+        'Conversion value in treatment geos',
+    )
+    self.assertEqual(
+        right['layer'][0]['encoding']['x']['title'],
+        'Incremental conversion value (90% CI)',
+    )
+    total = self._rows(spec, 0)[0]
+    self.assertStartsWith(total['total_label'], '$')
+    self.assertStartsWith(total['total_tip'], '$')
+    (effect,) = self._rows(spec, 1)
+    self.assertEqual(
+        (effect['point_label'], effect['point_tip'], effect['lower_tip'],
+         effect['upper_tip']),
+        ('$1.0k', '$1,000', '$600', '$1,400'),
+    )
+    # The currency symbol only applies in value mode.
+    (count,) = self._rows(self._spec(currency_symbol='$'), 1)
+    self.assertEqual(count['point_label'], '1.0k')
+
+  def test_negative_euro_values(self):
+    spec = self._spec(
+        self._result(lift=api.Estimate(-1_500, -2_000, -1_000, 1.0, 0.01)),
+        response_is_value=True, currency_symbol='€',
+    )
+    (effect,) = self._rows(spec, 1)
+    self.assertEqual(
+        (effect['point_label'], effect['point_tip'], effect['lower_tip']),
+        ('-€1.5k', '-€1,500', '-€2,000'),
+    )
+
+  def test_missing_and_outside_values(self):
+    nan, inf = math.nan, math.inf
+    # A NaN bound: 'n/a' tooltip, no NaN in the JSON and no whisker.
+    spec = self._spec(self._result(
+        lift=api.Estimate(1_000, nan, 1_400, 1.0, 0.01)
+    ))
+    self.assertNotIn('NaN', json.dumps(spec))
+    (row,) = self._rows(spec, 1)
+    self.assertEqual(
+        (row['lower'], row['lower_cap'], row['lower_tip'], row['upper']),
+        (None, None, 'n/a', None),
+    )
+    # The point above its (finite) interval: the label sits at the point.
+    (row,) = self._rows(self._spec(self._result(
+        lift=api.Estimate(3_000, 100, 1_700, 1.0, 0.01)
+    )), 1)
+    self.assertEqual((row['point'], row['label_x']), (3_000, 3_000))
+    # An infinite point: no bar, a '∞' label at zero.
+    (row,) = self._rows(self._spec(self._result(
+        lift=api.Estimate(inf, 600, inf, 1.0, 0.01)
+    )), 1)
+    self.assertEqual(
+        (row['point'], row['label_x'], row['point_label'], row['point_tip']),
+        (None, 0.0, '∞', '∞'),
+    )
+
+  def test_no_window_totals(self):
+    result = self._result()
+    empty = dataclasses.replace(result, results={
+        cell: dataclasses.replace(
+            metrics, counterfactual_conversions=(
+                metrics.counterfactual_conversions.iloc[:0]
+            )
+        )
+        for cell, metrics in result.results.items()
+    })
+    self.assertIsNone(analysis_charts.effect_totals_chart(empty, 'cell_1'))
 
 
 if __name__ == '__main__':

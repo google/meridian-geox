@@ -15,6 +15,7 @@
 """Altair charts for the GeoX analysis report."""
 
 from collections.abc import Sequence
+import math
 
 import altair as alt
 from meridian_geox import api
@@ -774,3 +775,186 @@ def cumulative_icpd_chart(
       digits=digits,
       target=target,
   )
+
+
+def effect_totals_chart(
+    result: api.AnalysisResult,
+    cell: str,
+    *,
+    response_is_value: bool = False,
+    currency_symbol: str = '',
+) -> alt.HConcatChart | None:
+  """Plots counterfactual vs. observed totals next to the incremental effect.
+
+  Left: total conversions in the cell's treatment geos over the analysis
+  window, as expected without the change (counterfactual) and as observed.
+  Right: the incremental effect with its confidence interval (counterfactual
+  minus observed for go-dark cells). Unbounded CI sides are drawn to the edge
+  of the axis, without an end cap. The right panel shows the reported lift
+  estimate, which can differ from the left panel's difference when days with
+  missing values are left out of the totals.
+
+  Args:
+    result: The analysis result.
+    cell: The cell to plot.
+    response_is_value: Whether conversions are monetary value.
+    currency_symbol: Prefix of the values in value mode.
+
+  Returns:
+    The two-panel chart, or None when the cell has no finite window totals.
+
+  Raises:
+    ValueError: If `result` or its design has no cell named `cell`.
+  """
+  cell_types = report_data.experiment_types(result.analysis_config.design)
+  if cell not in result.results or cell not in cell_types:
+    raise ValueError(f'effect_totals_chart(): no cell {cell!r} in result.')
+  text = report_text.AnalysisText(response_is_value, currency_symbol)
+  symbol = currency_symbol if response_is_value else ''
+  window = report_data.analysis_window(result)
+  level = report_data.confidence_level(result)
+  metrics = result.results[cell]
+  window_total = report_data.window_totals(metrics, window)
+  if window_total is None:
+    return None
+  go_dark = cell_types[cell] == api.ExperimentType.GO_DARK
+  # Pre-formatted labels, as in AnalysisText.count(): 'B' for billions and
+  # the sign before the currency symbol.
+  total_frame = pd.DataFrame([
+      {
+          'row': series,
+          'total': total,
+          'total_label': report_text.short_money(total, symbol),
+          'total_tip': report_text.format_money(total, symbol),
+      }
+      for series, total in (
+          ('Counterfactual', window_total.counterfactual),
+          ('Observed', window_total.observed),
+      )
+  ])
+  height = 26 * len(total_frame)
+  kpi = text.kpi[0].upper() + text.kpi[1:]
+  duration = report_text.duration_label(
+      window.observed_days, is_weekly=window.is_weekly
+  )
+  # The tooltip is on both layers, so hovering a label or a zero bar shows it.
+  bars = alt.Chart(total_frame).encode(
+      y=alt.Y('row:N', title=None, sort=None),
+      x=alt.X(
+          'total:Q',
+          title=f'{kpi} in treatment geos, {duration}',
+          axis=alt.Axis(format='~s'),
+      ),
+      tooltip=[
+          alt.Tooltip('row:N', title='Series'),
+          alt.Tooltip('total_tip:N', title='Total'),
+      ],
+  )
+  left = alt.layer(
+      bars.mark_bar(cornerRadiusEnd=3).encode(
+          color=alt.Color(
+              'row:N',
+              legend=None,
+              scale=alt.Scale(
+                  domain=['Counterfactual', 'Observed'],
+                  range=[charts.GREEN, charts.OBSERVED_COLOR],
+              ),
+          ),
+      ),
+      bars.mark_text(align='left', dx=4, fontSize=10).encode(
+          text='total_label:N'
+      ),
+  ).properties(
+      title=charts.title_params('Counterfactual vs. observed'),
+      width=charts.DEFAULT_WIDTH // 2,
+      height=height,
+  )
+  lift = metrics.lift
+  point, lower, upper = (
+      float(lift.point_estimate), float(lift.lower_bound),
+      float(lift.upper_bound),
+  )
+  row: dict[str, str | float | None] = {
+      'row': 'Incremental',
+      'point_label': report_text.short_money(point, symbol),
+      'point_tip': report_text.format_money(point, symbol),
+      'lower_tip': report_text.format_money(lower, symbol),
+      'upper_tip': report_text.format_money(upper, symbol),
+  }
+  # As in _ci_band_frame(): no whisker or caps for a NaN bound, a degenerate
+  # one (lower = +inf or upper = -inf) or inverted bounds; the tooltip keeps
+  # the reported values.
+  has_ci = (
+      not (math.isnan(lower) or math.isnan(upper))
+      and lower != math.inf
+      and upper != -math.inf
+      and lower <= upper
+  )
+  # The label sits right of the interval, or of the point when it is outside
+  # (OUTSIDE_CI), the upper bound is unbounded or there is no interval; at
+  # zero ('n/a', '∞') when the point is not finite.
+  label_x = 0.0
+  if math.isfinite(point):
+    label_x = (
+        max(point, upper) if has_ci and math.isfinite(upper) else point
+    )
+  # Draw unbounded CI sides to the edge of the axis; the point stays put. An
+  # interval that is not drawn does not stretch the axis.
+  shown_bounds = (lower, upper) if has_ci else ()
+  finite = [v for v in (point, *shown_bounds) if math.isfinite(v)] + [0.0]
+  low, high = min(finite), max(finite)
+  span = high - low
+  # As in _ci_band_frame(): one unit of padding when nothing sets the scale.
+  pad = span * _INFINITE_CI_PAD_FRACTION if span > 0 else 1.0
+
+  def shown(value: float) -> float | None:
+    # No NaN or infinite values in the JSON: missing marks are not drawn.
+    return float(value) if math.isfinite(value) else None
+
+  def clamped(value: float) -> float:
+    return min(max(value, low - pad), high + pad)
+
+  row.update(
+      point=shown(point),
+      lower=clamped(lower) if has_ci else None,
+      upper=clamped(upper) if has_ci else None,
+      # End caps only on finite bounds: an unbounded side stays open.
+      lower_cap=shown(lower) if has_ci else None,
+      upper_cap=shown(upper) if has_ci else None,
+      label_x=label_x,
+  )
+  base = alt.Chart(pd.DataFrame([row])).encode(
+      y=alt.Y('row:N', title=None, sort=None),
+      tooltip=[
+          alt.Tooltip('point_tip:N', title='Incremental'),
+          alt.Tooltip('lower_tip:N', title='Lower bound'),
+          alt.Tooltip('upper_tip:N', title='Upper bound'),
+      ],
+  )
+  tick = base.mark_tick(color=charts.GREY_900, thickness=1.5, size=14)
+  right = alt.layer(
+      base.mark_bar(color=charts.ORANGE, opacity=0.9, height=14).encode(
+          x=alt.X(
+              'point:Q', title=f'Incremental {text.kpi} ({level:.0%} CI)',
+              axis=alt.Axis(format='~s'),
+          ),
+      ),
+      base.mark_rule(color=charts.GREY_900, strokeWidth=2).encode(
+          x='lower:Q', x2='upper:Q'
+      ),
+      tick.encode(x='lower_cap:Q'),
+      tick.encode(x='upper_cap:Q'),
+      base.mark_text(align='left', dx=6, dy=-10, fontSize=10).encode(
+          x='label_x:Q', text='point_label:N'
+      ),
+      charts.rule(pd.DataFrame({'x': [0.0]}), charts.GREY_700, x='x:Q'),
+  ).properties(
+      title=charts.title_params(
+          'Incremental = '
+          + ('counterfactual − observed' if go_dark
+             else 'observed − counterfactual')
+      ),
+      width=charts.DEFAULT_WIDTH // 2,
+      height=height,
+  )
+  return alt.hconcat(left, right, spacing=40)
