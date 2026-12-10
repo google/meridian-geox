@@ -2624,6 +2624,7 @@ def tradeoff_guide(
     cpic_view: bool,
     mde_zone: bool,
     cpic_zone: bool,
+    cpic_partial: bool = False,
 ) -> str:
   """Reading guide of the tradeoff chart.
 
@@ -2633,6 +2634,8 @@ def tradeoff_guide(
     cpic_view: Whether the chart can show the max detectable iCPA.
     mde_zone: Whether the MDE view shades an ideal zone.
     cpic_zone: Whether the iCPA view shades an ideal zone.
+    cpic_partial: Whether the iCPA view leaves out candidates without a max
+      detectable iCPA.
 
   Returns:
     The guide.
@@ -2651,6 +2654,11 @@ def tradeoff_guide(
       f" {y_axis}. Bubble size and label: treatment geos' share of pretest"
       ' conversions. Colour: pretest fit (R², darker is better).'
   )
+  if cpic_view and cpic_partial:
+    guide += (
+        ' Candidates without a max detectable iCPA are left out of the'
+        f' "{TRADEOFF_VIEW_LABELS[1]}" view.'
+    )
   zoned = [
       name
       for name, shown in (

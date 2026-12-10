@@ -26,6 +26,7 @@ from typing import Any, cast
 
 import jax.numpy as jnp
 from meridian_geox import api
+from meridian_geox.visualizations import charts
 import numpy as np
 import pandas as pd
 
@@ -47,6 +48,34 @@ USER_EXCLUDED_GEO = '200753'
 GAP_WEEK_START = pd.Timestamp('2020-01-06')
 SPIKE_DATE = pd.Timestamp('2020-02-05')
 USER_EXCLUDED_DATE = pd.Timestamp('2020-02-20')
+
+
+def reject_non_finite(token: str) -> Any:
+  """`parse_constant` hook for `json.loads` that fails on NaN or infinity."""
+  raise ValueError(f'Non-finite value in chart JSON: {token!r}.')
+
+
+def finite_spec(
+    chart: Any, framing: charts.Framing | None = None
+) -> dict[str, Any]:
+  """Returns the chart's Vega-Lite spec, failing on NaN or infinite values."""
+  return json.loads(
+      charts.to_json(chart, framing), parse_constant=reject_non_finite
+  )
+
+
+def spec_rows(spec: Mapping[str, Any], field: str) -> list[dict[str, Any]]:
+  """Returns the rows of the spec's inline dataset whose rows have `field`."""
+  return next(
+      rows
+      for rows in spec['datasets'].values()
+      if rows and isinstance(rows[0], dict) and field in rows[0]
+  )
+
+
+def spec_layer(spec: Mapping[str, Any], mark: str) -> dict[str, Any]:
+  """Returns the first layer of the spec with the given mark type."""
+  return next(layer for layer in spec['layer'] if layer['mark']['type'] == mark)
 
 
 def locations(n_geos: int) -> list[str]:

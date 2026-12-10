@@ -2424,6 +2424,28 @@ class ComparisonCopyTest(parameterized.TestCase):
     else:
       self.assertIn(zone_text, guide)
     self.assertEndsWith(guide, 'click a bubble to inspect it.')
+    self.assertNotIn('left out', guide)
+
+  @parameterized.named_parameters(
+      ('with_the_icpa_view', True, True),
+      ('without_the_icpa_view', False, False),
+  )
+  def test_tradeoff_guide_notes_candidates_left_out(
+      self, cpic_view, expect_note
+  ):
+    guide = report_text.tradeoff_guide(
+        'Campaign spend',
+        'Holdback: new campaign spend.',
+        cpic_view=cpic_view,
+        mde_zone=False,
+        cpic_zone=False,
+        cpic_partial=True,
+    )
+    note = (
+        'Candidates without a max detectable iCPA are left out of the'
+        f' "{report_text.TRADEOFF_VIEW_LABELS[1]}" view.'
+    )
+    self.assertEqual(note in guide, expect_note)
 
   @parameterized.named_parameters(
       ('without_spend', False, 'Do the biggest geos split sensibly?'),

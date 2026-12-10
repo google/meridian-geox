@@ -33,20 +33,10 @@ import numpy as np
 import pandas as pd
 
 
-def _reject_non_finite(token: str) -> Any:
-  raise ValueError(f'Non-finite JSON constant in chart spec: {token!r}.')
-
-
-def _spec(chart: alt.TopLevelMixin) -> dict[str, Any]:
-  return json.loads(
-      charts.to_json(chart), parse_constant=_reject_non_finite
-  )
-
-
 def _require_spec(chart: alt.TopLevelMixin | None) -> dict[str, Any]:
   """Spec of `chart` (None fails the test)."""
   assert chart is not None
-  return _spec(chart)
+  return report_test_utils.finite_spec(chart)
 
 
 def _data_values(

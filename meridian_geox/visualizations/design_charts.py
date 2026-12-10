@@ -16,7 +16,10 @@
 
 import calendar
 from collections.abc import Mapping, Sequence
+import dataclasses
 import datetime
+import json
+import math
 import types
 
 import altair as alt
@@ -60,6 +63,32 @@ _HEATMAP_ROW_HEIGHT = 15
 _ZERO_WEEK_COLOR = '#FCE8E6'
 # Upper quantile of positive cells for clamping the tracking-gaps color scale.
 _GAPS_COLOR_QUANTILE = 0.95
+
+# Vega signal of the tradeoff chart's y axis and its values.
+_TRADEOFF_VIEW = 'geox_tradeoff_view'
+_MDE_VIEW = 'mde'
+_CPIC_VIEW = 'cpic'
+_TRADEOFF_WIDTH = 380
+_TRADEOFF_HEIGHT = 260
+# Pills of the y axis toggle, in pixels; label widths are estimated from their
+# length at a 12px font.
+_TOGGLE_HEIGHT = 26
+_TOGGLE_PROMPT_WIDTH = 44
+_TOGGLE_CHAR_WIDTH = 7
+_TOGGLE_PADDING = 22
+_TOGGLE_GAP = 6
+# Bubble area range in square pixels, and the area without treatment shares.
+_BUBBLE_SIZES = (40, 640)
+_BUBBLE_SIZE = 200
+# Share of each axis range added below and above the bubbles.
+_DOMAIN_PADDING = 0.1
+# Bubbles closer than these shares of the plot width and height would overlap
+# their labels, so they share one.
+_LABEL_REACH_X = 0.25
+_LABEL_REACH_Y = 0.07
+# Part of the blues scheme for R² from the minimum to 1; its lightest end is
+# barely visible on white.
+_R2_SCHEME_EXTENT = (0.3, 1.0)
 
 
 def _month_starts(
@@ -508,3 +537,567 @@ def unusual_weeks_heatmap(
           width=_HEATMAP_WIDTH, height=_HEATMAP_ROW_HEIGHT * max(1, len(order))
       )
   )
+
+
+@dataclasses.dataclass(frozen=True)
+class _TradeoffView:
+  """One y axis of the tradeoff chart.
+
+  Attributes:
+    key: Value of `_TRADEOFF_VIEW` that shows the axis, and the column of the
+      candidates on it.
+    title: Axis title.
+    label_expr: Vega expression of the axis labels.
+    domain: Lowest and highest values on the axis (MDE as a fraction; iCPA in
+      currency units).
+    zone: Lowest and highest values of the ideal zone in the same units, or
+      None without one.
+  """
+
+  key: str
+  title: str
+  label_expr: str
+  domain: tuple[float, float]
+  zone: tuple[float, float] | None
+
+
+def _padded_domain(values: Sequence[float]) -> tuple[float, float]:
+  """Axis range around `values` with room for the bubbles, from 0 up."""
+  low, high = min(values), max(values)
+  pad = (high - low or abs(high) or 1.0) * _DOMAIN_PADDING
+  return max(0.0, low - pad), high + pad
+
+
+def _ideal_zone(
+    domain: tuple[float, float], goal: float | None, *, higher_is_better: bool
+) -> tuple[float, float] | None:
+  """Part of `domain` that meets `goal`, or None if no part does."""
+  if goal is None:
+    return None
+  low, high = domain
+  if higher_is_better:
+    low = max(low, goal)
+  else:
+    high = min(high, goal)
+  return (low, high) if low < high else None
+
+
+def _bubble_labels(
+    points: Sequence[tuple[float, float]],
+    labels: Sequence[str],
+    *,
+    x_domain: tuple[float, float],
+    y_domain: tuple[float, float],
+) -> list[str]:
+  """Bubble labels, one per group of bubbles too close to label apart.
+
+  A bubble joins the group of the first earlier bubble within reach. That
+  bubble, the best-ranked of the group, shows the labels of the whole group
+  and the others show none.
+
+  Args:
+    points: (x, y) of each bubble, best-ranked first.
+    labels: Label of each bubble.
+    x_domain: Lowest and highest x on the axis.
+    y_domain: Lowest and highest y on the axis.
+
+  Returns:
+    The label shown at each bubble.
+  """
+  scaled = [
+      (
+          (x - x_domain[0]) / (x_domain[1] - x_domain[0]),
+          (y - y_domain[0]) / (y_domain[1] - y_domain[0]),
+      )
+      for x, y in points
+  ]
+  groups: dict[int, list[str]] = {}
+  for i, (x, y) in enumerate(scaled):
+    anchor = next(
+        (
+            j
+            for j in groups
+            if abs(x - scaled[j][0]) < _LABEL_REACH_X
+            and abs(y - scaled[j][1]) < _LABEL_REACH_Y
+        ),
+        i,
+    )
+    groups.setdefault(anchor, []).append(labels[i])
+  return ['  '.join(groups.get(i, ())) for i in range(len(labels))]
+
+
+def _by_view(values: Sequence[str]) -> str:
+  """Vega expression of the value for the shown tradeoff view.
+
+  Args:
+    values: Vega expression of the value in each view: the MDE view, then the
+      max detectable iCPA view if the chart has it.
+
+  Returns:
+    The expression.
+  """
+  if len(values) == 1:
+    return values[0]
+  mde_value, cpic_value = values
+  # A point selection's signal holds the selected values of each field.
+  return (
+      f"({_TRADEOFF_VIEW}.view && {_TRADEOFF_VIEW}.view[0] == '{_CPIC_VIEW}')"
+      f' ? {cpic_value} : {mde_value}'
+  )
+
+
+def _view_selection() -> alt.Parameter:
+  """The tradeoff view clicked in the toggle, the MDE view at first."""
+  return alt.selection_point(
+      name=_TRADEOFF_VIEW,
+      fields=['view'],
+      value=[{'view': _MDE_VIEW}],
+      on='click[event.item && event.item.datum && event.item.datum.view]',
+      clear=False,
+      toggle=False,
+      empty=False,
+  )
+
+
+def _view_toggle(
+    views: Sequence[_TradeoffView], selection: alt.Parameter
+) -> alt.LayerChart:
+  """Pills under the chart title that switch the tradeoff chart's y axis."""
+  pills = []
+  left = _TOGGLE_PROMPT_WIDTH
+  for view, label in zip(views, report_text.TRADEOFF_VIEW_LABELS, strict=True):
+    width = _TOGGLE_CHAR_WIDTH * len(label) + _TOGGLE_PADDING
+    pills.append({
+        'view': view.key,
+        'label': label,
+        'left': left,
+        'right': left + width,
+        'center': left + width / 2,
+    })
+    left += width + _TOGGLE_GAP
+  rows = alt.Chart(pd.DataFrame(pills))
+  middle = alt.value(_TOGGLE_HEIGHT / 2)
+  return alt.layer(
+      rows.mark_rect(cornerRadius=_TOGGLE_HEIGHT / 2, cursor='pointer')
+      .encode(
+          x=alt.X('left:Q', scale=None, axis=None),
+          x2='right',
+          y=alt.value(0),
+          y2=alt.value(_TOGGLE_HEIGHT),
+          fill=alt.condition(
+              selection, alt.value(charts.DARK_BLUE), alt.value('white')
+          ),
+          stroke=alt.condition(
+              selection, alt.value(charts.DARK_BLUE), alt.value(charts.GREY_300)
+          ),
+      )
+      .add_params(selection),
+      rows.mark_text(fontSize=12, fontWeight=500, cursor='pointer').encode(
+          x=alt.X('center:Q', scale=None, axis=None),
+          y=middle,
+          text='label:N',
+          color=alt.condition(
+              selection, alt.value('white'), alt.value(charts.GREY_900)
+          ),
+      ),
+      alt.Chart(pd.DataFrame({'prompt': [report_text.TRADEOFF_VIEW_PROMPT]}))
+      .mark_text(align='left', fontSize=12, color=charts.GREY_700)
+      .encode(x=alt.value(0), y=middle, text='prompt:N'),
+  ).properties(width=_TRADEOFF_WIDTH, height=_TOGGLE_HEIGHT)
+
+
+def _tradeoff_frame(
+    metrics: Sequence[report_data.CandidateMetrics], currency_symbol: str
+) -> pd.DataFrame:
+  """One row per candidate with its metrics and their tooltip texts."""
+  cells = [
+      report_text.candidate_cells(
+          mde=m.summary.max_mde,
+          spend=m.summary.total_spend,
+          max_cpic=m.max_cpic,
+          treatment_share=m.treatment_share,
+          r2=m.r2,
+          min_r2=m.min_r2,
+          currency_symbol=currency_symbol,
+      )
+      for m in metrics
+  ]
+  return pd.DataFrame({
+      'design_id': [m.summary.design_id for m in metrics],
+      'name': [m.summary.name for m in metrics],
+      'spend': [m.summary.total_spend for m in metrics],
+      _MDE_VIEW: [m.summary.max_mde for m in metrics],
+      _CPIC_VIEW: [m.max_cpic for m in metrics],
+      'share': [m.treatment_share for m in metrics],
+      'r2': [m.r2 for m in metrics],
+      'spend_text': [c.spend for c in cells],
+      'mde_text': [c.mde for c in cells],
+      'cpic_text': [c.max_cpic for c in cells],
+      'share_text': [c.share for c in cells],
+      'fit_text': [c.fit for c in cells],
+  })
+
+
+def _for_view(
+    chart: alt.Chart, views: Sequence[_TradeoffView], selection: alt.Parameter
+) -> alt.Chart:
+  """Filters `chart` to the active view when the tradeoff chart has a toggle."""
+  return chart.transform_filter(selection) if len(views) > 1 else chart
+
+
+def _tradeoff_views(
+    metrics: Sequence[report_data.CandidateMetrics],
+    *,
+    target_mde: float | None,
+    target_cpic: float | None,
+    currency_symbol: str,
+) -> list[_TradeoffView]:
+  """The MDE view, plus the max detectable iCPA view when any iCPA is finite.
+
+  Args:
+    metrics: Plotted candidates (non-empty, each with finite spend and MDE).
+    target_mde: MDE goal, shaded in the MDE view.
+    target_cpic: iCPA goal, shaded in the iCPA view.
+    currency_symbol: Currency of the iCPAs.
+
+  Returns:
+    The views.
+  """
+  mde_domain = _padded_domain([m.summary.max_mde for m in metrics])
+  views = [
+      _TradeoffView(
+          key=_MDE_VIEW,
+          title=report_text.TRADEOFF_AXIS_TITLES[0],
+          # The axis format, whose precision follows the tick spacing.
+          label_expr='datum.label',
+          domain=mde_domain,
+          zone=_ideal_zone(mde_domain, target_mde, higher_is_better=False),
+      )
+  ]
+  cpics = [m.max_cpic for m in metrics if math.isfinite(m.max_cpic)]
+  if cpics:
+    cpic_domain = _padded_domain(cpics)
+    views.append(
+        _TradeoffView(
+            key=_CPIC_VIEW,
+            title=report_text.TRADEOFF_AXIS_TITLES[1],
+            label_expr=(
+                f"{json.dumps(currency_symbol)} + format(datum.value, ',.2f')"
+            ),
+            domain=cpic_domain,
+            zone=_ideal_zone(cpic_domain, target_cpic, higher_is_better=True),
+        )
+    )
+  return views
+
+
+def _ideal_zone_layers(
+    views: Sequence[_TradeoffView],
+    *,
+    x_domain: tuple[float, float],
+    x: alt.X,
+    y: alt.Y,
+    selection: alt.Parameter,
+) -> list[alt.Chart]:
+  """Shaded ideal zone of the shown view, labelled in its top left corner."""
+  zones = pd.DataFrame([
+      {
+          'view': view.key,
+          'spend': x_domain[0],
+          'spend_end': x_domain[1],
+          'y': view.zone[0],
+          'y_end': view.zone[1],
+      }
+      for view in views
+      if view.zone is not None
+  ])
+  if zones.empty:
+    return []
+  rows = _for_view(alt.Chart(zones), views, selection)
+  return [
+      rows.mark_rect(color=charts.LIGHT_GREEN, opacity=0.6).encode(
+          x=x, x2='spend_end', y=y, y2='y_end'
+      ),
+      rows.transform_calculate(y='datum.y_end')
+      .mark_text(
+          align='left',
+          baseline='top',
+          dx=4,
+          dy=4,
+          color=charts.GREEN,
+          fontSize=11,
+          fontWeight=600,
+          text=report_text.IDEAL_ZONE_LABEL,
+      )
+      .encode(x=x, y=y),
+  ]
+
+
+def _plotted(
+    metrics: Sequence[report_data.CandidateMetrics],
+) -> list[report_data.CandidateMetrics]:
+  """The candidates with a finite spend and MDE, which the chart plots."""
+  return [
+      m
+      for m in metrics
+      if math.isfinite(m.summary.total_spend)
+      and math.isfinite(m.summary.max_mde)
+  ]
+
+
+@dataclasses.dataclass(frozen=True)
+class TradeoffParts:
+  """Optional parts of a tradeoff chart, which its reading guide explains.
+
+  Attributes:
+    cpic_view: Whether pills switch the y axis to the max detectable iCPA.
+    mde_zone: Whether the MDE view shades an ideal zone.
+    cpic_zone: Whether the iCPA view shades an ideal zone.
+    cpic_partial: Whether the iCPA view leaves out plotted candidates without
+      a finite max detectable iCPA.
+  """
+
+  cpic_view: bool
+  mde_zone: bool
+  cpic_zone: bool
+  cpic_partial: bool
+
+
+def tradeoff_parts(
+    metrics: Sequence[report_data.CandidateMetrics],
+    *,
+    target_mde: float | None = None,
+    target_cpic: float | None = None,
+) -> TradeoffParts:
+  """The optional parts that `tradeoff_chart` draws with the same arguments.
+
+  A goal that no plotted value meets gets no zone, and the iCPA view needs a
+  finite max detectable iCPA, so these can differ from the arguments.
+
+  Args:
+    metrics: As for `tradeoff_chart`.
+    target_mde: As for `tradeoff_chart`.
+    target_cpic: As for `tradeoff_chart`.
+
+  Returns:
+    The parts.
+  """
+  shown = _plotted(metrics)
+  if not shown:
+    return TradeoffParts(
+        cpic_view=False, mde_zone=False, cpic_zone=False, cpic_partial=False
+    )
+  views = _tradeoff_views(
+      shown,
+      target_mde=target_mde,
+      target_cpic=target_cpic,
+      currency_symbol='',
+  )
+  cpic_view = len(views) > 1
+  return TradeoffParts(
+      cpic_view=cpic_view,
+      mde_zone=views[0].zone is not None,
+      cpic_zone=cpic_view and views[1].zone is not None,
+      cpic_partial=cpic_view
+      and any(not math.isfinite(m.max_cpic) for m in shown),
+  )
+
+
+def tradeoff_chart(
+    metrics: Sequence[report_data.CandidateMetrics],
+    *,
+    spend_label: str,
+    selected_design_id: str,
+    target_mde: float | None = None,
+    target_cpic: float | None = None,
+    currency_symbol: str = '',
+) -> alt.LayerChart | alt.VConcatChart | None:
+  """Plots what each candidate detects against what it spends.
+
+  Each candidate with a finite spend and MDE is a bubble, sized by its
+  treatment share and coloured by its pretest fit; clicking it selects the
+  candidate. When any plotted candidate has a finite max detectable iCPA, pills
+  under the title switch the y axis between MDE and max detectable iCPA.
+
+  Args:
+    metrics: Metrics of the ranked candidates, from
+      `report_data.candidate_metrics`.
+    spend_label: Name of the candidates' spend, on the x axis.
+    selected_design_id: Design highlighted when the page opens.
+    target_mde: MDE goal; the MDE view shades the MDEs that meet it.
+    target_cpic: iCPA goal; the iCPA view shades the iCPAs that meet it.
+    currency_symbol: Currency of the spend and iCPAs.
+
+  Returns:
+    The chart (under the pills if it has them), or None when no candidate has a
+    finite spend and MDE; `tradeoff_parts` tells which optional parts it draws.
+  """
+  shown = _plotted(metrics)
+  if not shown:
+    return None
+  selection = _view_selection()
+  frame = _tradeoff_frame(shown, currency_symbol)
+  x_domain = _padded_domain(frame['spend'].tolist())
+  views = _tradeoff_views(
+      shown,
+      target_mde=target_mde,
+      target_cpic=target_cpic,
+      currency_symbol=currency_symbol,
+  )
+  bubble_labels = [
+      report_text.bubble_label(m.summary.rank, m.treatment_share)
+      for m in shown
+  ]
+  for view in views:
+    frame[f'label_{view.key}'] = _bubble_labels(
+        list(zip(frame['spend'], frame[view.key])),
+        bubble_labels,
+        x_domain=x_domain,
+        y_domain=view.domain,
+    )
+
+  selected = f'datum.design_id == {charts.DESIGN_SELECTION}'
+  x = alt.X(
+      'spend:Q',
+      title=spend_label,
+      scale=alt.Scale(domain=list(x_domain), nice=False),
+      axis=alt.Axis(
+          format='~s', labelExpr=f'{json.dumps(currency_symbol)} + datum.label'
+      ),
+  )
+  y = alt.Y(
+      'y:Q',
+      title=None,
+      scale=alt.Scale(
+          domain=alt.ExprRef(
+              expr=_by_view([json.dumps(list(v.domain)) for v in views])
+          ),
+          nice=False,
+          zero=False,
+      ),
+      axis=alt.Axis(
+          format='~%',
+          labelExpr=_by_view([v.label_expr for v in views]),
+          tickCount=5,
+      ),
+  )
+  shares = [
+      m.treatment_share
+      for m in shown
+      if m.treatment_share is not None and math.isfinite(m.treatment_share)
+  ]
+  # A scale over all-zero shares would have no width. Candidates without a
+  # usable share keep the default size, so the others stay sized by theirs.
+  if shares and max(shares) > 0:
+    size = alt.condition(
+        'isValid(datum.share) && isFinite(+datum.share)',
+        alt.Size(
+            'share:Q',
+            scale=alt.Scale(
+                domain=[0.0, max(shares)], range=list(_BUBBLE_SIZES)
+            ),
+            legend=None,
+        ),
+        alt.value(_BUBBLE_SIZE),
+    )
+  else:
+    size = alt.value(_BUBBLE_SIZE)
+  # Bubbles and labels both leave out candidates without a finite y, such as
+  # a missing max detectable iCPA in the iCPA view.
+  candidates = (
+      alt.Chart(frame)
+      .transform_calculate(
+          y=_by_view([f'datum.{v.key}' for v in views]),
+          label=_by_view([f'datum.label_{v.key}' for v in views]),
+      )
+      .transform_filter('isValid(datum.y) && isFinite(+datum.y)')
+  )
+  bubbles = (
+      # `invalid=None` keeps rows with null/NaN r2 in the layer so the fill
+      # condition can paint them grey. The selected bubble draws over any
+      # bubble that it overlaps.
+      candidates.transform_calculate(on_top=f'{selected} ? 1 : 0')
+      .mark_circle(stroke=charts.GREY_900, cursor='pointer', invalid=None)
+      .encode(
+          x=x,
+          y=y,
+          size=size,
+          fill=alt.condition(
+              'isValid(datum.r2)',
+              alt.Fill(
+                  'r2:Q',
+                  scale=alt.Scale(
+                      scheme=alt.SchemeParams(
+                          'blues', extent=list(_R2_SCHEME_EXTENT)
+                      ),
+                      domain=[min(m.min_r2 for m in shown), 1.0],
+                      clamp=True,
+                  ),
+                  legend=None,
+              ),
+              alt.value(charts.GREY_300),
+          ),
+          opacity=alt.condition(selected, alt.value(1.0), alt.value(0.75)),
+          strokeWidth=alt.condition(selected, alt.value(3.0), alt.value(0.8)),
+          order=alt.Order('on_top:Q'),
+          tooltip=[
+              alt.Tooltip('name:N', title='Candidate'),
+              alt.Tooltip('spend_text:N', title=spend_label),
+              alt.Tooltip('mde_text:N', title='MDE'),
+              alt.Tooltip(
+                  'cpic_text:N', title=report_text.TRADEOFF_VIEW_LABELS[1]
+              ),
+              alt.Tooltip('share_text:N', title='Treatment share'),
+              alt.Tooltip('fit_text:N', title='Fit R²'),
+          ],
+      )
+  )
+  # Above the largest bubble.
+  labels = candidates.mark_text(
+      dy=-18, fontSize=11, fontWeight=500, cursor='pointer'
+  ).encode(
+      x=x,
+      y=y,
+      text='label:N',
+      color=alt.condition(
+          selected, alt.value(charts.GREY_900), alt.value(charts.GREY_700)
+      ),
+  )
+  # The y axis title changes with the view, so it is a text mark above the
+  # axis, matching the base theme's 12px axis title size.
+  axis_title = (
+      _for_view(
+          alt.Chart(
+              pd.DataFrame({
+                  'view': [view.key for view in views],
+                  'title': [view.title for view in views],
+              })
+          ),
+          views,
+          selection,
+      )
+      .mark_text(
+          align='left',
+          baseline='bottom',
+          dy=-8,
+          color=charts.GREY_700,
+          fontSize=12,
+          fontWeight=500,
+      )
+      .encode(x=alt.value(0), y=alt.value(0), text='title:N')
+  )
+  plot = (
+      alt.layer(
+          *_ideal_zone_layers(
+              views, x_domain=x_domain, x=x, y=y, selection=selection
+          ),
+          bubbles,
+          labels,
+          axis_title,
+      )
+      .properties(width=_TRADEOFF_WIDTH, height=_TRADEOFF_HEIGHT)
+      .add_params(charts.design_selection_param(selected_design_id))
+  )
+  if len(views) == 1:
+    return plot
+  return alt.vconcat(_view_toggle(views, selection), plot, spacing=16)

@@ -14,10 +14,13 @@
 
 """Tests for GeoX design report charts."""
 
+from collections.abc import Sequence
 import dataclasses
 import datetime
 import itertools
 import json
+import math
+import re
 from typing import Any
 
 from absl.testing import absltest
@@ -27,24 +30,63 @@ from meridian_geox.visualizations import design_charts
 from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
+from meridian_geox.visualizations import report_text
+
+_SELECTED = f'datum.design_id == {charts.DESIGN_SELECTION}'
 
 
-def _reject_non_finite(token: str) -> None:
-  raise ValueError(f'Non-finite value in chart JSON: {token}')
+_finite_spec = report_test_utils.finite_spec
+_rows = report_test_utils.spec_rows
+_layer = report_test_utils.spec_layer
 
 
-def _finite_spec(chart: Any) -> dict[str, Any]:
-  """Returns the chart's spec, failing on NaN or infinite values."""
-  return json.loads(charts.to_json(chart), parse_constant=_reject_non_finite)
+def _params(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
+  """Returns the top-level parameters of the spec by name."""
+  return {param['name']: param for param in spec['params']}
 
 
-def _rows(spec: dict[str, Any], field: str) -> list[dict[str, Any]]:
-  """Returns the rows of the inline dataset whose rows have `field`."""
-  return next(
-      rows
-      for rows in spec['datasets'].values()
-      if rows and isinstance(rows[0], dict) and field in rows[0]
+def _candidate(
+    rank: int,
+    spend: float,
+    mde: float,
+    *,
+    max_cpic: float = 1.5,
+    share: float | None = 0.3,
+    r2: float | None = 0.9,
+) -> report_data.CandidateMetrics:
+  """Comparison metrics of a single-cell candidate."""
+  summary = report_data.CandidateSummary(
+      design_id=f'cand{rank}',
+      rank=rank,
+      name=report_text.option_name(rank),
+      cells={},
+      total_spend=spend,
+      holdback_spend=spend,
+      max_mde=mde,
+      meets_mde=None,
+      meets_budget=None,
+      meets_cpic=None,
   )
+  return report_data.CandidateMetrics(
+      summary=summary,
+      chance=None,
+      max_cpic=max_cpic,
+      treatment_share=share,
+      r2=r2,
+      min_r2=0.8,
+      aa_p_value=0.5,
+      alpha=0.1,
+  )
+
+
+def _domains(expr: str) -> list[list[float]]:
+  """The [low, high] domains in a tradeoff domain expression, in order."""
+  return [json.loads(match) for match in re.findall(r'\[[^\]]+,[^\]]+\]', expr)]
+
+
+def _plot(spec: dict[str, Any]) -> dict[str, Any]:
+  """The bubbles of a tradeoff chart spec, under its view toggle if any."""
+  return spec['vconcat'][-1] if 'vconcat' in spec else spec
 
 
 class DesignChartsTest(absltest.TestCase):
@@ -382,6 +424,402 @@ class DataQualityChartsTest(parameterized.TestCase):
     )
     self.assertEqual(gaps['height'], 15)
     self.assertEqual(unusual['height'], 15)
+
+
+def _tradeoff_spec(
+    metrics: Sequence[report_data.CandidateMetrics],
+    *,
+    selected_design_id: str = 'cand2',
+    currency_symbol: str | None = '$',
+    framing: charts.Framing | None = None,
+    **kwargs: Any,
+) -> dict[str, Any]:
+  """Spec of `tradeoff_chart`; a None currency keeps the chart's default."""
+  if currency_symbol is not None:
+    kwargs['currency_symbol'] = currency_symbol
+  chart = design_charts.tradeoff_chart(
+      metrics,
+      spend_label='Campaign spend',
+      selected_design_id=selected_design_id,
+      **kwargs,
+  )
+  if chart is None:
+    raise AssertionError('tradeoff_chart returned None unexpectedly.')
+  return _finite_spec(chart, framing)
+
+
+class TradeoffChartTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    # Options 1 and 2 overlap in both views, and option 4 joins them in the
+    # iCPA view only.
+    cls.metrics = (
+        _candidate(1, 8_000.0, 0.02),
+        _candidate(2, 8_000.0, 0.02, share=0.25, r2=None),
+        _candidate(3, 12_000.0, 0.03, max_cpic=1.0, share=0.2, r2=0.7),
+        _candidate(4, 8_000.0, 0.03),
+    )
+    cls.spec = _tradeoff_spec(
+        cls.metrics, target_mde=0.025, target_cpic=1.2
+    )
+    cls.toggle, cls.plot = cls.spec['vconcat']
+
+  def test_bubbles(self):
+    self.assertEqual((self.plot['width'], self.plot['height']), (380, 260))
+    self.assertEqual(self.toggle['height'], 26)
+    bubble_layer = _layer(self.plot, 'circle')
+    self.assertIn('invalid', bubble_layer['mark'])
+    self.assertIsNone(bubble_layer['mark']['invalid'])
+    bubbles = bubble_layer['encoding']
+    self.assertEqual(
+        bubbles['x']['scale'], {'domain': [7_600.0, 12_400.0], 'nice': False}
+    )
+    self.assertEqual(bubbles['x']['axis']['labelExpr'], '"$" + datum.label')
+    self.assertIs(bubbles['y']['scale']['nice'], False)
+    self.assertIs(bubbles['y']['scale']['zero'], False)
+    self.assertEqual(
+        bubbles['size']['condition']['scale'],
+        {'domain': [0.0, 0.3], 'range': [40, 640]},
+    )
+    self.assertEqual(bubbles['fill']['condition']['test'], 'isValid(datum.r2)')
+    self.assertEqual(
+        bubbles['fill']['condition']['scale'],
+        {
+            'scheme': {'name': 'blues', 'extent': [0.3, 1.0]},
+            'domain': [0.8, 1.0],
+            'clamp': True,
+        },
+    )
+    self.assertEqual(bubbles['fill']['value'], charts.GREY_300)
+    for channel, selected in (('opacity', 1.0), ('strokeWidth', 3.0)):
+      self.assertEqual(
+          bubbles[channel]['condition'], {'test': _SELECTED, 'value': selected}
+      )
+    # The selected bubble draws on top of any bubble that it overlaps.
+    self.assertEqual(
+        bubbles['order'], {'field': 'on_top', 'type': 'quantitative'}
+    )
+    self.assertEqual(
+        _params(self.spec)[charts.DESIGN_SELECTION]['value'], 'cand2'
+    )
+
+  def test_tooltips(self):
+    self.assertEqual(
+        [
+            (tooltip['field'], tooltip['title'])
+            for tooltip in _layer(self.plot, 'circle')['encoding']['tooltip']
+        ],
+        [
+            ('name', 'Candidate'),
+            ('spend_text', 'Campaign spend'),
+            ('mde_text', 'MDE'),
+            ('cpic_text', report_text.TRADEOFF_VIEW_LABELS[1]),
+            ('share_text', 'Treatment share'),
+            ('fit_text', 'Fit R²'),
+        ],
+    )
+    self.assertEqual(
+        [
+            tuple(row[f'{name}_text'] for name in ('spend', 'mde', 'cpic'))
+            + (row['share_text'], row['fit_text'])
+            for row in _rows(self.spec, 'fit_text')
+        ],
+        [
+            ('$8.0k', '2.0%', '$1.50', '30%', '0.90'),
+            ('$8.0k', '2.0%', '$1.50', '25%', 'n/a'),
+            ('$12.0k', '3.0%', '$1.00', '20%', '0.70'),
+            ('$8.0k', '3.0%', '$1.50', '30%', '0.90'),
+        ],
+    )
+
+  def test_close_bubbles_share_a_label(self):
+    rows = _rows(self.spec, 'label_mde')
+    self.assertEqual(
+        [row['label_mde'] for row in rows],
+        [
+            '★ Option 1 · 30%  Option 2 · 25%',
+            '',
+            'Option 3 · 20%',
+            'Option 4 · 30%',
+        ],
+    )
+    self.assertEqual(
+        [row['label_cpic'] for row in rows],
+        [
+            '★ Option 1 · 30%  Option 2 · 25%  Option 4 · 30%',
+            '',
+            'Option 3 · 20%',
+            '',
+        ],
+    )
+
+  def test_pills_switch_the_y_axis(self):
+    view = _params(self.spec)['geox_tradeoff_view']
+    self.assertEqual(view['value'], [{'view': 'mde'}])
+    self.assertEqual(view['select']['fields'], ['view'])
+    self.assertFalse(view['select']['toggle'])
+    self.assertEqual(
+        [(row['view'], row['label']) for row in _rows(self.spec, 'label')],
+        [('mde', 'MDE (%)'), ('cpic', 'Max detectable iCPA')],
+    )
+    selected = {'param': 'geox_tradeoff_view', 'empty': False}
+    self.assertEqual(
+        _layer(self.toggle, 'rect')['encoding']['fill'],
+        {
+            'condition': {**selected, 'value': charts.DARK_BLUE},
+            'value': 'white',
+        },
+    )
+    bubbles = _layer(self.plot, 'circle')
+    pick = (
+        "(geox_tradeoff_view.view && geox_tradeoff_view.view[0] == 'cpic') ? "
+    )
+    self.assertEqual(
+        bubbles['transform'],
+        [
+            {'calculate': f'{pick}datum.cpic : datum.mde', 'as': 'y'},
+            {
+                'calculate': f'{pick}datum.label_cpic : datum.label_mde',
+                'as': 'label',
+            },
+            {'filter': 'isValid(datum.y) && isFinite(+datum.y)'},
+            {'calculate': f'{_SELECTED} ? 1 : 0', 'as': 'on_top'},
+        ],
+    )
+    y = bubbles['encoding']['y']
+    self.assertEqual(y['axis']['format'], '~%')
+    self.assertEqual(
+        y['axis']['labelExpr'],
+        f'{pick}"$" + format(datum.value, \',.2f\') : datum.label',
+    )
+    cpic_domain, mde_domain = _domains(y['scale']['domain']['expr'])
+    self.assertSequenceAlmostEqual(cpic_domain, [0.95, 1.55])
+    self.assertSequenceAlmostEqual(mde_domain, [0.019, 0.031])
+    (axis_title,) = [
+        layer
+        for layer in self.plot['layer']
+        if layer['encoding'].get('text', {}).get('field') == 'title'
+    ]
+    self.assertEqual(axis_title['transform'], [{'filter': selected}])
+    self.assertEqual(
+        [row['title'] for row in _rows(self.spec, 'title')],
+        list(report_text.TRADEOFF_AXIS_TITLES),
+    )
+
+  def test_ideal_zones_follow_the_view(self):
+    mde_zone, cpic_zone = _rows(self.spec, 'y_end')
+    for zone in (mde_zone, cpic_zone):
+      self.assertEqual((zone['spend'], zone['spend_end']), (7_600.0, 12_400.0))
+    self.assertEqual((mde_zone['view'], cpic_zone['view']), ('mde', 'cpic'))
+    self.assertAlmostEqual(mde_zone['y'], 0.019)
+    self.assertEqual(mde_zone['y_end'], 0.025)
+    self.assertEqual(cpic_zone['y'], 1.2)
+    self.assertAlmostEqual(cpic_zone['y_end'], 1.55)
+    self.assertEqual(
+        _layer(self.plot, 'rect')['transform'],
+        [{'filter': {'param': 'geox_tradeoff_view', 'empty': False}}],
+    )
+    zone_label = _layer(self.plot, 'text')
+    self.assertEqual(zone_label['mark']['text'], report_text.IDEAL_ZONE_LABEL)
+    self.assertEqual(
+        zone_label['transform'][-1], {'calculate': 'datum.y_end', 'as': 'y'}
+    )
+
+  @parameterized.named_parameters(
+      ('without_a_goal', None),
+      ('below_every_mde', 0.001),
+  )
+  def test_no_zone_without_a_reachable_goal(self, target_mde):
+    spec = _tradeoff_spec(self.metrics, target_mde=target_mde)
+    self.assertNotIn(
+        'rect', [layer['mark']['type'] for layer in _plot(spec)['layer']]
+    )
+
+  def test_zone_fills_the_axis_under_a_loose_goal(self):
+    spec = _tradeoff_spec(self.metrics, target_mde=0.5)
+    (zone,) = _rows(spec, 'y_end')
+    domains = _domains(
+        _layer(_plot(spec), 'circle')['encoding']['y']['scale']['domain'][
+            'expr'
+        ]
+    )
+    self.assertEqual([zone['y'], zone['y_end']], domains[-1])
+
+  @parameterized.named_parameters(
+      ('unknown_icpa', math.nan), ('infinite_icpa', math.inf)
+  )
+  def test_icpa_view_leaves_out_unknown_icpas(self, max_cpic):
+    # First candidate has the bad iCPA so bare min/max would yield NaN.
+    spec = _tradeoff_spec([
+        _candidate(1, 8_000.0, 0.02, max_cpic=max_cpic),
+        *self.metrics[1:],
+    ])
+    domain = _layer(_plot(spec), 'circle')['encoding']['y']['scale']['domain']
+    cpic_domain, _ = _domains(domain['expr'])
+    self.assertSequenceAlmostEqual(cpic_domain, [0.95, 1.55])
+
+  def test_no_icpa_view_without_a_finite_icpa(self):
+    metrics = [
+        _candidate(1, 8_000.0, 0.02, max_cpic=math.nan),
+        _candidate(2, 9_000.0, 0.03, max_cpic=math.inf),
+    ]
+    spec = _tradeoff_spec(metrics, target_mde=0.025, target_cpic=1.2)
+    self.assertNotIn('vconcat', spec)
+    self.assertNotIn('geox_tradeoff_view', _params(spec))
+    bubbles = _layer(spec, 'circle')
+    self.assertEqual(
+        bubbles['transform'][0], {'calculate': 'datum.mde', 'as': 'y'}
+    )
+    self.assertEqual(
+        bubbles['encoding']['y']['axis']['labelExpr'], 'datum.label'
+    )
+    self.assertEqual([zone['view'] for zone in _rows(spec, 'y_end')], ['mde'])
+    self.assertNotIn('transform', _layer(spec, 'rect'))
+
+  @parameterized.named_parameters(
+      (
+          'both_views_with_zones',
+          dict(target_mde=0.025, target_cpic=1.2),
+          design_charts.TradeoffParts(
+              cpic_view=True,
+              mde_zone=True,
+              cpic_zone=True,
+              cpic_partial=False,
+          ),
+      ),
+      (
+          'mde_zone_only',
+          dict(target_mde=0.025),
+          design_charts.TradeoffParts(
+              cpic_view=True,
+              mde_zone=True,
+              cpic_zone=False,
+              cpic_partial=False,
+          ),
+      ),
+      (
+          # Below every MDE and above every max detectable iCPA.
+          'goals_off_the_axes',
+          dict(target_mde=0.001, target_cpic=2.0),
+          design_charts.TradeoffParts(
+              cpic_view=True,
+              mde_zone=False,
+              cpic_zone=False,
+              cpic_partial=False,
+          ),
+      ),
+      (
+          # The iCPA view leaves out the candidate without a finite iCPA.
+          'some_without_an_icpa',
+          dict(target_cpic=1.2),
+          design_charts.TradeoffParts(
+              cpic_view=True,
+              mde_zone=False,
+              cpic_zone=True,
+              cpic_partial=True,
+          ),
+          (
+              _candidate(1, 8_000.0, 0.02, max_cpic=1.5),
+              _candidate(2, 9_000.0, 0.03, max_cpic=math.nan),
+          ),
+      ),
+      (
+          # As drawn by test_no_icpa_view_without_a_finite_icpa.
+          'no_finite_icpa',
+          dict(target_mde=0.025, target_cpic=1.2),
+          design_charts.TradeoffParts(
+              cpic_view=False,
+              mde_zone=True,
+              cpic_zone=False,
+              cpic_partial=False,
+          ),
+          (
+              _candidate(1, 8_000.0, 0.02, max_cpic=math.nan),
+              _candidate(2, 9_000.0, 0.03, max_cpic=math.inf),
+          ),
+      ),
+      (
+          # As drawn (nothing) by test_without_candidates_to_plot.
+          'nothing_to_plot',
+          dict(target_mde=0.05),
+          design_charts.TradeoffParts(
+              cpic_view=False,
+              mde_zone=False,
+              cpic_zone=False,
+              cpic_partial=False,
+          ),
+          (_candidate(1, math.inf, 0.02),),
+      ),
+  )
+  def test_tradeoff_parts(self, kwargs, expected, metrics=None):
+    self.assertEqual(
+        design_charts.tradeoff_parts(
+            self.metrics if metrics is None else metrics, **kwargs
+        ),
+        expected,
+    )
+
+  def test_single_candidate_domain_and_default_currency(self):
+    spec = _tradeoff_spec(
+        [_candidate(1, 8_000.0, 0.02)],
+        selected_design_id='cand1',
+        currency_symbol=None,
+        framing=charts.Framing('Tradeoffs'),
+    )
+    self.assertEqual(spec['title']['text'], 'Tradeoffs')
+    bubbles = _layer(_plot(spec), 'circle')['encoding']
+    self.assertSequenceAlmostEqual(
+        bubbles['x']['scale']['domain'], [7_200.0, 8_800.0]
+    )
+    self.assertEqual(bubbles['x']['axis']['labelExpr'], '"" + datum.label')
+    _, mde_domain = _domains(bubbles['y']['scale']['domain']['expr'])
+    self.assertSequenceAlmostEqual(mde_domain, [0.018, 0.022])
+
+  def test_constant_size_with_only_zero_shares(self):
+    spec = _tradeoff_spec([
+        _candidate(rank, 8_000.0 + 1_000.0 * rank, 0.02, share=0.0)
+        for rank in (1, 2, 3)
+    ])
+    self.assertEqual(
+        _layer(_plot(spec), 'circle')['encoding']['size'], {'value': 200}
+    )
+
+  @parameterized.named_parameters(
+      ('a_missing_share', None),
+      ('an_unknown_share', math.nan),
+  )
+  def test_missing_share_keeps_the_default_size(self, share):
+    spec = _tradeoff_spec([
+        _candidate(rank, 8_000.0 + 1_000.0 * rank, 0.02, share=value)
+        for rank, value in enumerate((0.3, 0.25, share), 1)
+    ])
+    size = _layer(_plot(spec), 'circle')['encoding']['size']
+    # The other candidates are still sized by their treatment share.
+    self.assertEqual(size['value'], 200)
+    self.assertEqual(size['condition']['field'], 'share')
+    self.assertEqual(size['condition']['scale']['domain'], [0.0, 0.3])
+
+  def test_skips_candidates_without_spend_or_mde(self):
+    spec = _tradeoff_spec([
+        *self.metrics,
+        _candidate(5, math.nan, 0.02),
+        _candidate(6, 9_000.0, math.nan),
+    ])
+    self.assertEqual(
+        [row['design_id'] for row in _rows(spec, 'label_mde')],
+        ['cand1', 'cand2', 'cand3', 'cand4'],
+    )
+
+  def test_without_candidates_to_plot(self):
+    self.assertIsNone(
+        design_charts.tradeoff_chart(
+            [_candidate(1, math.inf, 0.02)],
+            spend_label='Campaign spend',
+            selected_design_id='cand1',
+        )
+    )
 
 
 if __name__ == '__main__':
