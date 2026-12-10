@@ -16,7 +16,8 @@
 
 import datetime
 import functools
-from typing import Any
+import math
+from typing import Any, cast
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -638,6 +639,153 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
         _HOLDBACK, False, (None, None), None, ()
     )
     self.assertStartsWith(line, 'No spend data was passed')
+
+  def test_density_wording(self):
+    text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.0)
+    self.assertEqual(
+        (text.density_title('icpa'), text.density_x_title('icpa')),
+        ('What did each incremental conversion cost?',
+         'Cost per incremental conversion ($)'),
+    )
+    self.assertEqual(
+        text.density_takeaway('icpa', (0.36, 0.33, 0.98), 0.9),
+        'Most likely $0.36 per incremental conversion (90% CI $0.33–$0.98),'
+        ' within your $1.00 target even in the worst case.',
+    )
+    self.assertIn(
+        'within your $1.00 target, but its interval reaches above it',
+        text.density_takeaway('icpa', (0.8, 0.5, 1.4), 0.9),
+    )
+    # Near the target, as on the iCPA tile.
+    self.assertEqual(
+        text.density_takeaway('icpa', (1.004, 0.9, 1.2), 0.9),
+        'Most likely $1.004 per incremental conversion (90% CI $0.90–$1.20),'
+        ' above your $1.00 target.',
+    )
+    self.assertIn(
+        '$1.004), within your $1.00 target, but its interval reaches above',
+        text.density_takeaway('icpa', (0.8, 0.5, 1.004), 0.9),
+    )
+    # When a bound pushes target precision past 2 decimals, point and bounds
+    # keep at least that precision so they never contradict CI order or target.
+    self.assertEqual(
+        report_text.AnalysisText(
+            currency_symbol='$', target_cpic=0.336
+        ).density_takeaway('icpa', (0.3355, 0.20, 0.3361), 0.9),
+        'Most likely $0.336 per incremental conversion (90% CI $0.200–$0.3361),'
+        ' within your $0.336 target, but its interval reaches above it.',
+    )
+    self.assertEqual(
+        report_text.AnalysisText(
+            True, '$', target_cpic=0.3
+        ).density_takeaway('icpd', (3.334, 3.333, 3.50), 0.9),
+        'Most likely 3.3340 (90% CI 3.3330 to 3.5000), at or above your'
+        ' 3.3333 target, but its interval reaches below it.',
+    )
+    self.assertEqual(
+        (text.density_title('icpd', 'Treatment 1'),
+         text.density_x_title('icpd')),
+        ('How many conversions did each unit of spend buy? — Treatment 1',
+         'Incremental conversions per $1 (iCPD)'),
+    )
+    self.assertEqual(
+        text.density_takeaway('icpd', (2.7729, 1.0203, 3.0498), 0.9),
+        'Most likely 2.773 (90% CI 1.020 to 3.050).',
+    )
+    # One-sided: '∞', not 'inf'.
+    self.assertEqual(
+        text.density_takeaway('icpd', (0.5, 0.3, math.inf), 0.9),
+        'Most likely 0.500 (90% CI 0.300 to ∞).',
+    )
+    self.assertEqual(
+        text.density_takeaway('lift', (0.0008, -0.0228, 0.0046), 0.9),
+        'Most likely +0.1% (90% CI -2.3% to +0.5%); the interval includes'
+        ' zero, so no effect can be confirmed.',
+    )
+    self.assertEqual(
+        text.density_takeaway('lift', (0.03, 0.02, 0.04), 0.9),
+        'Most likely +3.0% (90% CI +2.0% to +4.0%).',
+    )
+    self.assertEqual(
+        text.density_takeaway('icpd', (5.0, 0.3, 0.7), 0.9),
+        'Most likely 5.000, outside its 90% CI (0.300 to 0.700), so review'
+        ' it first.',
+    )
+    value = report_text.AnalysisText(True, '$', target_cpic=0.5)
+    self.assertEqual(
+        (value.density_title('icpd'), value.density_x_title('icpd')),
+        ('What did each unit of spend return?',
+         'Incremental conversion value per $1 (iROAS)'),
+    )
+    # Value mode: the iROAS chart compares with the target iROAS (2.00).
+    self.assertEqual(
+        [value.density_takeaway('icpd', estimate, 0.9) for estimate in (
+            (2.773, 1.02, 3.05), (2.773, 2.1, 3.05), (1.5, 1.02, 3.05))],
+        [('Most likely 2.77 (90% CI 1.02 to 3.05), at or above your 2.00'
+          ' target, but its interval reaches below it.'),
+         ('Most likely 2.77 (90% CI 2.10 to 3.05), at or above your 2.00'
+          ' target even in the worst case.'),
+         'Most likely 1.50 (90% CI 1.02 to 3.05), below your 2.00 target.'],
+    )
+    self.assertEqual(
+        report_text.AnalysisText(True).density_takeaway(
+            'icpd', (2.773, 1.02, 3.05), 0.9),
+        'Most likely 2.77 (90% CI 1.02 to 3.05).',
+    )
+    # Within report_data's 1e-6 relative tolerance: not flagged.
+    self.assertNotIn(
+        'outside', text.density_takeaway('lift', (1.0000005, 0.5, 1.0), 0.9)
+    )
+    self.assertIn('green dashed: your target iROAS', value.density_guide(
+        'icpd', 0.9, False
+    ))
+    self.assertEqual(
+        report_text.AnalysisText().density_x_title('icpd'),
+        'Incremental conversions per unit spend (iCPD)',
+    )
+
+  @parameterized.parameters(
+      ('lift', True, 'The cost per incremental conversion is shown only'),
+      ('icpa', True, 'green dashed: your target.'),
+      ('icpd', True, '(1 ÷ iCPA).'),
+  )
+  def test_density_guide(self, kind, mentions_icpa, expected):
+    text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.0)
+    guide = text.density_guide(kind, 0.9, mentions_icpa)
+    self.assertIn(expected, guide)
+    self.assertIn('shaded: its 90% CI', guide)
+
+  def test_density_guide_without_icpa_and_bad_kind(self):
+    text = report_text.AnalysisText()
+    self.assertNotIn('cost per incremental', text.density_guide(
+        'lift', 0.9, False
+    ))
+    for method in (text.density_title, text.density_x_title):
+      with self.assertRaises(ValueError):
+        method(cast(Any, 'roas'))
+
+  def test_equation(self):
+    estimate = api.Estimate(33_270, 12_242, 36_595, 1.0, 0.01)
+    self.assertEqual(
+        self.text.equation(_HOLDBACK, (921_386, 888_116), estimate, 0.9),
+        '921.4k Observed in treatment geos − 888.1k Counterfactual (expected)'
+        ' = 33.3k Incremental · 90% CI [12.2k, 36.6k]',
+    )
+    self.assertStartsWith(
+        self.text.equation(_GO_DARK, (85_780, 256_594), estimate, 0.9),
+        '256.6k Counterfactual (expected had ads kept running) − 85.8k'
+        ' Observed in treatment geos',
+    )
+    self.assertEqual(
+        self.value.equation(_HOLDBACK, (9e5, 8e5), estimate, 0.9),
+        '$900.0k Observed in treatment geos − $800.0k Counterfactual'
+        ' (expected) = $33.3k Incremental · 90% CI [$12.2k, $36.6k]',
+    )
+    one_sided = api.Estimate(33_270, 12_242, math.inf, 1.0, 0.01)
+    self.assertEndsWith(
+        self.text.equation(_HOLDBACK, (921_386, math.nan), one_sided, 0.9),
+        '= 33.3k Incremental · 90% CI [12.2k, ∞]',
+    )
 
 
 class DesignTextTest(parameterized.TestCase):

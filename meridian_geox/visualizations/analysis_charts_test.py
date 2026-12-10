@@ -18,6 +18,7 @@ import dataclasses
 import datetime
 import json
 import math
+import statistics
 from typing import Any, cast
 
 from absl.testing import absltest
@@ -1234,6 +1235,154 @@ class EffectTotalsChartTest(absltest.TestCase):
         for cell, metrics in result.results.items()
     })
     self.assertIsNone(analysis_charts.effect_totals_chart(empty, 'cell_1'))
+
+  def test_density_chart(self):
+    estimate = api.Estimate(2.77, 1.02, 3.05, 0.6, 0.01)
+    spec = _require_spec(
+        analysis_charts.density_chart(
+            estimate, level=0.9, x_title='iCPD', value_format=',.3f',
+            target=1.0,
+        )
+    )
+    # CI area, curve, point, zero and target rules.
+    self.assertLen(spec['layer'], 5)
+    self.assertIsNone(
+        analysis_charts.density_chart(
+            api.Estimate(1.0, 1.0, 1.0, 0.0, 0.5),
+            level=0.9, x_title='x', value_format=',.0f',
+        )
+    )
+
+  def _density_rows(self, chart):
+    spec = _require_spec(chart)
+    return spec, _data_values(spec, spec['layer'][1])
+
+  def test_reciprocal_density_is_positive(self):
+    chart = analysis_charts.density_chart(
+        api.Estimate(2.77, 1.02, 3.05, 0.6, 0.01),
+        level=0.9, x_title='iCPA', value_format=',.2f', reciprocal=True,
+    )
+    spec, values = self._density_rows(chart)
+    self.assertTrue(all(v['x'] > 0 for v in values))
+    # Point, CI area and curve; no zero rule for iCPA.
+    self.assertLen(spec['layer'], 3)
+
+  def test_reciprocal_density_axis_follows_ci(self):
+    # The iCPA axis ends within 2x the CI's largest iCPA (1 / lower).
+    estimate = api.Estimate(2.77, 1.02, 3.05, 0.6, 0.01)
+    chart = analysis_charts.density_chart(
+        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
+        reciprocal=True,
+    )
+    _, values = self._density_rows(chart)
+    shown = [v['x'] for v in values]
+    self.assertLessEqual(max(shown), 2 / estimate.lower_bound + 1e-9)
+    self.assertGreaterEqual(min(shown), 1 / (2 * estimate.upper_bound) - 1e-9)
+
+  def test_reciprocal_density_handles_flipped_bounds(self):
+    estimate = api.Estimate(0.5, 0.7, 0.3, 0.0, 0.01)
+    chart = analysis_charts.density_chart(
+        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
+        reciprocal=True,
+    )
+    _, values = self._density_rows(chart)
+    self.assertTrue(any(v['in_ci'] for v in values))
+    shown = [v['x'] for v in values]
+    self.assertGreaterEqual(max(shown), 1 / 0.3 - 1e-9)
+    self.assertLessEqual(min(shown), 1 / 0.7 + 1e-9)
+
+  def test_split_normal_keeps_peak_and_bounds(self):
+    # A skewed CI (as from signed placebo quantiles).
+    estimate = api.Estimate(2.7729, 1.0203, 3.0498, 0.6, 0.01)
+    chart = analysis_charts.density_chart(
+        estimate, level=0.9, x_title='iCPD', value_format=',.3f'
+    )
+    assert chart is not None
+    _, rows = self._density_rows(chart)
+    peak = max(rows, key=lambda r: r['density'])
+    self.assertAlmostEqual(peak['x'], estimate.point_estimate)
+    shaded = [r['x'] for r in rows if r['in_ci']]
+    # The shading ends exactly on the reported bounds.
+    self.assertEqual((min(shaded), max(shaded)), (1.0203, 3.0498))
+
+  def test_reciprocal_density_jacobian_point_and_axis(self):
+    estimate = api.Estimate(0.5, 0.25, 0.75, 0.1, 0.01)
+    chart = analysis_charts.density_chart(
+        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
+        reciprocal=True,
+    )
+    assert chart is not None
+    spec, rows = self._density_rows(chart)
+    z = statistics.NormalDist().inv_cdf(0.95)
+    sd = 0.25 / z
+    row = rows[len(rows) // 3]
+    value = 1 / row['x']
+    expected = (
+        math.exp(-0.5 * ((value - 0.5) / sd) ** 2)
+        / (sd * math.sqrt(2 * math.pi)) * value * value
+    )
+    self.assertAlmostEqual(row['density'], expected)
+    point_rule = _data_values(spec, spec['layer'][2])
+    self.assertEqual(point_rule[0]['x'], 2.0)
+    self.assertIs(spec['layer'][0]['encoding']['x']['scale']['zero'], False)
+
+  def test_one_sided_ci_uses_one_sided_critical_value(self):
+    # TestType.ONE_SIDED at 90%: lower = point - inv_cdf(0.9) · sd.
+    sd = 0.2 / statistics.NormalDist().inv_cdf(0.9)
+    estimate = api.Estimate(0.5, 0.3, math.inf, sd, 0.01)
+    for reciprocal in (False, True):
+      with self.subTest(reciprocal=reciprocal):
+        chart = analysis_charts.density_chart(
+            estimate, level=0.9, x_title='x', value_format=',.2f',
+            reciprocal=reciprocal,
+        )
+        assert chart is not None
+        _, rows = self._density_rows(chart)
+        # Back on the iCPD scale, so both charts share one check.
+        points = sorted(
+            (1 / r['x'], r['density'] / (r['x'] ** -2), r['in_ci'])
+            if reciprocal else (r['x'], r['density'], r['in_ci'])
+            for r in rows if r['x'] > 0
+        )
+        peak = max(d for _, d, _ in points)
+        self.assertAlmostEqual(peak, 1 / (sd * math.sqrt(2 * math.pi)))
+        shaded = [(v, d) for v, d, inside in points if inside]
+        coverage = sum(
+            (v2 - v1) * (d1 + d2) / 2
+            for (v1, d1), (v2, d2) in zip(shaded, shaded[1:])
+        )
+        self.assertAlmostEqual(coverage, 0.9, places=2)
+
+  def test_bound_on_wrong_side_uses_standard_deviation(self):
+    # OUTSIDE_CI: the point lies above its upper bound.
+    chart = analysis_charts.density_chart(
+        api.Estimate(3.0, 1.0, 2.9, 0.5, 0.01),
+        level=0.9, x_title='x', value_format=',.2f',
+    )
+    assert chart is not None
+    _, rows = self._density_rows(chart)
+    # The right tail reaches 4 standard deviations (0.5), not 4 · 0.1 / z.
+    self.assertAlmostEqual(max(r['x'] for r in rows), 5.0)
+
+  def test_one_sided_reciprocal_reaches_zero(self):
+    # TestType.ONE_SIDED: an unbounded iCPD, so the iCPA CI starts at 0.
+    estimate = api.Estimate(0.5, 0.3, math.inf, 0.12, 0.01)
+    chart = analysis_charts.density_chart(
+        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
+        reciprocal=True,
+    )
+    assert chart is not None
+    _, rows = self._density_rows(chart)
+    self.assertEqual(min(r['x'] for r in rows), 0.0)
+    # Without a standard deviation, an unbounded side has no spread.
+    self.assertIsNone(analysis_charts.density_chart(
+        api.Estimate(0.5, 0.3, math.inf, 0.0, 0.01),
+        level=0.9, x_title='iCPA', value_format=',.2f', reciprocal=True,
+    ))
+    self.assertIsNone(analysis_charts.density_chart(
+        api.Estimate(-0.5, -0.75, -0.25, 0.1, 0.01),
+        level=0.9, x_title='iCPA', value_format=',.2f', reciprocal=True,
+    ))
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@
 
 from collections.abc import Sequence
 import math
+import statistics
 
 import altair as alt
 from meridian_geox import api
@@ -958,3 +959,146 @@ def effect_totals_chart(
       height=height,
   )
   return alt.hconcat(left, right, spacing=40)
+
+
+# Likelihood chart colours, curve samples, reach in standard deviations on each
+# side of the point, share of the CI a reciprocal axis keeps (1 / (2 · upper)
+# to 2 / lower), and chart size.
+_DENSITY_FILL = '#D7AEFB'
+_DENSITY_LINE = '#8430CE'
+_DENSITY_SAMPLES = 91
+_DENSITY_REACH_SDS = 4
+_RECIPROCAL_AXIS_FACTOR = 2
+_DENSITY_WIDTH, _DENSITY_HEIGHT = 400, 150
+
+
+def density_chart(
+    estimate: api.Estimate,
+    *,
+    level: float,
+    x_title: str,
+    value_format: str,
+    reciprocal: bool = False,
+    target: float | None = None,
+) -> alt.LayerChart | None:
+  """Plots the likely values of an estimate, with its CI shaded.
+
+  GeoX CIs are often skewed, so the spread is a split normal: each side's
+  standard deviation matches that side of the reported CI at `level`, which
+  keeps the peak at the point estimate and the shaded share at `level`. A
+  one-sided CI uses the one-sided critical value. The reported standard
+  deviation is the fallback for an unbounded side or a bound on the wrong
+  side of the point.
+
+  Args:
+    estimate: The estimate (for example iCPD or the relative lift).
+    level: Confidence level of the reported CI.
+    x_title: Axis title.
+    value_format: d3 format of the axis and tooltip values.
+    reciprocal: Plot 1 / estimate (for example iCPA from iCPD); only
+      positive estimates are shown.
+    target: Optional target in the displayed units, drawn as a green rule.
+
+  Returns:
+    The chart, or None without a usable spread.
+  """
+  point, lower, upper = (
+      estimate.point_estimate, estimate.lower_bound, estimate.upper_bound
+  )
+  if not (math.isnan(lower) or math.isnan(upper)):
+    lower, upper = sorted((lower, upper))
+  if not math.isfinite(point):
+    return None
+  # A one-sided CI (one unbounded side, TestType.ONE_SIDED) puts all of
+  # 1 - level in its finite tail, as methodology/util.py does.
+  one_sided = math.isinf(lower) != math.isinf(upper) and level > 0.5
+  tail = 1 - level if one_sided else (1 - level) / 2
+  z = statistics.NormalDist().inv_cdf(1 - tail)
+  fallback = estimate.standard_deviation
+
+  def side_sd(bound: float, below: bool) -> float | None:
+    # Only a bound on its own side of the point sets that side's spread; a
+    # bound on the other side (OUTSIDE_CI) uses the standard deviation.
+    half_width = point - bound if below else bound - point
+    if math.isfinite(half_width) and half_width > 0:
+      return half_width / z
+    if fallback and math.isfinite(fallback) and fallback > 0:
+      return float(fallback)
+    return None
+
+  sd_low, sd_high = side_sd(lower, True), side_sd(upper, False)
+  if sd_low is None or sd_high is None:
+    return None
+  low = point - _DENSITY_REACH_SDS * sd_low
+  high = point + _DENSITY_REACH_SDS * sd_high
+  if reciprocal:
+    if point <= 0:
+      return None
+    # Bound the shown axis by the CI, from 1 / (2 · upper) to 2 / lower, so
+    # the interval fills a readable share of it; sample evenly in 1 / value.
+    low = max(low, (lower if lower > 0 else point) / _RECIPROCAL_AXIS_FACTOR)
+    if math.isfinite(upper) and upper > point:
+      high = min(high, _RECIPROCAL_AXIS_FACTOR * upper)
+    if high <= low:
+      return None
+    grid = 1 / np.linspace(1 / high, 1 / low, _DENSITY_SAMPLES)
+  else:
+    grid = np.linspace(low, high, _DENSITY_SAMPLES)
+  # The exact CI bounds and point, so the shading ends on the bounds.
+  values = sorted({float(v) for v in grid} | {
+      v for v in (lower, point, upper) if math.isfinite(v) and low <= v <= high
+  })
+  scale = 2 / ((sd_low + sd_high) * math.sqrt(2 * math.pi))
+  rows = []
+  for value in values:
+    sd = sd_low if value < point else sd_high
+    density = scale * math.exp(-0.5 * ((value - point) / sd) ** 2)
+    if reciprocal:
+      # Change of variables: the density of 1 / X at 1 / v is f(v) v².
+      density *= value * value
+    rows.append({
+        'x': 1 / value if reciprocal else value,
+        'density': density,
+        'in_ci': lower <= value <= upper,
+    })
+  if reciprocal and math.isinf(upper):
+    # An unbounded iCPD makes 0 the lowest iCPA: the curve reaches it.
+    rows.append({'x': 0.0, 'density': 0.0, 'in_ci': True})
+  frame = pd.DataFrame(rows).sort_values('x')
+  x_axis = alt.X(
+      'x:Q',
+      title=x_title,
+      axis=alt.Axis(format=value_format, tickCount=5, labelOverlap='greedy'),
+      # Keep a narrow iCPA range (e.g. $99–$101) off a zero-based axis.
+      scale=alt.Scale(zero=False) if reciprocal else alt.Undefined,
+  )
+  layers: list[alt.Chart] = [
+      alt.Chart(frame[frame['in_ci']])
+      .mark_area(color=_DENSITY_FILL, opacity=0.55)
+      .encode(x=x_axis, y=alt.Y('density:Q', axis=None, title=None)),
+      alt.Chart(frame)
+      .mark_line(color=_DENSITY_LINE, strokeWidth=2.2)
+      .encode(
+          x='x:Q',
+          y='density:Q',
+          tooltip=[alt.Tooltip('x:Q', title=x_title, format=value_format)],
+      ),
+      charts.rule(
+          pd.DataFrame({'x': [1 / point if reciprocal else point]}),
+          _DENSITY_LINE,
+          x='x:Q',
+      ),
+  ]
+  if not reciprocal:
+    layers.append(
+        charts.rule(pd.DataFrame({'x': [0.0]}), charts.GREY_700, [4, 4],
+                    x='x:Q')
+    )
+  if target is not None:
+    layers.append(
+        charts.rule(pd.DataFrame({'x': [target]}), charts.GREEN, [4, 4],
+                    x='x:Q')
+    )
+  return alt.layer(*layers).properties(
+      width=_DENSITY_WIDTH, height=_DENSITY_HEIGHT
+  )

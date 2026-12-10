@@ -24,7 +24,8 @@ import datetime
 import enum
 import math
 import types
-from typing import NamedTuple, Optional
+import typing
+from typing import Literal, NamedTuple, Optional
 
 from meridian_geox import api
 from meridian_geox import util
@@ -1350,6 +1351,12 @@ def _spend_move(observed_change: float) -> str:
 
 ANALYSIS_REPORT_TITLE = 'GeoX experiment analysis'
 EXECUTIVE_SUMMARY_TITLE = 'Executive summary'
+DETAILS_TITLE = 'Detailed results'
+DETAILS_INTRO = (
+    'How the observed and counterfactual totals give the effect, and how'
+    ' certain each estimate is ({:.0%} CIs in brackets and in the charts). The'
+    ' headline numbers and their intervals are in the Executive summary.'
+)
 
 
 INCOMPLETE_NOTE = (
@@ -1473,6 +1480,17 @@ def _expected(experiment_type: api.ExperimentType | None) -> str:
   return 'expected without the change'
 
 
+# The Detailed results likelihood charts: cost per incremental conversion,
+# incremental conversions (or value) per unit of spend, and relative lift.
+DensityKind = Literal['icpa', 'icpd', 'lift']
+_DENSITY_KINDS = typing.get_args(DensityKind)
+
+
+def _check_density_kind(kind: str) -> None:
+  if kind not in _DENSITY_KINDS:
+    raise ValueError(f'kind must be one of {_DENSITY_KINDS}, got {kind!r}.')
+
+
 def _finite(value: float | None) -> float | None:
   """`value`, or None when it is missing or not finite."""
   return value if value is not None and math.isfinite(value) else None
@@ -1519,7 +1537,8 @@ class AnalysisText:
     response_is_value: Whether conversions represent monetary value.
     currency_symbol: Symbol prefixed to monetary values (e.g. `'$'`).
     period_unit: Singular period unit (`'day'` or `'week'`).
-    target_cpic: Target iCPA (cost per incremental conversion), if any.
+    target_cpic: Target iCPA (cost per incremental conversion), if any; in
+      value mode the target iROAS is `1 / target_cpic`.
   """
 
   response_is_value: bool = False
@@ -2524,6 +2543,203 @@ class AnalysisText:
         f' {_expected(cell.experiment_type)}:'
         f' {self.lift(lift.point_estimate)} incremental {self.kpi}'
         f' ({interval}){ending}'
+    )
+
+  def density_title(self, kind: DensityKind, label: str | None = None) -> str:
+    """Question title of a Detailed results chart (`label`: multi-cell)."""
+    _check_density_kind(kind)
+    if kind == 'icpa':
+      title = 'What did each incremental conversion cost?'
+    elif kind == 'lift':
+      title = 'How large is the lift, and how sure are we?'
+    elif self.response_is_value:
+      title = 'What did each unit of spend return?'
+    else:
+      title = 'How many conversions did each unit of spend buy?'
+    return f'{title} — {label}' if label else title
+
+  def density_x_title(self, kind: DensityKind) -> str:
+    """X-axis title of a Detailed results chart."""
+    _check_density_kind(kind)
+    if kind == 'icpa':
+      currency = f' ({self.currency_symbol})' if self.currency_symbol else ''
+      return f'Cost per incremental conversion{currency}'
+    if kind == 'lift':
+      return 'Lift (% of counterfactual)'
+    name = 'iROAS' if self.response_is_value else 'iCPD'
+    return f'Incremental {self.kpi} {self.per_spend_unit} ({name})'
+
+  def density_guide(
+      self, kind: DensityKind, level: float, mentions_icpa: bool
+  ) -> str:
+    """'How to read' text of a Detailed results chart.
+
+    Args:
+      kind: The chart.
+      level: Confidence level.
+      mentions_icpa: Whether the lift guide notes when the iCPA chart shows
+        (count mode with a usable iCPD).
+
+    Returns:
+      The reading guide.
+    """
+    _check_density_kind(kind)
+    ci = f'{level:.0%} CI'
+    if kind == 'lift':
+      guide = (
+          'Curve: the likely values of the percentage lift (incremental'
+          f' {self.kpi} as a share of the counterfactual); shaded: its {ci};'
+          ' solid line: the point estimate; grey dashed: zero.'
+      )
+      if mentions_icpa:
+        guide += (
+            ' The cost per incremental conversion is shown only when the lift'
+            ' is significantly positive.'
+        )
+      return guide
+    target = self.target_cpic is not None
+    if kind == 'icpa':
+      guide = (
+          'Curve: the likely values of the cost per incremental conversion'
+          f' (iCPA); shaded: its {ci}; solid line: the point estimate'
+      )
+      return guide + ('; green dashed: your target.' if target else '.')
+    name = 'iROAS' if self.response_is_value else 'iCPD'
+    guide = (
+        f'Curve: the likely values of {name}; shaded: its {ci}; solid line:'
+        ' the point estimate; grey dashed: zero'
+    )
+    if not target:
+      return guide + '.'
+    if self.response_is_value:
+      return guide + '; green dashed: your target iROAS (1 ÷ target iCPA).'
+    return guide + (
+        '; green dashed: your target iCPA expressed per unit of spend'
+        ' (1 ÷ iCPA).'
+    )
+
+  def density_takeaway(
+      self,
+      kind: DensityKind,
+      estimate: tuple[float, float, float],
+      level: float,
+  ) -> str:
+    """Takeaway of a Detailed results chart.
+
+    Args:
+      kind: The chart.
+      estimate: Point estimate and CI bounds in the displayed units.
+      level: Confidence level.
+
+    Returns:
+      For example 'Most likely $0.36 per incremental conversion (90% CI
+      $0.33–$0.98), within your $1.00 target even in the worst case.'.
+    """
+    _check_density_kind(kind)
+    point, lower, upper = estimate
+    ci = f'{level:.0%} CI'
+    # An estimate outside its own interval (Card 1's NEEDS REVIEW), with the
+    # same relative tolerance as report_data's interval check.
+    tolerance = 1e-6 * abs(point)
+    if not lower - tolerance <= point <= upper + tolerance:
+      digits = 2 if self.response_is_value else icpd_digits(point)
+
+      def fmt(value: float) -> str:
+        if kind == 'icpa':
+          return self.efficiency(value)
+        if kind == 'lift':
+          return format_percent(value, 1, signed=True)
+        return format_number(value, digits)
+
+      return (
+          f'Most likely {fmt(point)}, outside its {ci} ({fmt(lower)} to'
+          f' {fmt(upper)}), so review it first.'
+      )
+    if kind == 'icpa':
+      versus = ''
+      digits = 2
+      if self.target_cpic is not None:
+        # Enough decimals that a missed target never reads as met or tied.
+        digits = max(self._pair_digits(v)[1] for v in (point, upper))
+        target = self.efficiency(self.target_cpic, digits)
+        # As displayed and as on the iCPA tile (meets_target()).
+        if self.meets_target(upper):
+          versus = f', within your {target} target even in the worst case'
+        elif self.meets_target(point):
+          versus = (
+              f', within your {target} target, but its interval reaches above'
+              ' it'
+          )
+        else:
+          versus = f', above your {target} target'
+      mid = self.efficiency(point, max(self._pair_digits(point)[0], digits))
+      low = self.efficiency(lower, digits)
+      high = self.efficiency(upper, max(self._pair_digits(upper)[0], digits))
+      return (
+          f'Most likely {mid} per incremental conversion'
+          f' ({ci} {low}–{high}){versus}.'
+      )
+    if kind == 'lift':
+      ending = '.'
+      if lower <= 0 <= upper:
+        ending = '; the interval includes zero, so no effect can be confirmed.'
+      pct = [format_percent(v, 1, signed=True) for v in (point, lower, upper)]
+      return f'Most likely {pct[0]} ({ci} {pct[1]} to {pct[2]}){ending}'
+    # iROAS like the efficiency tile (2 decimals); iCPD with enough decimals
+    # that small values do not round to zero.
+    digits = 2 if self.response_is_value else icpd_digits(point)
+    low, mid, high = (format_number(v, digits) for v in (lower, point, upper))
+    versus = ''
+    target = self._target_efficiency()
+    # Value mode has no iCPA chart, so the iROAS chart gives the verdict.
+    if self.response_is_value and target is not None:
+      digits = max(self._pair_digits(v)[1] for v in (point, lower))
+      goal = self.efficiency(target, digits)
+      mid = self.efficiency(point, max(self._pair_digits(point)[0], digits))
+      low = self.efficiency(lower, max(self._pair_digits(lower)[0], digits))
+      high = self.efficiency(upper, digits)
+      if self.meets_target(lower):
+        versus = f', at or above your {goal} target even in the worst case'
+      elif self.meets_target(point):
+        versus = (
+            f', at or above your {goal} target, but its interval reaches'
+            ' below it'
+        )
+      else:
+        versus = f', below your {goal} target'
+    return f'Most likely {mid} ({ci} {low} to {high}){versus}.'
+
+  def equation(
+      self,
+      experiment_type: api.ExperimentType,
+      totals: tuple[float, float],
+      lift: api.Estimate,
+      level: float,
+  ) -> str:
+    """Equation strip of the Detailed results card.
+
+    Args:
+      experiment_type: Experiment type of the cell.
+      totals: Observed and counterfactual treatment totals.
+      lift: Incremental conversions estimate.
+      level: Confidence level.
+
+    Returns:
+      For example '921.4k Observed in treatment geos − 888.1k Counterfactual
+      (expected) = 33.3k Incremental · 90% CI [12.2k, 36.6k]'.
+    """
+    observed = f'{self.count(totals[0])} Observed in treatment geos'
+    if experiment_type == api.ExperimentType.GO_DARK:
+      expr = (
+          f'{self.count(totals[1])} Counterfactual (expected had ads kept'
+          f' running) − {observed}'
+      )
+    else:
+      expr = f'{observed} − {self.count(totals[1])} Counterfactual (expected)'
+    return (
+        f'{expr} = {self.count(lift.point_estimate)} Incremental ·'
+        f' {level:.0%} CI [{self.count(lift.lower_bound)},'
+        f' {self.count(lift.upper_bound)}]'
     )
 
 
