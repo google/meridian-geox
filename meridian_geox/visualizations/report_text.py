@@ -18,9 +18,10 @@ Keeping all user-facing wording here makes the reports consistent and lets the
 wording be reviewed and tested in one place.
 """
 
-from collections.abc import Sequence
+from collections.abc import Callable, Mapping, Sequence
 import dataclasses
 import datetime
+import enum
 import math
 import types
 from typing import NamedTuple, Optional
@@ -91,6 +92,7 @@ _DOCS = 'https://developers.google.com/meridian/geox'
 DOCS_INTRO_TO_DESIGN = f'{_DOCS}/intro-to-design'
 DOCS_EXPERIMENT_TYPES = f'{_DOCS}/types-of-experiments'
 DOCS_DATA_QUALITY = f'{_DOCS}/data-validation-and-quality-checks'
+DOCS_INTRO_TO_ANALYSIS = f'{_DOCS}/analysis-outputs'
 
 CHANCE_LEGEND = 'High ≥ 80% · Medium 50–80% · Low < 50%'
 
@@ -103,8 +105,8 @@ def _non_finite(value: Optional[float]) -> str:
 
 
 def _is_zero(text: str) -> bool:
-  """Whether a formatted number shows only zeros (so it gets no sign)."""
-  return not any(c in '123456789' for c in text)
+  """Whether a formatted number shows only zeros ('n/a' and '∞' do not)."""
+  return '0' in text and not any(c in '123456789' for c in text)
 
 
 def short_money(value: Optional[float], currency_symbol: str = '') -> str:
@@ -253,6 +255,47 @@ def icpd_pair_digits(
       and round(value, value_digits) >= round(target, target_digits)
   ):
     if round(value, value_digits) >= target:
+      value_digits += 1
+    else:
+      target_digits += 1
+      value_digits = max(value_digits, target_digits)
+  return value_digits, target_digits
+
+
+def efficiency_pair_digits(
+    value: float,
+    target: float,
+    *,
+    meets_target: bool,
+    higher_is_better: bool,
+    min_digits: int = 2,
+) -> tuple[int, int]:
+  """Returns `(value_digits, target_digits)` for an iCPA or iROAS by its target.
+
+  Both start at `min_digits`. When `value` misses `target`, digits are added
+  until the rounded value prints on the missing side of the rounded target
+  (above it for an iCPA, below it for an iROAS), so a miss never reads as a
+  tie or a pass, e.g. '$1.004' against a '$1.00' target. Only float precision
+  caps this, as in `icpd_pair_digits`.
+
+  Args:
+    value: Finite iCPA (or iROAS).
+    target: Finite positive target on the same scale.
+    meets_target: Whether `value` meets `target`.
+    higher_is_better: True for an iROAS, False for an iCPA.
+    min_digits: Decimals shown when the rounded values already disagree.
+  """
+  # Compare on a scale where higher is better, as for an iCPD.
+  sign = 1.0 if higher_is_better else -1.0
+  signed_value, signed_target = sign * value, sign * target
+  value_digits = target_digits = min_digits
+  while (
+      not meets_target
+      and value_digits < _MAX_FLOAT_DIGITS
+      and round(signed_value, value_digits)
+      >= round(signed_target, target_digits)
+  ):
+    if round(signed_value, value_digits) >= signed_target:
       value_digits += 1
     else:
       target_digits += 1
@@ -986,6 +1029,8 @@ def launch_plan_steps(
 _CI_LINE = '{level:.0%} CI: {lower} – {upper}'
 
 _MAX_ISSUE_GEO_NAMES = 5
+# Relative tolerance of efficiency target checks, as in report_data.
+_GOAL_REL_TOL = 1e-9
 _STATUS_ICONS = types.MappingProxyType({True: '✓', False: '⚠', None: ''})
 SPEND_PACING_TITLE = 'How did spend behave during the test?'
 CUMULATIVE_TITLE = 'Cumulative effect'
@@ -1100,6 +1145,14 @@ def geo_map_takeaway(
   return '; '.join(parts) + '.'
 
 
+def _issue_problem(experiment_type: api.ExperimentType) -> str:
+  """What flagged treatment geos did wrong, e.g. 'kept spending'."""
+  return {
+      api.ExperimentType.GO_DARK: 'kept spending',
+      api.ExperimentType.HEAVY_UP: 'did not increase spend',
+  }.get(experiment_type, 'had no campaign spend')
+
+
 def _spend_move(observed_change: float) -> str:
   """Returns the spend movement verb phrase for a finite `observed_change`."""
   abs_pct = format_percent(abs(observed_change), 0)
@@ -1110,6 +1163,173 @@ def _spend_move(observed_change: float) -> str:
   return f'rose {format_percent(observed_change, 0, signed=True)}'
 
 
+# --------------------------------------------------------------------------
+# Analysis readout.
+# --------------------------------------------------------------------------
+
+ANALYSIS_REPORT_TITLE = 'GeoX experiment analysis'
+EXECUTIVE_SUMMARY_TITLE = 'Executive summary'
+
+
+INCOMPLETE_NOTE = (
+    'The analysis window covers {observed} of the {planned} planned test'
+    ' {unit}. Re-run analyze() with analysis_end_date on or after'
+    ' {rerun_from:%Y-%m-%d} for the full result.'
+)
+IMPLIED_SPEND_DETAIL = 'implied by the estimates, no interval'
+EFFICIENCY_NOT_ESTIMABLE = 'needs a significant lift'
+ESTIMATES_TOGGLE = 'Show confidence intervals and p-values'
+ESTIMATES_NOTE = 'Key metrics first.'
+EXECUTION_TITLE = 'Observed spend during the test'
+UNVERIFIED_SPEND_NOTE = (
+    'Observed from input spend data; verify against your original test plan.'
+)
+_REVIEW_STEP = (
+    'Review the estimate and the checks below before using this result for'
+    ' budget decisions or MMM calibration.'
+)
+_DETECT_STEP = (
+    'plan a larger spend change, longer test, or more treatment regions to'
+    ' detect smaller effects.'
+)
+
+
+class Effect(enum.Enum):
+  """What a cell's lift estimate and its confidence interval (CI) show.
+
+  MIXED: the CI excludes zero but the p-value is not significant.
+  """
+
+  LIFT = 'lift'
+  DECREASE = 'decrease'
+  OUTSIDE_CI = 'outside CI'
+  INCONCLUSIVE = 'inconclusive'
+  MIXED = 'mixed'
+
+
+# Effects to review before use (the v3 'NEEDS REVIEW' verdict).
+REVIEW_EFFECTS = frozenset({Effect.DECREASE, Effect.OUTSIDE_CI})
+# Detail of the extra conversions tile, by effect ('{} {}': the analysed
+# periods and their unit, e.g. '37' and 'days').
+EXTRA_DETAIL = types.MappingProxyType({
+    Effect.LIFT: 'over {count} analysed {unit}',
+    Effect.DECREASE: 'significant decrease',
+    Effect.OUTSIDE_CI: 'outside its confidence interval',
+})
+NOT_SIGNIFICANT_DETAIL = 'not statistically significant'
+LIFT_DETAIL = 'vs. expected without the change'
+GO_DARK_LIFT_DETAIL = 'share of treatment-geo {} driven by ads'
+
+
+@dataclasses.dataclass(frozen=True)
+class _ValueText:
+  """Wording that depends on whether conversions are monetary value.
+
+  The KPI name itself is `AnalysisText.kpi`.
+
+  Attributes:
+    label: Efficiency label, 'iCPA' or 'iROAS'.
+    efficiency_name: Efficiency name in sentences, e.g. 'incremental CPA'.
+    efficiency_metric: Name of the efficiency row of the estimates table.
+    efficiency_tile: Title of the efficiency tile.
+    formula: Efficiency definition; '{spend}' takes the spend term.
+    icpd_metric: Name of the iCPD row of the estimates table.
+    how: 'How many' or 'How much', for the effect totals chart title.
+    totals_verb: Verb for the observed total, e.g. 'converted'.
+  """
+
+  label: str
+  efficiency_name: str
+  efficiency_metric: str
+  efficiency_tile: str
+  formula: str
+  icpd_metric: str
+  how: str
+  totals_verb: str
+
+
+_IROAS_METRIC = 'iROAS (incremental conversion value per unit of spend)'
+_VALUE_TEXT: Mapping[bool, _ValueText] = types.MappingProxyType({
+    False: _ValueText(
+        label='iCPA', efficiency_name='incremental CPA',
+        efficiency_metric='iCPA (cost per incremental conversion)',
+        efficiency_tile='Cost per extra conversion',
+        formula='iCPA = {spend} ÷ extra conversions.',
+        icpd_metric=(
+            'iCPD (incremental conversions per unit of spend; iCPA = 1 / iCPD)'
+        ),
+        how='How many',
+        totals_verb='converted',
+    ),
+    True: _ValueText(
+        label='iROAS', efficiency_name='incremental ROAS',
+        efficiency_metric=_IROAS_METRIC,
+        efficiency_tile='Return per unit of spend',
+        formula='iROAS = incremental conversion value ÷ {spend}.',
+        icpd_metric=_IROAS_METRIC,
+        how='How much',
+        totals_verb='generated',
+    ),
+})
+
+
+def ci_line(
+    level: float, lower: float, upper: float, fmt: Callable[[float], str]
+) -> str:
+  """'90% CI: 600 – 1.4k'; a one-sided CI reads '90% CI: at least 600'."""
+  # Only a one-sided CI (an unbounded side in its own direction).
+  if upper == math.inf and math.isfinite(lower):
+    return f'{level:.0%} CI: at least {fmt(lower)}'
+  if lower == -math.inf and math.isfinite(upper):
+    return f'{level:.0%} CI: at most {fmt(upper)}'
+  return _CI_LINE.format(level=level, lower=fmt(lower), upper=fmt(upper))
+
+
+def _expected(experiment_type: api.ExperimentType | None) -> str:
+  """How the counterfactual reads: 'expected without the change'."""
+  if experiment_type == api.ExperimentType.GO_DARK:
+    return 'expected had ads kept running'
+  return 'expected without the change'
+
+
+def _finite(value: float | None) -> float | None:
+  """`value`, or None when it is missing or not finite."""
+  return value if value is not None and math.isfinite(value) else None
+
+
+def _progress(
+    days: tuple[int, int], weekly: bool
+) -> tuple[int, int, str]:
+  """(done, planned, unit) of an interim readout, in weeks when weekly."""
+  done, planned = days
+  if weekly and done % 7 == 0 and planned % 7 == 0:
+    return done // 7, planned // 7, 'week'
+  return done, planned, 'day'
+
+
+@dataclasses.dataclass(frozen=True)
+class CellResult:
+  """What the Executive summary says about one cell.
+
+  Attributes:
+    label: Cell label, e.g. 'Treatment 1'.
+    experiment_type: Experiment type of the cell.
+    effect: What the lift estimate and its CI show.
+    lift: Incremental conversions (or value).
+    percent_upper: Upper CI bound of the relative lift.
+    efficiency: iCPA (iROAS) point, or None when not meaningful.
+    anomaly: Whether spend did not change as the experiment type requires.
+  """
+
+  label: str
+  experiment_type: api.ExperimentType
+  effect: Effect
+  lift: float
+  percent_upper: float
+  efficiency: float | None
+  anomaly: bool = False
+
+
 @dataclasses.dataclass(frozen=True)
 class AnalysisText:
   """Number formats and narrative copy for GeoX analysis report cards.
@@ -1118,11 +1338,13 @@ class AnalysisText:
     response_is_value: Whether conversions represent monetary value.
     currency_symbol: Symbol prefixed to monetary values (e.g. `'$'`).
     period_unit: Singular period unit (`'day'` or `'week'`).
+    target_cpic: Target iCPA (cost per incremental conversion), if any.
   """
 
   response_is_value: bool = False
   currency_symbol: str = ''
   period_unit: str = 'day'
+  target_cpic: float | None = None
 
   @property
   def kpi(self) -> str:
@@ -1134,12 +1356,6 @@ class AnalysisText:
 
   def _cadence(self) -> str:
     return _cadence(self.period_unit).capitalize()
-
-  def _approx(self, value: float) -> str:
-    formatted = self.count(value)
-    if formatted.startswith('-'):
-      return f'about {formatted}'
-    return f'~{formatted}'
 
   def count(self, value: Optional[float]) -> str:
     """Formats a compact count or monetary value (e.g. `'32.5k'`, `'$1.5k'`)."""
@@ -1183,11 +1399,16 @@ class AnalysisText:
               upper=self.count(upper),
           )
       )
+    test = self._about(point, f'extra {self.kpi}')
+    cooldown = f'{periods[1]}-{self.period_unit} cooldown ({dates})'
+    if cooldown_effect < 0 and not _is_zero(self.count(cooldown_effect)):
+      less = 'less' if self.response_is_value else 'fewer'
+      after = f'~{self.count(-cooldown_effect)} {less} {self.kpi} in'
+    else:
+      after = f'~{self.count(cooldown_effect)} delayed {self.kpi} captured in'
     return (
-        f'Includes {self._approx(point)} extra {self.kpi} during the'
-        f' {periods[0]}-{self.period_unit} test{interval} and'
-        f' {self._approx(cooldown_effect)} delayed {self.kpi} captured in the'
-        f' {periods[1]}-{self.period_unit} cooldown ({dates}).'
+        f'Includes {test} during the {periods[0]}-{self.period_unit}'
+        f' test{interval} and {after} the {cooldown}.'
     )
 
   def counterfactual_intro(
@@ -1241,10 +1462,9 @@ class AnalysisText:
     """Returns the takeaway sentence under the trajectory chart."""
     if experiment_type == api.ExperimentType.GO_DARK:
       effect = counterfactual - observed
-      expected = 'expected had ads kept running'
     else:
       effect = observed - counterfactual
-      expected = 'expected without the change'
+    expected = _expected(experiment_type)
     units = self._plural_unit(observed_periods)
     if (
         math.isfinite(observed)
@@ -1344,10 +1564,7 @@ class AnalysisText:
     )
 
     if issue_geos:
-      problem = {
-          api.ExperimentType.GO_DARK: 'kept spending',
-          api.ExperimentType.HEAVY_UP: 'did not increase spend',
-      }.get(experiment_type, 'had no campaign spend')
+      problem = _issue_problem(experiment_type)
       noun = 'treatment geo' if len(issue_geos) == 1 else 'treatment geos'
       sample = format_name_sample(issue_geos, max_items=_MAX_ISSUE_GEO_NAMES)
       if observed_change is None:
@@ -1610,6 +1827,522 @@ class AnalysisText:
         has_pretest_data,
         treatment_scope='across all treatment geos',
         hover_noun='geo',
+    )
+
+  def test_objective(
+      self,
+      experiment_types: Sequence[api.ExperimentType],
+      counts: tuple[int, int],
+      start: datetime.date,
+      days: tuple[int, int],
+      cooldown_days: int = 0,
+  ) -> str:
+    """Test objective shown above the Executive summary.
+
+    Args:
+      experiment_types: Experiment type of each cell.
+      counts: Numbers of treatment and control geos.
+      start: First test day.
+      days: Calendar test days covered by the analysis window and planned
+        test days (as in `banner` and `verdict_tile`).
+      cooldown_days: Calendar cooldown days after the planned end.
+
+    Returns:
+      'Test objective: Measure incremental conversions from a 30-day …'.
+
+    Raises:
+      ValueError: If `experiment_types` is empty.
+    """
+    if not experiment_types:
+      raise ValueError('test_objective() needs at least one cell.')
+    test_days, planned_days = days
+    weekly = self.period_unit == 'week'
+    if len(experiment_types) == 1:
+      test = spend_terms(experiment_types[0]).type_label.lower() + ' test'
+    else:
+      test = f'{len(experiment_types)}-cell geo test'
+    planned_end = start + datetime.timedelta(days=planned_days - 1)
+    period = date_range(start, planned_end)
+    if test_days < planned_days:
+      done, planned, unit = _progress(days, weekly)
+      period += f'; interim readout, {unit} {done} of {planned}'
+    elif cooldown_days > 0:
+      period += f' + {_duration_modifier(cooldown_days, weekly)} cooldown'
+    return (
+        f'Test objective: Measure incremental {self.kpi} from a'
+        f' {_duration_modifier(planned_days, weekly)} {test} ({period}) across'
+        f' {counts[0]} treatment and {counts[1]} control regions.'
+    )
+
+  @property
+  def words(self) -> _ValueText:
+    """Wording of the conversions (or conversion value) mode."""
+    return _VALUE_TEXT[self.response_is_value]
+
+  def short(self, value: float | None) -> str:
+    """Compact monetary value, e.g. '$1.2k'."""
+    return short_money(value, self.currency_symbol)
+
+  def efficiency(self, value: float, digits: int = 2) -> str:
+    """Formats an iCPA (money) or iROAS (ratio)."""
+    if self.response_is_value:
+      return format_number(value, digits)
+    return format_money(value, self.currency_symbol, digits)
+
+  def formula(self, experiment_type: api.ExperimentType | None) -> str:
+    """'iCPA = campaign spend ÷ extra conversions.' (None: multi-cell)."""
+    spend = spend_terms(experiment_type).label.lower()
+    return self.words.formula.format(spend=spend)
+
+  def _target_efficiency(self) -> float | None:
+    """Target iCPA, or target iROAS (`1 / target_cpic`) in value mode."""
+    if self.target_cpic is None:
+      return None
+    return 1 / self.target_cpic if self.response_is_value else self.target_cpic
+
+  def meets_target(self, value: float) -> bool | None:
+    """Whether an iCPA (iROAS) meets the target (None: no check).
+
+    As in `report_data.cumulative_efficiency_summary`, the target is the iCPA
+    `target_cpic`, or the iROAS `1 / target_cpic` in value mode, compared
+    within a relative float tolerance.
+
+    Args:
+      value: iCPA, or iROAS in value mode.
+
+    Returns:
+      Whether `value` meets the target, or None without a target or for NaN.
+    """
+    target = self._target_efficiency()
+    if target is None or math.isnan(value):
+      return None
+    if self.response_is_value:
+      return value >= target * (1 - _GOAL_REL_TOL)
+    return value <= target * (1 + _GOAL_REL_TOL)
+
+  def _pair_digits(self, value: float) -> tuple[int, int]:
+    """Decimals of an iCPA (iROAS) and its target next to each other."""
+    target = self._target_efficiency()
+    met = self.meets_target(value)
+    if target is None or met is None or not math.isfinite(value):
+      return 2, 2
+    return efficiency_pair_digits(
+        value, target, meets_target=met,
+        higher_is_better=self.response_is_value,
+    )
+
+  def efficiency_vs_target(self, value: float) -> str:
+    """Formats an iCPA (iROAS) shown next to its target.
+
+    Like `efficiency`, with more decimals when 2 would make a missed target
+    read as met or tied (for example '$1.004' against a '$1.00' target).
+
+    Args:
+      value: iCPA, or iROAS in value mode.
+
+    Returns:
+      The formatted value.
+    """
+    return self.efficiency(value, self._pair_digits(value)[0])
+
+  def target_phrase(self, value: float) -> str:
+    """'within your $1.00 target' (or '' without a target).
+
+    The target gets the decimals that `efficiency_vs_target(value)` needs.
+
+    Args:
+      value: iCPA, or iROAS in value mode.
+
+    Returns:
+      The phrase, or '' without a target.
+    """
+    met = self.meets_target(value)
+    target = self._target_efficiency()
+    if met is None or target is None:
+      return ''
+    if self.response_is_value:
+      where = 'at or above' if met else 'below'
+    else:
+      where = 'within' if met else 'above'
+    digits = self._pair_digits(value)[1]
+    return f'{where} your {self.efficiency(target, digits)} target'
+
+  def incomplete_note(
+      self, observed: int, planned: int, rerun_from: datetime.date
+  ) -> str:
+    """Note that the analysis window ends before the planned test does.
+
+    Args:
+      observed: Test periods covered by the analysis window.
+      planned: Planned test periods.
+      rerun_from: First `analysis_end_date` that covers the whole test.
+
+    Returns:
+      For example 'The analysis window covers 14 of the 30 planned test days.
+      Re-run analyze() ...'.
+    """
+    return INCOMPLETE_NOTE.format(
+        observed=observed, planned=planned,
+        unit=self._plural_unit(planned), rerun_from=rerun_from,
+    )
+
+  def extra_detail(self, effect: Effect, periods: int) -> str:
+    """Detail line of the Extra conversions tile.
+
+    Args:
+      effect: Effect of the cell.
+      periods: Analysed periods.
+
+    Returns:
+      For example 'over 37 analysed days' for a lift.
+    """
+    return EXTRA_DETAIL.get(effect, NOT_SIGNIFICANT_DETAIL).format(
+        count=periods, unit=self._plural_unit(periods)
+    )
+
+  def _about(self, value: float, kpi: str) -> str:
+    """'~1.0k {kpi}', or 'a decrease of ~1.0k conversions' below zero."""
+    if value < 0 and not _is_zero(self.count(value)):
+      return f'a decrease of ~{self.count(-value)} {self.kpi}'
+    return f'~{self.count(value)} {kpi}'
+
+  def banner(
+      self, cells: Sequence[CellResult], level: float,
+      days: tuple[int, int], planned_end: datetime.date,
+  ) -> tuple[str, str]:
+    """Headline and body of the verdict banner.
+
+    Args:
+      cells: Result of each cell, in cell order.
+      level: Confidence level.
+      days: Test days covered by the analysis window and planned test days.
+      planned_end: Last planned test day.
+
+    Returns:
+      (headline, body), e.g. 'Your Holdback campaign drove ~33.3k incremental
+      conversions, at $0.36 incremental CPA' and the suggested next step.
+
+    Raises:
+      ValueError: If `cells` is empty.
+    """
+    if not cells:
+      raise ValueError('banner() needs at least one cell.')
+    test_days, planned_days = days
+    too_early = test_days < planned_days
+    title, sentences = self._headline(cells, level, too_early)
+    step = self._next_step(cells, too_early, planned_end)
+    sentences.append(f'Suggested next step: {step}')
+    if too_early:
+      done, planned, unit = _progress(days, self.period_unit == 'week')
+      sentences.append(
+          f'Results cover {done} of {planned} planned test {unit}s and may'
+          ' change.'
+      )
+    flagged = [c.label for c in cells if c.anomaly]
+    if flagged:
+      where = f' in {", ".join(flagged)}' if len(cells) > 1 else ''
+      sentences.append(
+          f'⚠ Observed spend anomaly{where}; review "{EXECUTION_TITLE}"'
+          ' below before acting on this.'
+      )
+    return title, ' '.join(sentences)
+
+  def _headline(
+      self, cells: Sequence[CellResult], level: float, too_early: bool
+  ) -> tuple[str, list[str]]:
+    """Banner headline and the sentences that explain it."""
+    kpi = f'incremental {self.kpi}'
+    if len(cells) > 1:
+      prefix = ''
+      if too_early:
+        prefix = 'Too early to call · '
+      elif any(c.effect in REVIEW_EFFECTS for c in cells):
+        prefix = 'Needs review · '
+      clauses = [self._cell_clause(c, kpi, too_early) for c in cells]
+      return prefix + '; '.join(clauses), []
+    (cell,) = cells
+    eff = cell.efficiency
+    at = '' if eff is None else (
+        f', at {self.efficiency(eff)} {self.words.efficiency_name}'
+    )
+    campaign = f'{spend_terms(cell.experiment_type).type_label} campaign'
+    if too_early:
+      amount = self._about(cell.lift, f'estimated {kpi}')
+      return f'Too early to call · {amount} so far{at}', []
+    if cell.effect is Effect.LIFT:
+      return f'Your {campaign} drove ~{self.count(cell.lift)} {kpi}{at}', []
+    if cell.effect is Effect.DECREASE:
+      return (
+          f'Needs review · your {campaign} showed a statistically'
+          f' significant decrease of ~{self.count(-cell.lift)}'
+          f' {self.kpi}'
+      ), []
+    if cell.effect is Effect.OUTSIDE_CI:
+      return (
+          f'Needs review · the {kpi} estimate for your {campaign} falls'
+          ' outside its confidence interval'
+      ), []
+    if cell.effect is Effect.MIXED:
+      sentence = (
+          'The confidence interval excludes zero, but the p-value is not'
+          ' significant, so the effect is not statistically significant.'
+      )
+    else:
+      sentence = (
+          'The estimated effect is not statistically significant, so the'
+          ' data are consistent with no effect.'
+      )
+    sentences = [sentence]
+    upper = cell.percent_upper
+    if upper == math.inf:
+      sentences.append(
+          'The confidence interval sets no upper bound on the lift.'
+      )
+    elif upper > 0:
+      sentences.append(
+          f'Lifts larger than about {format_percent(upper, 1)} are unlikely'
+          f' (the top of the {level:.0%} CI); smaller effects cannot be ruled'
+          ' out.'
+      )
+    return (
+        f'No statistically significant {kpi} detected for your {campaign}',
+        sentences,
+    )
+
+  def _cell_clause(self, cell: CellResult, kpi: str, too_early: bool) -> str:
+    """One cell's part of a multi-cell headline."""
+    ads = cell.experiment_type == api.ExperimentType.GO_DARK
+    if cell.effect is Effect.LIFT:
+      per = '' if cell.efficiency is None else (
+          f', {self.efficiency(cell.efficiency)} {self.words.label}'
+      )
+      verb = 'drove'
+      if too_early:
+        verb = 'are driving' if ads else 'is driving'
+      amount = f'~{self.count(cell.lift)} {kpi}' + (
+          ' so far' if too_early else ''
+      )
+      return f'{cell.label}{" ads" if ads else ""} {verb} {amount}{per}'
+    if too_early:
+      amount = self._about(cell.lift, f'estimated {kpi}')
+      return f'{cell.label}: {amount} so far'
+    if cell.effect is Effect.DECREASE:
+      return (
+          f'{cell.label}: statistically significant decrease of'
+          f' ~{self.count(-cell.lift)} {self.kpi}'
+      )
+    if cell.effect is Effect.OUTSIDE_CI:
+      return f'{cell.label}: estimate outside its confidence interval'
+    return f'{cell.label}: no statistically significant {kpi}'
+
+  def _next_step(
+      self, cells: Sequence[CellResult], too_early: bool,
+      planned_end: datetime.date,
+  ) -> str:
+    """The suggested next step of the banner."""
+    if too_early:
+      return (
+          f'Wait until the planned test end ({planned_end:%Y-%m-%d}) and'
+          ' re-run analyze() before making budget decisions or calibrating'
+          ' your MMM.'
+      )
+    effects = {c.effect for c in cells}
+    if effects & REVIEW_EFFECTS:
+      return _REVIEW_STEP
+    if len(cells) > 1:
+      if effects == {Effect.LIFT}:
+        return (
+            'Compare each cell’s incremental efficiency against your targets'
+            ' and use the experiment findings to inform future budget'
+            ' allocation and MMM calibration.'
+        )
+      if Effect.LIFT in effects:
+        return (
+            'Use the confirmed cells’ results for budget decisions and MMM'
+            ' calibration; treat the inconclusive cells’ confidence intervals'
+            ' as bounds.'
+        )
+      return (
+          'Use each cell’s confidence interval to inform future budget'
+          f' decisions, or {_DETECT_STEP}'
+      )
+    (cell,) = cells
+    if cell.effect is not Effect.LIFT:
+      if 0 < cell.percent_upper < math.inf:
+        return (
+            'Use this bound to inform future budget decisions, or'
+            f' {_DETECT_STEP}'
+        )
+      return _DETECT_STEP[0].upper() + _DETECT_STEP[1:]
+    step = (
+        'Use these findings and confidence intervals to inform future budget'
+        ' decisions and MMM calibration.'
+    )
+    eff = cell.efficiency
+    target = self.target_phrase(eff) if eff is not None else ''
+    if not target or eff is None:
+      return step
+    name = self.words.efficiency_name
+    return (
+        f'{name[0].upper()}{name[1:]} ({self.efficiency_vs_target(eff)}) is'
+        f' {target}.'
+        f' {step}'
+    )
+
+  def verdict_tile(
+      self, cell: CellResult, multi: bool, days: tuple[int, int]
+  ) -> tuple[str, str]:
+    """Title and detail of the verdict tile.
+
+    Args:
+      cell: Result of the cell.
+      multi: Whether the report has several cells (the title names the cell).
+      days: Test periods covered by the analysis window and planned periods.
+
+    Returns:
+      (title, detail), e.g. ('Did it drive extra conversions?', 'A
+      statistically significant lift in conversions.').
+    """
+    kpi = self.kpi
+    title = f'{cell.label}: extra {kpi}?' if multi else (
+        f'Did it drive extra {kpi}?'
+    )
+    if days[0] < days[1]:
+      lift = 'a' if cell.effect is Effect.LIFT else 'no'
+      done, planned, unit = _progress(days, self.period_unit == 'week')
+      detail = (
+          f'{unit.capitalize()} {done} of {planned}: {lift} significant lift'
+          ' so far.'
+      )
+    else:
+      detail = {
+          Effect.LIFT: f'A statistically significant lift in {kpi}.',
+          Effect.DECREASE: f'A statistically significant decrease in {kpi}.',
+          Effect.OUTSIDE_CI: (
+              'The estimate falls outside its confidence interval; review'
+              ' before use.'
+          ),
+          Effect.MIXED: (
+              'No statistically significant effect (the interval and the'
+              ' p-value disagree).'
+          ),
+      }.get(cell.effect, 'No statistically significant effect.')
+    if cell.anomaly:
+      detail += ' ⚠ Observed spend anomaly (see below).'
+    return title, detail
+
+  def execution_lines(
+      self, experiment_type: api.ExperimentType, has_spend: bool,
+      changes: tuple[float | None, float | None],
+      planned_change: float | None, issue_geos: Sequence[str],
+  ) -> list[str]:
+    """Observed spend sentence of one cell, then the flagged geos, if any.
+
+    The arguments mirror `report_data.ExecutionCheck`; a missing or
+    non-finite change gives no comparison.
+
+    Args:
+      experiment_type: Experiment type of the cell.
+      has_spend: Whether spend data was passed.
+      changes: Treatment and control spend change vs. pretest.
+      planned_change: Planned treatment spend change, if any.
+      issue_geos: Display names of flagged treatment geos.
+
+    Returns:
+      The lines shown under "Observed spend during the test".
+    """
+    if not has_spend:
+      return [
+          'No spend data was passed, so the report cannot show how spend'
+          ' changed during the test.'
+      ]
+
+    def pct(value: float, signed: bool = False) -> str:
+      return format_percent(value, 0, signed)
+
+    treatment, control = _finite(changes[0]), _finite(changes[1])
+    planned = _finite(planned_change)
+    problem = _issue_problem(experiment_type)
+    sample = format_name_sample(issue_geos, _MAX_ISSUE_GEO_NAMES)
+    flagged = [
+        f'{_plural(len(issue_geos), "treatment geo")} {problem}: {sample}.'
+    ] if issue_geos else []
+    if treatment is None:
+      return [
+          'Treatment geos had no pretest spend to compare against.', *flagged
+      ]
+    if _is_zero(pct(treatment)):
+      move = 'stayed flat'
+    elif experiment_type == api.ExperimentType.HEAVY_UP:
+      move = f'changed {pct(treatment, True)}'
+    else:
+      move = _spend_move(treatment)
+    spend = f'Treatment {_cadence(self.period_unit)} spend'
+    if issue_geos:
+      return [
+          f'{spend} {move} overall, but some treatment geos {problem}.',
+          *flagged,
+      ]
+    sentence = f'{spend} {move} vs. pretest'
+    if control is not None:
+      sentence += ' while control ' + (
+          'stayed flat' if _is_zero(pct(control))
+          else f'changed {pct(control, True)}'
+      )
+    if planned is not None:
+      plan = pct(planned, True)
+      if _is_zero(plan):
+        plan = 'no change'
+      elif planned < 0:
+        plan = f'{pct(-planned)} reduction'
+      sentence += f' (planned {plan})'
+    return [sentence + '.']
+
+  def totals_title(self, label: str | None = None) -> str:
+    """Title of the totals chart (`label`: the cell of a multi-cell test)."""
+    title = f'{self.words.how} extra {self.kpi} did the campaign drive?'
+    return f'{title} — {label}' if label else title
+
+  def totals_guide(self, experiment_type: api.ExperimentType) -> str:
+    """'How to read' text of the totals chart."""
+    kpi = self.kpi
+    return (
+        f'Left: total {kpi} in treatment geos during the test, as'
+        f' {_expected(experiment_type)} (counterfactual) and as observed.'
+        f' Right: the difference, i.e. incremental {kpi}, with its confidence'
+        ' interval. An interval that crosses zero means the effect is not'
+        ' statistically significant.'
+    )
+
+  def totals_takeaway(
+      self, cell: CellResult, totals: tuple[float, float],
+      lift: api.Estimate, level: float,
+  ) -> str:
+    """Takeaway under the totals chart (`totals`: observed, counterfactual)."""
+    low, high = lift.lower_bound, lift.upper_bound
+    interval = (ci_line(level, low, high, self.lift)
+                if math.isinf(low) or math.isinf(high)
+                else f'{level:.0%} CI {self.lift(low)} to {self.lift(high)}')
+    ending = '.'
+    if cell.effect is Effect.OUTSIDE_CI:
+      ending = '; the estimate falls outside its interval, so review it first.'
+    elif low <= 0 <= high:
+      ending = (
+          '; the interval includes zero, so the effect is not statistically'
+          ' significant.'
+      )
+    elif cell.effect is Effect.MIXED:
+      ending = (
+          '; the interval excludes zero, but the p-value is not significant.'
+      )
+    elif cell.effect is Effect.DECREASE:
+      ending = '; the whole interval is below zero (a significant decrease).'
+    return (
+        f'Treatment geos {self.words.totals_verb} {self.count(totals[0])}'
+        f' against {self.count(totals[1])}'
+        f' {_expected(cell.experiment_type)}:'
+        f' {self.lift(lift.point_estimate)} incremental {self.kpi}'
+        f' ({interval}){ending}'
     )
 
 
