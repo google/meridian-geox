@@ -28,6 +28,7 @@ from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_text
 from meridian_geox.visualizations import summarizer_base
 from meridian_geox.visualizations.templates import formatter
+import pandas as pd
 
 _SpendChanges = Sequence[tuple[str, api.ExperimentType, float, float | None]]
 _DEFAULT_MIN_R2 = 0.8
@@ -1294,6 +1295,231 @@ def design_checks_card(
       formatter.CardSpec(
           id='design-details',
           title=report_text.DESIGN_CHECKS_TITLE,
+          report_view='full_only',
+      ),
+      tuple(blocks),
+  )
+
+
+def _filename_tags(candidates: Sequence[_Candidate]) -> list[str]:
+  """Returns unique ASCII-safe filename tags, using 8-char prefixes if unique."""
+  safe_ids = [
+      ''.join(
+          ch
+          for ch in c.summary.design_id
+          if ch.isascii() and (ch.isalnum() or ch in ('-', '_'))
+      )
+      for c in candidates
+  ]
+  short_tags = [
+      safe[:8] or f'option_{c.summary.rank}'
+      for c, safe in zip(candidates, safe_ids, strict=True)
+  ]
+  if len(set(short_tags)) == len(short_tags):
+    return short_tags
+  full_tags = [
+      safe or f'option_{c.summary.rank}'
+      for c, safe in zip(candidates, safe_ids, strict=True)
+  ]
+  if len(set(full_tags)) == len(full_tags):
+    return full_tags
+  return [
+      f'{tag}_{c.summary.rank}'
+      for c, tag in zip(candidates, full_tags, strict=True)
+  ]
+
+
+def _candidate_roster_blocks(
+    cand: _Candidate,
+    *,
+    geo_metadata: Mapping[str, str],
+    include_note: bool = True,
+) -> tuple[formatter.Spec, ...]:
+  """Builds the collapsible geo roster and optional note for one candidate."""
+  summary = cand.summary
+  roster_rows: list[list[str]] = []
+  for group in report_data.geo_roster(cand.design):
+    ordered = sorted(
+        group.locations, key=lambda loc: (geo_metadata.get(loc, loc), loc)
+    )
+    geo_names = ', '.join(geo_metadata.get(loc, loc) for loc in ordered)
+    roster_rows.append([
+        group.label,
+        str(len(group.locations)),
+        report_text.format_percent(group.share),
+        geo_names,
+    ])
+  table = formatter.TableSpec(
+      id=f'roster-table-{summary.rank}',
+      title=report_text.roster_title(summary.name),
+      column_headers=(
+          'Group',
+          'Count',
+          'Share of pretest conversions',
+          'Geos (A–Z)',
+      ),
+      row_values=roster_rows,
+      collapsed_summary=report_text.SHOW_ALL_GEOS_SUMMARY,
+      candidate=summary.design_id,
+  )
+  if not include_note:
+    return (table,)
+  note = formatter.TextSpec(
+      report_text.roster_note(summary.name, summary.rank),
+      detail=True,
+      candidate=summary.design_id,
+  )
+  return note, table
+
+
+def candidate_details_card(
+    design_set: api.DesignSet,
+    *,
+    goals: report_data.DesignGoals,
+    summaries: Sequence[report_data.CandidateSummary] | None = None,
+    currency_symbol: str = '',
+    geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
+    targeting_map: pd.DataFrame | report_data.TargetingIndex | None = None,
+) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
+  """Builds Card 5 (`Candidate details and export`) for a `DesignSet`."""
+  candidates, _, _ = _prepare_candidates(
+      design_set,
+      goals=goals,
+      summaries=summaries,
+      schedule=None,
+      ramp_days=0,
+      cooldown_days=0,
+      currency_symbol=currency_symbol,
+  )
+  targeting_index = (
+      targeting_map
+      if isinstance(targeting_map, report_data.TargetingIndex)
+      else report_data.index_targeting_map(targeting_map)
+  )
+  names = report_data.normalize_geo_metadata(geo_metadata)
+
+  blocks: list[formatter.Spec] = []
+  goal_statuses = [
+      report_text.candidate_goals_status(
+          c.summary.meets_mde, c.summary.meets_budget, c.summary.meets_cpic
+      )
+      for c in candidates
+  ]
+  multiple = len(candidates) > 1
+  for cand in candidates:
+    blocks.extend(
+        _candidate_roster_blocks(
+            cand, geo_metadata=names, include_note=multiple
+        )
+    )
+
+  has_chance = any(c.chance is not None for c in candidates)
+  has_goals = any(goal_statuses)
+  spend_labels = {c.spend_label for c in candidates}
+  spend_header = (
+      next(iter(spend_labels))
+      if len(spend_labels) == 1
+      else report_text.spend_terms(None).label
+  )
+
+  headers: list[str] = ['Option']
+  if has_chance:
+    headers.append('Chance')
+  headers.extend(('MDE', spend_header, 'Treatment geos'))
+  if has_goals:
+    headers.append('Goals')
+
+  table_rows: list[list[str | formatter.Badge]] = []
+  row_ids: list[str] = []
+  row_tones: list[formatter.Tone] = []
+  row_buttons: list[list[formatter.Button]] = []
+  any_targeting = False
+
+  for cand, goal_status, tag in zip(
+      candidates, goal_statuses, _filename_tags(candidates), strict=True
+  ):
+    summary = cand.summary
+    row: list[str | formatter.Badge] = [summary.name]
+    if has_chance:
+      chance_label = report_text.chance_cell(cand.chance)
+      if cand.chance is not None:
+        row.append(
+            formatter.Badge(
+                chance_label,
+                tone=_CHANCE_TONES[report_text.chance_tier(cand.chance)],
+            )
+        )
+      else:
+        row.append(chance_label)
+    row.extend((
+        report_text.format_percent(summary.max_mde),
+        cand.text.candidate_spend_cell(cand.changes, summary.total_spend),
+        str(cand.split.n_treatment),
+    ))
+    if has_goals:
+      row.append(goal_status)
+      if not goal_status:
+        row_tones.append('neutral')
+      else:
+        row_tones.append('success' if summary.feasible else 'warning')
+    table_rows.append(row)
+    row_ids.append(summary.design_id)
+
+    geos_csv = formatter.to_csv(
+        report_data.geo_csv_rows(cand.design, names),
+        report_data.GEO_CSV_COLUMNS,
+    )
+    buttons = [
+        formatter.Button(
+            report_text.COPY_DESIGN_ID_LABEL, summary.design_id, action='copy'
+        ),
+        formatter.Button(
+            report_text.GEOS_CSV_LABEL,
+            geos_csv,
+            filename=f'geox_design_{tag}.csv',
+        ),
+    ]
+    if targeting_index is not None:
+      t_cols, t_rows = report_data.targeting_csv_rows(
+          cand.design, targeting_index, names
+      )
+      if t_rows:
+        any_targeting = True
+        buttons.append(
+            formatter.Button(
+                report_text.TARGETING_CSV_LABEL,
+                formatter.to_csv(t_rows, t_cols),
+                filename=f'geox_targeting_{tag}.csv',
+            )
+        )
+    row_buttons.append(buttons)
+
+  targeting_warnings: tuple[str, ...] | None = None
+  if targeting_index is not None and not any_targeting:
+    targeting_warnings = (
+        'No targeting_map rows matched any geo in these designs, so Targeting'
+        ' CSV exports were omitted.',
+    )
+  blocks.append(
+      formatter.TableSpec(
+          id='candidates-table',
+          title=report_text.CANDIDATES_TABLE_TITLE,
+          column_headers=headers,
+          row_values=table_rows,
+          row_ids=row_ids if multiple else None,
+          selectable=multiple,
+          row_tones=row_tones if has_goals else None,
+          row_buttons=row_buttons,
+          warnings=targeting_warnings,
+          description=report_text.candidates_table_description(
+              has_chance=has_chance, has_targeting=any_targeting
+          ),
+      )
+  )
+  return (
+      formatter.CardSpec(
+          id='candidates',
+          title=report_text.CANDIDATE_DETAILS_TITLE,
           report_view='full_only',
       ),
       tuple(blocks),

@@ -387,6 +387,10 @@ class DesignCardsTest(absltest.TestCase):
       )
     with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
       design_cards.design_checks_card(empty, goals=report_data.DesignGoals())
+    with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
+      design_cards.candidate_details_card(
+          empty, goals=report_data.DesignGoals()
+      )
 
   def _checks_for(
       self, blocks: Sequence[formatter.Spec], design_id: str
@@ -768,6 +772,306 @@ class DesignCardsTest(absltest.TestCase):
         auto_checks,
     )
     self.assertFalse(any('Excluded by you' in c.text for c in auto_checks))
+
+  def test_candidate_details_card_roster_table_and_exports(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    first_id, first_design = report_test_utils.first_design(design_set)
+    second_id = next(did for did in design_set.designs if did != first_id)
+    trt_geos = sorted(first_design.designs['cell_1'].treatment_geos)
+    all_locs = trt_geos + sorted(first_design.control_geos)
+    first_data = pd.DataFrame({
+        api.DATE: [pd.Timestamp('2020-01-01')] * len(all_locs),
+        api.LOCATION: all_locs,
+        api.CONVERSIONS: [10.0] * len(all_locs),
+    })
+    # Give option 1 a missed budget, pretest data, and an excluded geo (for
+    # partial targeting match); leave option 2 without data for 'n/a' shares.
+    design_set.designs[first_id] = dataclasses.replace(
+        first_design,
+        designs={
+            'cell_1': dataclasses.replace(
+                first_design.designs['cell_1'], budget=15_000.0
+            )
+        },
+        excluded_geos={'999999'},
+        data=first_data,
+    )
+    design_set.designs[second_id] = dataclasses.replace(
+        design_set.designs[second_id], data=None
+    )
+    last_trt_geo = trt_geos[-1]
+    targeting = pd.DataFrame({
+        'location': ['999999', '999999'],
+        'postal_code': ['10001', '10002'],
+    })
+    goals = report_data.DesignGoals(
+        target_mde=0.05, target_budget=12_000.0, target_cpic=1.0
+    )
+    summaries = report_data.design_summaries(design_set, goals)
+    card = design_cards.candidate_details_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        currency_symbol='$',
+        geo_metadata=pd.DataFrame({
+            'location': [trt_geos[0], last_trt_geo, '999999'],
+            'geo_name': ['Zeta Metro', 'Alpha Metro', 'Excluded Metro'],
+        }),
+        targeting_map=targeting,
+    )
+    card_spec, blocks = card
+    self.assertEqual(
+        (card_spec.id, card_spec.report_view), ('candidates', 'full_only')
+    )
+    notes = {
+        b.candidate: b for b in blocks if isinstance(b, formatter.TextSpec)
+    }
+    self.assertEqual(set(notes), {first_id, second_id})
+    self.assertTrue(all(n.detail for n in notes.values()))
+    self.assertIn('Pick another option below', notes[second_id].text)
+    self.assertIn('recommended design is Option 1', notes[first_id].text)
+
+    tables = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+    rosters = {t.candidate: t for t in tables if t.id.startswith('roster-')}
+    self.assertEqual(set(rosters), {first_id, second_id})
+    self.assertEqual(rosters[first_id].collapsed_summary, 'Show all geos')
+    first_rows = rosters[first_id].row_values
+    self.assertEqual(
+        [r[0] for r in first_rows], ['Treatment', 'Control', 'Excluded']
+    )
+    self.assertEqual(first_rows[0][1], str(len(trt_geos)))
+    self.assertTrue(cast(str, first_rows[0][2]).endswith('%'))
+    trt_names = cast(str, first_rows[0][3])
+    self.assertLess(
+        trt_names.index('Alpha Metro'), trt_names.index('Zeta Metro')
+    )
+    self.assertEqual(first_rows[2], ('Excluded', '1', '0.0%', 'Excluded Metro'))
+    self.assertEqual(rosters[second_id].row_values[0][2], 'n/a')
+
+    cands_table = next(t for t in tables if t.id == 'candidates-table')
+    self.assertTrue(cands_table.selectable)
+    self.assertEqual(
+        cands_table.column_headers,
+        (
+            'Option',
+            'Chance',
+            'MDE',
+            'Campaign spend',
+            'Treatment geos',
+            'Goals',
+        ),
+    )
+    self.assertEqual(cands_table.row_ids, (second_id, first_id))
+    self.assertEqual(cands_table.row_tones, ('success', 'warning'))
+    self.assertIsNone(cands_table.warnings)
+    self.assertEqual(
+        cands_table.row_values[0],
+        (
+            'Option 1 (Recommended)',
+            formatter.Badge('High · 88%', tone='success'),
+            '2.0%',
+            '$10.5k',
+            '2',
+            'Meets goals',
+        ),
+    )
+    self.assertEqual(
+        cands_table.row_values[1],
+        (
+            'Option 2',
+            formatter.Badge('High · 98%', tone='success'),
+            '1.5%',
+            '$15.0k',
+            '2',
+            'Misses budget',
+        ),
+    )
+    row_buttons = cast(
+        tuple[tuple[formatter.Button, ...], ...], cands_table.row_buttons
+    )
+    # Partial targeting match: option 1 has no match; option 2 gets Targeting.
+    self.assertEqual(
+        [b.label for b in row_buttons[0]], ['Copy design ID', 'Geos CSV']
+    )
+    self.assertEqual(
+        [b.label for b in row_buttons[1]],
+        ['Copy design ID', 'Geos CSV', 'Targeting CSV'],
+    )
+    self.assertEqual(row_buttons[1][0].payload, first_id)
+    self.assertEqual(
+        row_buttons[1][1].filename, f'geox_design_{first_id[:8]}.csv'
+    )
+    self.assertIn('Alpha Metro', row_buttons[1][1].payload)
+    self.assertEqual(
+        row_buttons[1][2].filename, f'geox_targeting_{first_id[:8]}.csv'
+    )
+    self.assertIn('10001', row_buttons[1][2].payload)
+    self.assertIn('Chance:', cands_table.description or '')
+    self.assertIn('Targeting CSV:', cands_table.description or '')
+
+    html = _render_card(card, default_candidate=summaries[0].design_id)
+    self.assertIn(
+        '<th scope="col" class="geox-table-actions">Export</th>', html
+    )
+    self.assertIn('<td class="geox-row-status">Meets goals</td>', html)
+
+  def test_candidate_details_card_multicell_prefixes_and_fallbacks(self):
+    # Same-type multi-cell uses 'Incremental spend' (matching Cards 1 and 4);
+    # colliding 8-char ID prefixes fall back to full tags; mixed chance/goals
+    # render 'n/a' and 'neutral' tone.
+    hb_set = report_test_utils.make_design_set(
+        n_candidates=2,
+        types=[api.ExperimentType.HOLDBACK, api.ExperimentType.HOLDBACK],
+        target_budget=12_000.0,
+    )
+    orig_ids = list(hb_set.designs)
+    id_map = {orig_ids[0]: 'shared01_a', orig_ids[1]: 'shared01_b'}
+    metrics = hb_set.design_metrics.assign(
+        design_id=hb_set.design_metrics['design_id'].replace(id_map)
+    )
+    metrics.loc[metrics['design_id'] == 'shared01_b', 'mde_abs'] = float('nan')
+    renamed_set = dataclasses.replace(
+        hb_set,
+        designs={
+            'shared01_a': hb_set.designs[orig_ids[0]],
+            'shared01_b': hb_set.designs[orig_ids[1]],
+        },
+        design_metrics=metrics,
+    )
+    goals = report_data.DesignGoals(target_budget=12_000.0, target_cpic=1.0)
+    summaries = report_data.design_summaries(renamed_set, goals)
+    summaries = [
+        summaries[0],
+        dataclasses.replace(
+            summaries[1], meets_mde=None, meets_budget=None, meets_cpic=None
+        ),
+    ]
+    _, blocks = design_cards.candidate_details_card(
+        renamed_set, goals=goals, summaries=summaries, currency_symbol='$'
+    )
+    table = next(
+        b
+        for b in blocks
+        if isinstance(b, formatter.TableSpec) and b.id == 'candidates-table'
+    )
+    self.assertEqual(
+        table.column_headers,
+        (
+            'Option',
+            'Chance',
+            'MDE',
+            'Incremental spend',
+            'Treatment geos',
+            'Goals',
+        ),
+    )
+    self.assertIsInstance(table.row_values[0][1], formatter.Badge)
+    self.assertEqual(table.row_values[1][1], 'n/a')
+    self.assertEqual(table.row_tones, ('warning', 'neutral'))
+    self.assertIsNone(table.warnings)
+    row_buttons = cast(
+        tuple[tuple[formatter.Button, ...], ...], table.row_buttons
+    )
+    self.assertEqual(
+        [b[1].filename for b in row_buttons],
+        ['geox_design_shared01_a.csv', 'geox_design_shared01_b.csv'],
+    )
+
+    # Sanitization collisions, non-ASCII stripping, short/empty IDs, and mixed
+    # spend headers fall back cleanly.
+    mixed_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    m_ids = list(mixed_set.designs)
+    col_map = {m_ids[0]: 'us/1', m_ids[1]: 'us:1'}
+    col_metrics = mixed_set.design_metrics.assign(
+        design_id=mixed_set.design_metrics['design_id'].replace(col_map)
+    )
+    go_dark_design = dataclasses.replace(
+        mixed_set.designs[m_ids[1]],
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, mixed_set.designs[m_ids[1]].design_config),
+            experiment_types=api.ExperimentType.GO_DARK,
+        ),
+    )
+    col_set = dataclasses.replace(
+        mixed_set,
+        designs={'us/1': mixed_set.designs[m_ids[0]], 'us:1': go_dark_design},
+        design_metrics=col_metrics,
+    )
+    _, col_blocks = design_cards.candidate_details_card(
+        col_set, goals=report_data.DesignGoals(), currency_symbol='$'
+    )
+    col_table = next(
+        b
+        for b in col_blocks
+        if isinstance(b, formatter.TableSpec) and b.id == 'candidates-table'
+    )
+    self.assertIn('Incremental spend', col_table.column_headers)
+    col_buttons = cast(
+        tuple[tuple[formatter.Button, ...], ...], col_table.row_buttons
+    )
+    self.assertEqual(
+        [b[1].filename for b in col_buttons],
+        ['geox_design_us1_1.csv', 'geox_design_us1_2.csv'],
+    )
+
+    # Empty sanitized ID falls back to option_1; non-ASCII chars are stripped;
+    # single-candidate card disables selection and omits roster note.
+    no_goals_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+        target_budget=None,
+    )
+    sole_id = next(iter(no_goals_set.designs))
+    for bad_id, expected_tag in (('///', 'option_1'), ('münchen', 'mnchen')):
+      single_set = dataclasses.replace(
+          no_goals_set,
+          designs={bad_id: no_goals_set.designs[sole_id]},
+          design_metrics=no_goals_set.design_metrics.assign(design_id=bad_id),
+      )
+      unmatched = pd.DataFrame({'location': ['no-match'], 'postal_code': ['1']})
+      _, minimal_blocks = design_cards.candidate_details_card(
+          single_set,
+          goals=report_data.DesignGoals(),
+          currency_symbol='€',
+          targeting_map=report_data.index_targeting_map(unmatched),
+      )
+      self.assertEmpty(
+          [b for b in minimal_blocks if isinstance(b, formatter.TextSpec)]
+      )
+      minimal = next(
+          b
+          for b in minimal_blocks
+          if isinstance(b, formatter.TableSpec) and b.id == 'candidates-table'
+      )
+      self.assertFalse(minimal.selectable)
+      self.assertIsNone(minimal.row_ids)
+      self.assertEqual(
+          minimal.warnings,
+          (
+              'No targeting_map rows matched any geo in these designs, so'
+              ' Targeting CSV exports were omitted.',
+          ),
+      )
+      self.assertEqual(
+          minimal.column_headers,
+          ('Option', 'MDE', 'Incremental spend', 'Treatment geos'),
+      )
+      self.assertIsNone(minimal.row_tones)
+      self.assertNotIn('Chance:', minimal.description or '')
+      self.assertNotIn('Targeting CSV:', minimal.description or '')
+      min_buttons = cast(
+          tuple[tuple[formatter.Button, ...], ...], minimal.row_buttons
+      )
+      self.assertEqual(
+          [b.label for b in min_buttons[0]], ['Copy design ID', 'Geos CSV']
+      )
+      self.assertEqual(
+          min_buttons[0][1].filename, f'geox_design_{expected_tag}.csv'
+      )
 
 
 class DataQualityCardTest(parameterized.TestCase):

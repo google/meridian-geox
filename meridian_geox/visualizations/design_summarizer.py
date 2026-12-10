@@ -32,6 +32,8 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
 
   Attributes:
     _currency_symbol: Currency prefix applied to monetary amounts.
+    _targeting_index: Pre-indexed targeting map for Card 5 Targeting CSV
+      exports.
   """
 
   def __init__(
@@ -40,6 +42,7 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
       geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
       map_config: maps.MapConfig | None = None,
       currency_symbol: str = '',
+      targeting_map: pd.DataFrame | None = None,
   ) -> None:
     """Initializes the design report summarizer.
 
@@ -47,9 +50,12 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
       geo_metadata: Optional `{location: geo_name}` mapping or DataFrame.
       map_config: Optional polygon map configuration (`map_config_from_table`).
       currency_symbol: Optional currency prefix (e.g. `'$'`, `'€'`).
+      targeting_map: Optional DataFrame mapping `location` to ad-platform target
+        rows (e.g. postal codes) for per-candidate Targeting CSV exports.
     """
     super().__init__(geo_metadata=geo_metadata, map_config=map_config)
     self._currency_symbol = currency_symbol
+    self._targeting_index = report_data.index_targeting_map(targeting_map)
 
   def _header_chips(
       self,
@@ -204,6 +210,14 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         geo_metadata=self._geo_metadata,
         map_config=self._map_config,
     )
+    card_5 = design_cards.candidate_details_card(
+        design_set,
+        goals=goals,
+        summaries=summaries,
+        currency_symbol=self._currency_symbol,
+        geo_metadata=self._geo_metadata,
+        targeting_map=self._targeting_index,
+    )
     card_6 = design_cards.data_quality_card(
         recommended_design,
         names=self._geo_metadata,
@@ -214,6 +228,6 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         title=report_text.DESIGN_REPORT_TITLE,
         subtitle='',
         chips=chips,
-        cards=[card_1, card_4, card_6],
+        cards=[card_1, card_4, card_5, card_6],
         default_candidate=recommended_summary.design_id,
     )

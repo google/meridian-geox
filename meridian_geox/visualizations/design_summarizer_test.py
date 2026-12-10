@@ -289,5 +289,42 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn('4 of 4 geos matched a boundary polygon', html)
     self.assertNotIn('missing:', html)
 
+  def test_summarize_includes_candidate_details_card_and_targeting_csv(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    first_id, first_design = report_test_utils.first_design(design_set)
+    first_geo = sorted(first_design.designs['cell_1'].treatment_geos)[0]
+    targeting = pd.DataFrame({
+        'location': [first_geo],
+        'postal_code': ['10001'],
+    })
+    summarizer = design_summarizer.DesignSummarizer(
+        currency_symbol='$',
+        geo_metadata=pd.DataFrame(
+            {'location': [first_geo], 'geo_name': ['Alpha Metro']}
+        ),
+        targeting_map=targeting,
+    )
+    html = summarizer.summarize(
+        design_set, target_mde=0.05, target_budget=12_000.0
+    )
+    self.assertIn('id="candidates"', html)
+    self.assertLess(
+        html.index('id="design-details"'), html.index('id="candidates"')
+    )
+    self.assertIn('Candidate details and export', html)
+    self.assertIn('Show all geos', html)
+    self.assertIn(f'data-design-id="{first_id}"', html)
+    self.assertIn(f'download="geox_design_{first_id[:8]}.csv"', html)
+    self.assertIn(f'download="geox_targeting_{first_id[:8]}.csv"', html)
+    self.assertIn('Alpha Metro', html[html.index('id="candidates"') :])
+
+    with self.assertRaisesRegex(ValueError, 'location'):
+      design_summarizer.DesignSummarizer(
+          targeting_map=pd.DataFrame({'postal_code': ['10001']})
+      )
+
+
 if __name__ == '__main__':
   absltest.main()
