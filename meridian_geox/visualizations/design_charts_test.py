@@ -187,6 +187,203 @@ class DesignChartsTest(absltest.TestCase):
         spec['vconcat'][1]['hconcat'][0]['title']['text'], 'February 2021'
     )
 
+  def test_sensitivity_curve_chart_with_and_without_goal(self):
+    curve = report_data.SensitivityCurve(
+        mde=0.0126,
+        target_power=0.8,
+        target_mde=0.025,
+        meets_mde=True,
+        x_max=0.03375,
+        points=((0.0, 0.05), (0.0126, 0.8), (0.025, 0.99), (0.03375, 1.0)),
+    )
+    spec = _finite_spec(design_charts.sensitivity_curve_chart(curve))
+    self.assertEqual(spec['width'], 440)
+    self.assertEqual(spec['height'], 230)
+    # 9 layers: band rect+text, power rule, shaded area, curve line,
+    # goal rule+text, MDE dot+text.
+    self.assertLen(spec['layer'], 9)
+    # Area and line clip to domain; transparent hover points track every x.
+    self.assertTrue(spec['layer'][3]['mark']['clip'])
+    self.assertTrue(spec['layer'][4]['mark']['clip'])
+    self.assertEqual(spec['layer'][4]['mark']['point'], 'transparent')
+    self.assertEqual(
+        [
+            (t['field'], t['title'], t['format'])
+            for t in spec['layer'][4]['encoding']['tooltip']
+        ],
+        [
+            ('lift', 'True campaign lift', '.2%'),
+            ('power', 'Chance of confirming lift', '.0%'),
+        ],
+    )
+    self.assertEqual(
+        [
+            (t['field'], t['title'], t['format'])
+            for t in spec['layer'][7]['encoding']['tooltip']
+        ],
+        [
+            ('lift', 'Detectable lift (MDE)', '.2%'),
+            ('power', 'Target chance', '.0%'),
+        ],
+    )
+    # Powered area only shades lifts >= MDE.
+    area_data = spec['datasets'][spec['layer'][3]['data']['name']]
+    self.assertEqual(
+        [row['lift'] for row in area_data], [0.0126, 0.025, 0.03375]
+    )
+    # Default labels sit right of their vertical markers.
+    self.assertEqual(spec['layer'][6]['mark']['align'], 'left')
+    self.assertGreater(spec['layer'][6]['mark']['dx'], 0)
+    self.assertEqual(spec['layer'][8]['mark']['align'], 'left')
+    self.assertGreater(spec['layer'][8]['mark']['dx'], 0)
+    self.assertGreater(spec['layer'][8]['mark']['dy'], 0)
+    x_enc = spec['layer'][0]['encoding']['x']
+    self.assertEqual(x_enc['scale'], {'domain': [0.0, 0.03375], 'nice': False})
+    self.assertEqual(x_enc['axis']['format'], '.1%')
+    y_enc = spec['layer'][0]['encoding']['y']
+    self.assertEqual(y_enc['scale']['domain'], [0, 1])
+    rows = list(itertools.chain.from_iterable(self._datasets(spec)))
+    labels = {row['label'] for row in rows if 'label' in row}
+    self.assertEqual(
+        labels,
+        {
+            'High-confidence zone (≥ 80% chance)',
+            'Goal (2.5%)',
+            'Detectable lift: 1.3%',
+        },
+    )
+
+    no_goal = report_data.SensitivityCurve(
+        mde=0.04,
+        target_power=0.85,
+        target_mde=None,
+        meets_mde=None,
+        x_max=0.088,
+        points=((0.0, 0.05), (0.04, 0.85), (0.088, 0.999)),
+    )
+    no_goal_spec = _finite_spec(design_charts.sensitivity_curve_chart(no_goal))
+    # Without target_mde the 2 goal layers are omitted.
+    self.assertLen(no_goal_spec['layer'], 7)
+    no_goal_rows = list(
+        itertools.chain.from_iterable(self._datasets(no_goal_spec))
+    )
+    self.assertIn(
+        'High-confidence zone (≥ 85% chance)',
+        {row['label'] for row in no_goal_rows if 'label' in row},
+    )
+    # Out-of-domain target_mde omits the goal rule instead of plotting off-axis.
+    for out_of_range in (0.0, 0.2, float('nan'), float('inf')):
+      oob_spec = _finite_spec(
+          design_charts.sensitivity_curve_chart(
+              dataclasses.replace(no_goal, target_mde=out_of_range)
+          )
+      )
+      self.assertLen(oob_spec['layer'], 7)
+
+    # Labels near the right edge flip alignment inward to prevent clipping.
+    edge_curve = report_data.SensitivityCurve(
+        mde=0.08,
+        target_power=0.8,
+        target_mde=0.09,
+        meets_mde=True,
+        x_max=0.1,
+        points=((0.0, 0.05), (0.08, 0.8), (0.1, 0.95)),
+    )
+    edge_spec = _finite_spec(design_charts.sensitivity_curve_chart(edge_curve))
+    self.assertEqual(edge_spec['layer'][6]['mark']['align'], 'right')
+    self.assertLess(edge_spec['layer'][6]['mark']['dx'], 0)
+    self.assertEqual(edge_spec['layer'][8]['mark']['align'], 'right')
+    self.assertLess(edge_spec['layer'][8]['mark']['dx'], 0)
+    self.assertLess(edge_spec['layer'][8]['mark']['dy'], 0)
+
+    # MDE just left of a nearby goal also flips inward to avoid crossing it.
+    close_goal = report_data.SensitivityCurve(
+        mde=0.04,
+        target_power=0.8,
+        target_mde=0.05,
+        meets_mde=True,
+        x_max=0.088,
+        points=((0.0, 0.05), (0.04, 0.8), (0.05, 0.92), (0.088, 1.0)),
+    )
+    close_spec = _finite_spec(design_charts.sensitivity_curve_chart(close_goal))
+    self.assertEqual(close_spec['layer'][6]['mark']['align'], 'left')
+    self.assertEqual(close_spec['layer'][8]['mark']['align'], 'right')
+    self.assertLess(close_spec['layer'][8]['mark']['dx'], 0)
+    self.assertLess(close_spec['layer'][8]['mark']['dy'], 0)
+
+    # High target_power (>= 0.85) keeps flipped MDE label below the rule.
+    high_power_spec = _finite_spec(
+        design_charts.sensitivity_curve_chart(
+            dataclasses.replace(close_goal, target_power=0.9)
+        )
+    )
+    self.assertEqual(high_power_spec['layer'][8]['mark']['align'], 'right')
+    self.assertGreater(high_power_spec['layer'][8]['mark']['dy'], 0)
+
+    # Missed goal (goal < mde) stays right-aligned and escalates narrow misses.
+    narrow_miss = report_data.SensitivityCurve(
+        mde=0.02504,
+        target_power=0.8,
+        target_mde=0.025,
+        meets_mde=False,
+        x_max=0.056,
+        points=((0.0, 0.05), (0.025, 0.79), (0.02504, 0.8), (0.056, 1.0)),
+    )
+    miss_spec = _finite_spec(design_charts.sensitivity_curve_chart(narrow_miss))
+    self.assertEqual(miss_spec['layer'][8]['mark']['align'], 'left')
+    self.assertGreater(miss_spec['layer'][8]['mark']['dx'], 0)
+    self.assertEqual(
+        miss_spec['layer'][7]['encoding']['tooltip'][0]['format'], '.3%'
+    )
+    miss_labels = {
+        row['label']
+        for row in itertools.chain.from_iterable(self._datasets(miss_spec))
+        if 'label' in row
+    }
+    self.assertIn('Detectable lift: 2.504%', miss_labels)
+    self.assertIn('Goal (2.500%)', miss_labels)
+
+    # Low MDE (<= 0.35 * x_max) stays right-aligned; tiny x_max uses .2%.
+    low_mde_close = report_data.SensitivityCurve(
+        mde=0.002,
+        target_power=0.8,
+        target_mde=0.0025,
+        meets_mde=True,
+        x_max=0.008,
+        points=((0.0, 0.05), (0.002, 0.8), (0.0025, 0.9), (0.008, 1.0)),
+    )
+    low_spec = _finite_spec(
+        design_charts.sensitivity_curve_chart(low_mde_close)
+    )
+    self.assertEqual(
+        low_spec['layer'][0]['encoding']['x']['axis']['format'], '.2%'
+    )
+    self.assertEqual(low_spec['layer'][8]['mark']['align'], 'left')
+
+  def test_sensitivity_curve_chart_validation_errors(self):
+    curve = report_data.SensitivityCurve(
+        mde=0.02,
+        target_power=0.8,
+        target_mde=None,
+        meets_mde=None,
+        x_max=0.044,
+        points=((0.0, 0.05), (0.02, 0.8), (0.044, 0.99)),
+    )
+    bad_curves = (
+        dataclasses.replace(curve, points=()),
+        dataclasses.replace(curve, x_max=0.0),
+        dataclasses.replace(curve, x_max=float('inf')),
+        dataclasses.replace(curve, mde=0.0),
+        dataclasses.replace(curve, mde=0.05),
+        dataclasses.replace(curve, target_power=0.0),
+        dataclasses.replace(curve, target_power=1.0),
+        dataclasses.replace(curve, points=((0.0, float('nan')), (0.02, 0.8))),
+        dataclasses.replace(curve, points=((float('inf'), 0.5), (0.02, 0.8))),
+    )
+    for bad in bad_curves:
+      with self.assertRaisesRegex(ValueError, 'finite non-empty points'):
+        design_charts.sensitivity_curve_chart(bad)
+
 
 class DataQualityChartsTest(parameterized.TestCase):
 
