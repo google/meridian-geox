@@ -7,7 +7,7 @@ fetch its Markdown version by appending `.md.txt` to the URL listed below.
 
 Freshness: summaries checked against the GeoX docs on 2026-10-09
 (`meridian-geox` 1.0.1); `.md.txt` availability, the placeholder page, and the
-notebook page checked on 2026-11-25.
+notebook page checked on 2026-11-25; the agent skills page added on 2026-12-10.
 
 The code names in each entry are the classes, functions, and parameters that the
 page documents. Use them as keywords for direct term search.
@@ -25,6 +25,14 @@ page documents. Use them as keywords for direct term search.
         (Prerequisites, installing `meridian-geox` from PyPI, and installing it
         alongside Meridian with `google-meridian[meridian-geox]`. Answers
         questions like "How do I install it?" and which Python version to use.)
+    *   `https://developers.google.com/meridian/geox/agent-skills` (The six
+        GeoX agent skills and what each one writes, how the stages hand off
+        through the `geox_project/` folder, installing them with
+        `npx skills add google/meridian-geox` or by copying the `skills/`
+        folders, their requirements (`meridian-geox`, or `google-meridian` for
+        calibration), and the checkpoints where they stop for the user, such as
+        the design lock and change control. Answers questions like "What skills
+        are available?" and "How do I install the skills?")
     *   `https://developers.google.com/meridian/geox/glossary` (Definitions of
         key terms: alpha, CpIC, cooldown, geo groups, iCPD, MDE, power, pretest,
         and test. Use it for any term definition.)
