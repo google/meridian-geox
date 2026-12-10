@@ -3123,10 +3123,11 @@ def fit_takeaway(
 
 def aa_chart_guide(window: str, alpha: float, multi_cell: bool) -> str:
   """Reading guide of the AA drift chart; `window` is e.g. '30 days'."""
+  band = "Shaded band (in each cell's colour)" if multi_cell else 'Grey band'
   guide = (
       f'AA (placebo) check on the last {window} of the pretest, when nothing'
       ' changed. Line: cumulative observed minus counterfactual conversions'
-      ' in treatment geos, i.e. noise. Grey band: ± the effect that a lift of'
+      f' in treatment geos, i.e. noise. {band}: ± the effect that a lift of'
       ' exactly the MDE adds up to over the same periods.'
   )
   if multi_cell:

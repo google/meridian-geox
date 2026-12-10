@@ -14,7 +14,7 @@
 
 """Tests for GeoX design report charts."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 import dataclasses
 import datetime
 import itertools
@@ -25,14 +25,19 @@ from typing import Any
 
 from absl.testing import absltest
 from absl.testing import parameterized
+from meridian_geox import api
 from meridian_geox.visualizations import charts
 from meridian_geox.visualizations import design_charts
 from meridian_geox.visualizations import maps
 from meridian_geox.visualizations import report_data
 from meridian_geox.visualizations import report_test_utils
 from meridian_geox.visualizations import report_text
+import pandas as pd
 
 _SELECTED = f'datum.design_id == {charts.DESIGN_SELECTION}'
+# `charts.DATE_X`: Vega-Lite picks the tick format, so years show at year
+# boundaries.
+_DATE_X = {'field': 'date', 'type': 'temporal', 'title': None}
 
 
 _finite_spec = report_test_utils.finite_spec
@@ -43,6 +48,11 @@ _layer = report_test_utils.spec_layer
 def _params(spec: dict[str, Any]) -> dict[str, dict[str, Any]]:
   """Returns the top-level parameters of the spec by name."""
   return {param['name']: param for param in spec['params']}
+
+
+def _tooltip_titles(layer: dict[str, Any]) -> list[str]:
+  """Returns the tooltip titles of a chart or layer."""
+  return [tooltip['title'] for tooltip in layer['encoding']['tooltip']]
 
 
 def _candidate(
@@ -1017,6 +1027,482 @@ class TradeoffChartTest(parameterized.TestCase):
             selected_design_id='cand1',
         )
     )
+
+
+class LargestGeosChartTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    # Geos 2 and 3 share a display name; rows are intentionally unsorted so the
+    # y sort is exercised (test_ties_sort_by_location covers equal shares).
+    cls.names = {'1': 'Alpha', '2': 'Beta', '3': 'Beta'}
+    cls.geos = {
+        'cand1': pd.DataFrame({
+            'location': ['3', '2', '1'],
+            'group': ['Excluded', 'Treatment', 'Control'],
+            'conversion_share': [0.125, 0.5, 0.25],
+            'spend_share': [0.5, 0.25, 0.25],
+            'spend_ratio': [4.0, 0.5, 1.0],
+            'spend_gap': [True, True, False],
+        }),
+        'cand2': pd.DataFrame({
+            'location': ['2', '1'],
+            'group': ['Control', 'Treatment'],
+            'conversion_share': [0.5, 0.25],
+            'spend_share': [0.5, 0.25],
+            'spend_ratio': [1.0, 1.0],
+            'spend_gap': [False, False],
+        }),
+    }
+
+  def _spec(
+      self, geos: Mapping[str, pd.DataFrame], has_spend: bool = True
+  ) -> dict[str, Any]:
+    return _finite_spec(
+        design_charts.largest_geos_chart(
+            geos,
+            self.names,
+            treatment_labels=[['Treatment'], ['Treatment']],
+            selected_design_id='cand2',
+            has_spend=has_spend,
+        )
+    )
+
+  def test_bars_by_share_coloured_by_group(self):
+    spec = self._spec(self.geos)
+    bars = _layer(spec, 'bar')
+    self.assertEqual(bars['transform'], [{'filter': _SELECTED}])
+    self.assertEqual(
+        bars['encoding']['y']['sort'], ['Beta (2)', 'Alpha', 'Beta (3)']
+    )
+    self.assertIsNone(bars['encoding']['color']['legend'])
+    self.assertEqual(
+        bars['encoding']['color']['scale'],
+        {
+            'domain': ['Treatment', 'Control', 'Excluded'],
+            'range': [charts.BLUE, charts.CONTROL_COLOR, charts.EXCLUDED_COLOR],
+        },
+    )
+    self.assertEqual(bars['encoding']['x']['scale'], {'domain': [0.0, 0.65]})
+    # Tick-aware precision, so 0.5% steps don't repeat labels.
+    self.assertEqual(bars['encoding']['x']['axis'], {'format': '~%'})
+    self.assertEqual(spec['height'], 3 * 18)
+    self.assertEqual(_params(spec)[charts.DESIGN_SELECTION]['value'], 'cand2')
+
+  def test_ties_sort_by_location(self):
+    # Equal shares in reverse location order: the location breaks the tie.
+    geos = {
+        'cand1': pd.DataFrame({
+            'location': ['5', '4'],
+            'group': ['Control', 'Control'],
+            'conversion_share': [0.2, 0.2],
+            'spend_share': [0.2, 0.2],
+            'spend_ratio': [1.0, 1.0],
+            'spend_gap': [False, False],
+        }),
+    }
+    spec = _finite_spec(
+        design_charts.largest_geos_chart(
+            geos,
+            {'4': 'Delta', '5': 'Echo'},
+            treatment_labels=[['Treatment']],
+            selected_design_id='cand1',
+        )
+    )
+    self.assertEqual(
+        _layer(spec, 'bar')['encoding']['y']['sort'], ['Delta', 'Echo']
+    )
+
+  def test_labels_mark_spend_gaps(self):
+    rows = [
+        row for row in _rows(self._spec(self.geos), 'label')
+        if row['design_id'] == 'cand1'
+    ]
+    self.assertEqual(
+        [(row['geo_name'], row['label'], row['label_x']) for row in rows],
+        [
+            ('Beta (3)', '12.5% ⚠', 0.5),
+            ('Beta (2)', '50.0% ⚠', 0.5),
+            ('Alpha', '25.0%', 0.25),
+        ],
+    )
+
+  def test_diamonds_mark_spend_shares(self):
+    spec = self._spec(self.geos)
+    self.assertEqual(
+        _layer(spec, 'point')['encoding']['x']['field'], 'spend_share'
+    )
+    self.assertIn('Share of spend', _tooltip_titles(_layer(spec, 'bar')))
+
+  @parameterized.named_parameters(
+      ('no_spend_data', True),
+      # No ⚠ and no room for a ◆, though the frames have spend shares.
+      ('spend_hidden', False),
+  )
+  def test_without_spend_marks(self, clear_spend):
+    if clear_spend:
+      geos = {
+          design_id: rows.assign(
+              spend_share=math.nan, spend_ratio=math.nan, spend_gap=False
+          )
+          for design_id, rows in self.geos.items()
+      }
+    else:
+      geos = self.geos
+    spec = self._spec(geos, has_spend=False)
+    self.assertEqual(
+        [layer['mark']['type'] for layer in spec['layer']], ['bar', 'text']
+    )
+    self.assertNotIn('Share of spend', _tooltip_titles(_layer(spec, 'bar')))
+    self.assertEqual(
+        [(row['label'], row['label_x']) for row in _rows(spec, 'label')],
+        [
+            ('12.5%', 0.125),
+            ('50.0%', 0.5),
+            ('25.0%', 0.25),
+            ('50.0%', 0.5),
+            ('25.0%', 0.25),
+        ],
+    )
+
+  def test_colours_follow_each_candidates_cells(self):
+    geos = {
+        'cand1': self.geos['cand1'],
+        'cand2': self.geos['cand2'].assign(
+            group=['Control', 'Treatment 1 · ads paused']
+        ),
+    }
+    spec = _finite_spec(
+        design_charts.largest_geos_chart(
+            geos,
+            self.names,
+            treatment_labels=[
+                ['Treatment'],
+                ['Treatment 1 · ads paused', 'Treatment 2 · spend increased'],
+            ],
+            selected_design_id='cand2',
+        )
+    )
+    scale = _layer(spec, 'bar')['encoding']['color']['scale']
+    # Like the assignment map, the first cell of each candidate is blue.
+    self.assertEqual(
+        dict(zip(scale['domain'], scale['range'])),
+        {
+            'Treatment': charts.treatment_color(0),
+            'Treatment 1 · ads paused': charts.treatment_color(0),
+            'Treatment 2 · spend increased': charts.treatment_color(1),
+            'Control': charts.CONTROL_COLOR,
+            'Excluded': charts.EXCLUDED_COLOR,
+        },
+    )
+
+
+def _with_series(
+    design_set: api.DesignSet, drift: float = 0.0
+) -> dict[str, api.Design]:
+  """Each candidate of `design_set` with counterfactual series."""
+  return {
+      design_id: report_test_utils.with_counterfactuals(design, drift)
+      for design_id, design in design_set.designs.items()
+  }
+
+
+class PretestChartsTest(parameterized.TestCase):
+
+  @classmethod
+  def setUpClass(cls):
+    super().setUpClass()
+    sets = {
+        cells: report_test_utils.make_design_set(n_candidates=2, cells=cells)
+        for cells in (1, 2)
+    }
+    cls.designs = {
+        (1, 10.0): _with_series(sets[1], drift=10.0),
+        (1, -10.0): _with_series(sets[1], drift=-10.0),
+        (2, 10.0): _with_series(sets[2], drift=10.0),
+    }
+
+  def _aa_drifts(
+      self, cells: int, drift: float
+  ) -> dict[str, Sequence[report_data.AaDrift]]:
+    return {
+        design_id: report_data.aa_drift(design)
+        for design_id, design in self.designs[(cells, drift)].items()
+    }
+
+  @parameterized.named_parameters(('single_cell', 1), ('multi_cell', 2))
+  def test_pretest_fit_chart(self, cells):
+    fits = {
+        design_id: report_data.pretest_fit(design)
+        for design_id, design in self.designs[(cells, 10.0)].items()
+    }
+    multi_cell = cells > 1
+    spec = _finite_spec(
+        design_charts.pretest_fit_chart(
+            fits, selected_design_id=next(iter(fits)), multi_cell=multi_cell
+        )
+    )
+
+    self.assertEqual((spec['width'], spec['height']), (400, 200))
+    self.assertEqual(spec['transform'], [{'filter': _SELECTED}])
+    self.assertEqual(spec['mark']['point'], 'transparent')
+    self.assertEqual(spec['encoding']['x'], _DATE_X)
+    self.assertEqual(spec['encoding']['y']['scale'], {'zero': False})
+    self.assertEqual(
+        spec['encoding']['color']['legend'], {'symbolType': 'stroke'}
+    )
+    self.assertEqual(
+        spec['encoding']['color']['scale'],
+        {
+            'domain': ['Observed', 'Counterfactual'],
+            'range': [charts.OBSERVED_COLOR, charts.GREEN],
+        },
+    )
+    self.assertEqual('strokeDash' in spec['encoding'], multi_cell)
+    if multi_cell:
+      self.assertEqual(
+          spec['encoding']['strokeDash'],
+          {
+              'field': 'cell',
+              'legend': None,
+              'scale': {
+                  'domain': ['Treatment 1', 'Treatment 2'],
+                  'range': [[1, 0], [5, 3]],
+              },
+              'type': 'nominal',
+          },
+      )
+      self.assertEqual(
+          spec['encoding']['detail'], {'field': 'cell', 'type': 'nominal'}
+      )
+    self.assertEqual('Cell' in _tooltip_titles(spec), multi_cell)
+    self.assertCountEqual(
+        {row['design_id'] for row in _rows(spec, 'series')}, fits
+    )
+
+  def test_pretest_fit_chart_stroke_dash_keeps_only_first_cell_solid(self):
+    # Mix a single-cell candidate with a 3-cell candidate whose cells aren't in
+    # alphabetical or cell order: only 'Treatment' and 'Treatment 1' stay solid.
+    date = pd.Timestamp('2020-01-01')
+    fits = {
+        'cand1': pd.DataFrame({
+            'cell': ['Treatment', 'Treatment'],
+            'date': [date, date],
+            'series': ['Observed', 'Counterfactual'],
+            'conversions': [100.0, 99.0],
+        }),
+        'cand2': pd.DataFrame({
+            'cell': ['Treatment 2', 'Treatment 1', 'Treatment 3'],
+            'date': [date, date, date],
+            'series': ['Observed', 'Observed', 'Observed'],
+            'conversions': [50.0, 80.0, 60.0],
+        }),
+    }
+    spec = _finite_spec(
+        design_charts.pretest_fit_chart(
+            fits, selected_design_id='cand2', multi_cell=True
+        )
+    )
+    self.assertEqual(
+        spec['encoding']['strokeDash']['scale'],
+        {
+            'domain': [
+                'Treatment',
+                'Treatment 2',
+                'Treatment 1',
+                'Treatment 3',
+            ],
+            'range': [[1, 0], [5, 3], [1, 0], [5, 3]],
+        },
+    )
+
+  @parameterized.named_parameters(
+      ('rising', 1, 10.0, ['+300 (67% of MDE)', '+300 (50% of MDE)']),
+      ('falling', 1, -10.0, ['-300 (-67% of MDE)', '-300 (-50% of MDE)']),
+      (
+          'multi_cell',
+          2,
+          10.0,
+          [
+              'Treatment 1: +300 (67% of MDE)',
+              'Treatment 2: +300 (61% of MDE)',
+              'Treatment 1: +300 (50% of MDE)',
+              'Treatment 2: +300 (45% of MDE)',
+          ],
+      ),
+  )
+  def test_aa_drift_end_labels(self, cells, drift, expected):
+    drifts = self._aa_drifts(cells, drift)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts)), multi_cell=cells > 1
+        )
+    )
+    labelled = [row for row in _rows(spec, 'label') if row['label']]
+    self.assertEqual([row['label'] for row in labelled], expected)
+    self.assertEqual(
+        {row['date'] for row in labelled}, {'2020-03-30T00:00:00'}
+    )
+    (drift_line,) = [
+        layer
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+        and layer['encoding']['y']['field'] == 'drift'
+    ]
+    self.assertEqual('Cell' in _tooltip_titles(drift_line), cells > 1)
+    # Multi-cell lines and bands must stay split by cell.
+    detail = {'field': 'cell', 'type': 'nominal'}
+    self.assertEqual(drift_line['encoding']['detail'], detail)
+    self.assertEqual(_layer(spec, 'area')['encoding']['detail'], detail)
+
+  def test_aa_drift_chart(self):
+    drifts = self._aa_drifts(1, 10.0)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts))
+        )
+    )
+
+    self.assertEqual((spec['width'], spec['height']), (400, 200))
+    band = _layer(spec, 'area')
+    self.assertEqual(
+        band['transform'],
+        [
+            {'filter': _SELECTED},
+            {
+                'calculate': (
+                    'isValid(datum.mde_effect) ? -datum.mde_effect : null'
+                ),
+                'as': 'lower',
+            },
+        ],
+    )
+    self.assertEqual(
+        (band['encoding']['y']['field'], band['encoding']['y2']['field']),
+        ('lower', 'mde_effect'),
+    )
+    self.assertEqual(_layer(spec, 'rule')['encoding']['y']['field'], 'zero')
+    lines = {
+        layer['encoding']['y']['field']: layer['mark']
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+    }
+    self.assertEqual(lines['drift']['color'], charts.PURPLE)
+    self.assertEqual(lines['drift']['point'], 'transparent')
+    self.assertEqual(_layer(spec, 'area')['encoding']['x'], _DATE_X)
+    for edge in ('mde_effect', 'lower'):
+      self.assertEqual(lines[edge]['strokeDash'], [5, 4])
+    self.assertEqual(
+        [
+            layer['transform'][-1]['filter']
+            for layer in spec['layer']
+            if layer['mark']['type'] == 'text'
+        ],
+        [
+            "datum.label != '' && datum.drift >= 0",
+            "datum.label != '' && datum.drift < 0",
+        ],
+    )
+    rows = _rows(spec, 'drift_text')
+    self.assertEqual(rows[-1]['drift_text'], '+300')
+    self.assertEqual(rows[-1]['mde_effect_text'], '600')
+
+  def test_aa_drift_colours_and_stacks_cells(self):
+    drifts = self._aa_drifts(2, 10.0)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts)), multi_cell=True
+        )
+    )
+    (drift_line,) = [
+        layer
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+        and layer['encoding']['y']['field'] == 'drift'
+    ]
+    # Each candidate's first cell is blue, like the assignment map.
+    colors = {
+        'domain': ['Treatment 1', 'Treatment 2'],
+        'range': [charts.treatment_color(0), charts.treatment_color(1)],
+    }
+    self.assertEqual(drift_line['encoding']['color']['scale'], colors)
+    self.assertEqual(
+        _layer(spec, 'area')['encoding']['color']['scale'], colors
+    )
+    # Both cells end at +300, so their labels sit one row apart, each in its
+    # cell's colour.
+    rising = [
+        layer['mark']
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'text'
+        and layer['mark']['baseline'] == 'bottom'
+    ]
+    self.assertEqual(
+        [(mark['dy'], mark['color']) for mark in rising],
+        [(-6, colors['range'][0]), (-20, colors['range'][1])],
+    )
+    # The dashed band edges use the same cell colours.
+    edges = [
+        layer
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'line'
+        and layer['encoding']['y']['field'] in ('mde_effect', 'lower')
+    ]
+    self.assertLen(edges, 2)
+    for edge in edges:
+      self.assertEqual(edge['encoding']['color']['scale'], colors)
+
+  def test_aa_drift_labels_keep_rows_per_candidate_in_mixed_sets(self):
+    drifts = {
+        **{f'single-{k}': v for k, v in self._aa_drifts(1, 10.0).items()},
+        **{f'multi-{k}': v for k, v in self._aa_drifts(2, 10.0).items()},
+    }
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts)), multi_cell=True
+        )
+    )
+    rising = {
+        layer['transform'][-1]['filter'].rsplit('=== ', 1)[1]: layer['mark']
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'text'
+        and layer['mark']['baseline'] == 'bottom'
+    }
+    # Each candidate's first cell sits on row 0, so 'Treatment 1' doesn't
+    # move a row down because a single-cell 'Treatment' exists.
+    self.assertEqual(
+        {cell: mark['dy'] for cell, mark in rising.items()},
+        {'"Treatment"': -6, '"Treatment 1"': -6, '"Treatment 2"': -20},
+    )
+
+  def test_aa_drift_chart_without_an_mde(self):
+    drifts = {
+        design_id: [
+            dataclasses.replace(
+                cell, frame=cell.frame.assign(mde_effect=math.nan)
+            )
+            for cell in cells
+        ]
+        for design_id, cells in self._aa_drifts(1, 10.0).items()
+    }
+    # Fails on NaN tokens, so the missing MDE serializes as null.
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts))
+        )
+    )
+    rows = _rows(spec, 'drift_text')
+    self.assertEqual(rows[-1]['mde_effect_text'], 'n/a')
+    # The end label leaves out the share of the MDE.
+    self.assertEqual(
+        [row['label'] for row in _rows(spec, 'label') if row['label']],
+        ['+300', '+300'],
+    )
+
+  def test_aa_drift_chart_needs_a_cell(self):
+    with self.assertRaisesRegex(ValueError, 'at least one cell'):
+      design_charts.aa_drift_chart({'cand1': []}, selected_design_id='cand1')
 
 
 if __name__ == '__main__':

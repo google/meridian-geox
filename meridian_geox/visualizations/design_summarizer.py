@@ -211,6 +211,7 @@ class DesignSummarizer(summarizer_base.BaseSummarizer):
         design_set,
         goals=goals,
         summaries=summaries,
+        names=self._geo_metadata,
         map_blocks=self._geo_assignment_blocks(
             {s.design_id: design_set.designs[s.design_id] for s in summaries},
             chart_id='comparison-map',

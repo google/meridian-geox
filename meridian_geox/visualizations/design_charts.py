@@ -92,6 +92,19 @@ _LABEL_REACH_Y = 0.07
 # Part of the blues scheme for R² from the minimum to 1; its lightest end is
 # barely visible on white.
 _R2_SCHEME_EXTENT = (0.3, 1.0)
+_GEOS_WIDTH = 300
+_GEO_ROW_HEIGHT = 18
+# Room past the longest bar or spend diamond for the percentage label.
+_LABEL_ROOM = 1.3
+_PRETEST_WIDTH = 400
+_PRETEST_HEIGHT = 200
+_SELECTED_DESIGN = f'datum.design_id == {charts.DESIGN_SELECTION}'
+# Vertical step between the end labels of an AA drift chart's cells.
+_END_LABEL_ROW = 14
+# Treatment 1 (and single-cell 'Treatment') stay solid; other cells are dashed.
+_SOLID_FIT_CELLS = frozenset({'Treatment', 'Treatment 1'})
+_SOLID_DASH = (1, 0)
+_CELL_DASH = (5, 3)
 
 
 def _month_starts(
@@ -393,12 +406,32 @@ def pretest_totals_chart(
   )
 
 
+def geo_labels(
+    geos: Sequence[str], names: Mapping[str, str]
+) -> dict[str, str]:
+  """Display label of each geo, in `geos` order without repeats.
+
+  Geos that share a display name are told apart by their location.
+
+  Args:
+    geos: Locations of the geos.
+    names: Display name per location.
+
+  Returns:
+    The label of each location.
+  """
+  unique_geos = list(dict.fromkeys(geos))
+  display = [names.get(geo, geo) for geo in unique_geos]
+  return {
+      geo: name if display.count(name) == 1 else f'{name} ({geo})'
+      for geo, name in zip(unique_geos, display, strict=True)
+  }
+
+
 def _heatmap_frame(
     anomalies: pd.DataFrame, geos: Sequence[str], names: Mapping[str, str]
 ) -> tuple[pd.DataFrame, list[str]]:
   """Rows of `geos` with display labels, and the labels in `geos` order.
-
-  Geos that share a display name are told apart by their location.
 
   Args:
     anomalies: Geo-week frame from `report_data.geo_week_anomalies`.
@@ -408,16 +441,11 @@ def _heatmap_frame(
   Returns:
     The rows with `geo_name` and ISO `week` columns, and the row order.
   """
-  unique_geos = list(dict.fromkeys(geos))
-  display = [names.get(geo, geo) for geo in unique_geos]
-  labels = {
-      geo: name if display.count(name) == 1 else f'{name} ({geo})'
-      for geo, name in zip(unique_geos, display, strict=True)
-  }
-  frame = anomalies[anomalies['location'].isin(unique_geos)].copy()
+  labels = geo_labels(geos, names)
+  frame = anomalies[anomalies['location'].isin(labels)].copy()
   frame['geo_name'] = frame['location'].map(labels)
   frame['week'] = pd.to_datetime(frame['week']).dt.strftime('%Y-%m-%d')
-  return frame, [labels[geo] for geo in unique_geos]
+  return frame, list(labels.values())
 
 
 def _heatmap_encodings(
@@ -959,7 +987,6 @@ def tradeoff_chart(
         y_domain=view.domain,
     )
 
-  selected = f'datum.design_id == {charts.DESIGN_SELECTION}'
   x = alt.X(
       'spend:Q',
       title=spend_label,
@@ -1019,7 +1046,7 @@ def tradeoff_chart(
       # `invalid=None` keeps rows with null/NaN r2 in the layer so the fill
       # condition can paint them grey. The selected bubble draws over any
       # bubble that it overlaps.
-      candidates.transform_calculate(on_top=f'{selected} ? 1 : 0')
+      candidates.transform_calculate(on_top=f'{_SELECTED_DESIGN} ? 1 : 0')
       .mark_circle(stroke=charts.GREY_900, cursor='pointer', invalid=None)
       .encode(
           x=x,
@@ -1040,8 +1067,12 @@ def tradeoff_chart(
               ),
               alt.value(charts.GREY_300),
           ),
-          opacity=alt.condition(selected, alt.value(1.0), alt.value(0.75)),
-          strokeWidth=alt.condition(selected, alt.value(3.0), alt.value(0.8)),
+          opacity=alt.condition(
+              _SELECTED_DESIGN, alt.value(1.0), alt.value(0.75)
+          ),
+          strokeWidth=alt.condition(
+              _SELECTED_DESIGN, alt.value(3.0), alt.value(0.8)
+          ),
           order=alt.Order('on_top:Q'),
           tooltip=[
               alt.Tooltip('name:N', title='Candidate'),
@@ -1063,7 +1094,9 @@ def tradeoff_chart(
       y=y,
       text='label:N',
       color=alt.condition(
-          selected, alt.value(charts.GREY_900), alt.value(charts.GREY_700)
+          _SELECTED_DESIGN,
+          alt.value(charts.GREY_900),
+          alt.value(charts.GREY_700),
       ),
   )
   # The y axis title changes with the view, so it is a text mark above the
@@ -1292,4 +1325,331 @@ def sensitivity_curve_chart(
   layers.extend((mde_dot, mde_label))
   return alt.layer(*layers).properties(
       width=_SENSITIVITY_WIDTH, height=_SENSITIVITY_HEIGHT
+  )
+
+
+def _with_design_ids(frames: Mapping[str, pd.DataFrame]) -> pd.DataFrame:
+  """Stacks frames by design ID into one, with a `design_id` column."""
+  return pd.concat(
+      [rows.assign(design_id=design_id) for design_id, rows in frames.items()],
+      ignore_index=True,
+  )
+
+
+def _date_tooltips(multi_cell: bool) -> list[alt.Tooltip]:
+  """Leading Date (and optional Cell) tooltips of the pretest charts."""
+  tooltips = [alt.Tooltip('date:T', title='Date')]
+  if multi_cell:
+    tooltips.append(alt.Tooltip('cell:N', title='Cell'))
+  return tooltips
+
+
+def largest_geos_chart(
+    geos: Mapping[str, pd.DataFrame],
+    names: Mapping[str, str],
+    *,
+    treatment_labels: Sequence[Sequence[str]],
+    selected_design_id: str,
+    has_spend: bool = False,
+) -> alt.LayerChart:
+  """Plots the largest geos of each candidate by share of pretest conversions.
+
+  Bars are coloured by the geo's group, like the assignment map, and labelled
+  with its share, marked ⚠ where its spend and conversion shares disagree.
+
+  Args:
+    geos: Largest geos of each candidate by design ID, from
+      `report_data.largest_geos`.
+    names: Display name per location.
+    treatment_labels: Treatment group labels of each candidate, in cell order.
+    selected_design_id: Design shown when the page opens.
+    has_spend: Whether ◆ marks each geo's share of spend and ⚠ the gaps.
+
+  Returns:
+    The chart of the selected candidate.
+  """
+  frame = _with_design_ids(geos)
+  order = frame.sort_values(
+      ['conversion_share', 'location'], ascending=[False, True]
+  )
+  labels = geo_labels(order['location'].tolist(), names)
+  frame['geo_name'] = frame['location'].map(labels)
+  frame['label'] = [
+      report_text.format_percent(share) + (' ⚠' if has_spend and gap else '')
+      for share, gap in zip(frame['conversion_share'], frame['spend_gap'])
+  ]
+  # Labels go after the bar or the ◆, whichever ends further right.
+  frame['label_x'] = frame['conversion_share']
+  if has_spend:
+    frame['label_x'] = frame[['conversion_share', 'spend_share']].max(axis=1)
+  # With room for the labels after the longest bar.
+  x_max = max(frame['label_x'], default=0.0) * _LABEL_ROOM or 1.0
+  x_scale = alt.Scale(domain=[0.0, x_max])
+  x_axis = alt.Axis(format='~%')
+  x_title = 'Share of pretest conversions'
+  y = alt.Y(
+      'geo_name:N',
+      title=None,
+      sort=list(labels.values()),
+      axis=alt.Axis(labelLimit=150),
+  )
+  # Colours follow each candidate's cells, as on the assignment map, also when
+  # candidates differ in cells.
+  colors: dict[str, str] = {}
+  for candidate_labels in treatment_labels:
+    colors.update(charts.group_color_map(candidate_labels))
+  tooltip = [
+      alt.Tooltip('geo_name:N', title='Geo'),
+      alt.Tooltip('group:N', title='Group'),
+      alt.Tooltip(
+          'conversion_share:Q', title='Share of conversions', format='.1%'
+      ),
+  ]
+  if has_spend:
+    tooltip.append(
+        alt.Tooltip('spend_share:Q', title='Share of spend', format='.1%')
+    )
+
+  def _x(field: str) -> alt.X:
+    return alt.X(f'{field}:Q', title=x_title, scale=x_scale, axis=x_axis)
+
+  base = alt.Chart(frame).transform_filter(_SELECTED_DESIGN).encode(y=y)
+  layers = [
+      base.mark_bar(cornerRadiusEnd=3).encode(
+          x=_x('conversion_share'),
+          color=alt.Color(
+              'group:N',
+              scale=alt.Scale(
+                  domain=list(colors), range=list(colors.values())
+              ),
+              legend=None,
+          ),
+          tooltip=tooltip,
+      ),
+      base.mark_text(align='left', dx=6, color=charts.GREY_900).encode(
+          x=_x('label_x'), text='label:N'
+      ),
+  ]
+  if has_spend:
+    layers.append(
+        base.mark_point(
+            shape='diamond', filled=True, size=60, color=charts.GREY_900
+        ).encode(x=_x('spend_share'), tooltip=tooltip)
+    )
+  n_rows = max((len(rows) for rows in geos.values()), default=1)
+  return (
+      alt.layer(*layers)
+      .properties(width=_GEOS_WIDTH, height=_GEO_ROW_HEIGHT * max(1, n_rows))
+      .add_params(charts.design_selection_param(selected_design_id))
+  )
+
+
+def pretest_fit_chart(
+    fits: Mapping[str, pd.DataFrame],
+    *,
+    selected_design_id: str,
+    multi_cell: bool = False,
+) -> alt.Chart:
+  """Plots the pretest fit of each candidate's treatment geos.
+
+  Args:
+    fits: Pretest fit of each candidate by design ID, from
+      `report_data.pretest_fit`.
+    selected_design_id: Design shown when the page opens.
+    multi_cell: Whether the candidates have several cells; every cell after
+      the first is dashed then.
+
+  Returns:
+    The observed and counterfactual conversions of the selected candidate, in
+    blue and green.
+  """
+  frame = _with_design_ids(fits)
+  tooltip = _date_tooltips(multi_cell) + [
+      alt.Tooltip('series:N', title='Series'),
+      alt.Tooltip('conversions:Q', title='Conversions', format=',.0f'),
+  ]
+  chart = (
+      alt.Chart(frame)
+      .transform_filter(_SELECTED_DESIGN)
+      .mark_line(strokeWidth=1.8, point='transparent')
+      .encode(
+          x=charts.DATE_X,
+          y=alt.Y(
+              'conversions:Q',
+              title='Treatment-geo conversions',
+              scale=alt.Scale(zero=False),
+          ),
+          color=alt.Color(
+              'series:N',
+              title=None,
+              scale=alt.Scale(
+                  domain=[
+                      report_data.OBSERVED_SERIES,
+                      report_data.COUNTERFACTUAL_SERIES,
+                  ],
+                  range=[charts.OBSERVED_COLOR, charts.GREEN],
+              ),
+              legend=alt.Legend(symbolType='stroke'),
+          ),
+          tooltip=tooltip,
+      )
+  )
+  if multi_cell:
+    cells = list(dict.fromkeys(frame['cell']))
+    dashes = [
+        list(_SOLID_DASH if cell in _SOLID_FIT_CELLS else _CELL_DASH)
+        for cell in cells
+    ]
+    chart = chart.encode(
+        strokeDash=alt.StrokeDash(
+            'cell:N',
+            legend=None,
+            scale=alt.Scale(domain=cells, range=dashes),
+        ),
+        detail='cell:N',
+    )
+  return chart.properties(
+      width=_PRETEST_WIDTH, height=_PRETEST_HEIGHT
+  ).add_params(charts.design_selection_param(selected_design_id))
+
+
+def aa_drift_chart(
+    drifts: Mapping[str, Sequence[report_data.AaDrift]],
+    *,
+    selected_design_id: str,
+    multi_cell: bool = False,
+) -> alt.LayerChart:
+  """Plots the AA drift of each candidate's cells.
+
+  Args:
+    drifts: AA drift of each candidate's cells by design ID, from
+      `report_data.aa_drift`; at least one candidate needs one.
+    selected_design_id: Design shown when the page opens.
+    multi_cell: Whether the candidates have several cells; end labels and
+      tooltips name the cell then, and each cell's line, band and end label
+      take the cell's colour.
+
+  Returns:
+    For each cell of the selected candidate, its cumulative drift from the
+    counterfactual inside a band of ± the effect of a lift of exactly the
+    MDE, with the final drift labelled at the end.
+
+  Raises:
+    ValueError: If no candidate in `drifts` has any cell.
+  """
+  frames = []
+  for design_id, cells in drifts.items():
+    for cell in cells:
+      label = report_text.drift_label(cell.drift, cell.share_of_mde)
+      if multi_cell:
+        label = f'{cell.cell}: {label}'
+      frames.append(
+          cell.frame.assign(
+              design_id=design_id,
+              cell=cell.cell,
+              label=[''] * (len(cell.frame) - 1) + [label],
+              drift_text=[
+                  report_text.format_number(v, signed=True)
+                  for v in cell.frame['drift']
+              ],
+              mde_effect_text=[
+                  report_text.format_number(v)
+                  for v in cell.frame['mde_effect']
+              ],
+          )
+      )
+  if not frames:
+    raise ValueError('drifts must hold at least one cell.')
+  base = (
+      alt.Chart(pd.concat(frames, ignore_index=True))
+      .transform_filter(_SELECTED_DESIGN)
+      # Without an MDE effect both edges stay out, as -null would be 0.
+      .transform_calculate(
+          lower='isValid(datum.mde_effect) ? -datum.mde_effect : null'
+      )
+      .encode(x=charts.DATE_X)
+  )
+  y_title = 'Cumulative conversions (observed − counterfactual)'
+
+  def _y(field: str) -> alt.Y:
+    return alt.Y(f'{field}:Q', title=y_title)
+
+  tooltip = _date_tooltips(multi_cell) + [
+      alt.Tooltip('drift_text:N', title='Cumulative drift'),
+      alt.Tooltip('mde_effect_text:N', title='Effect of a lift at the MDE'),
+  ]
+  # Each candidate's first cell is blue, like the assignment map, so cells
+  # with similar drifts stay apart.
+  # A cell's index within its own candidate also sets its label row, so
+  # 'Treatment' and 'Treatment 1' share row 0 in mixed comparisons.
+  cell_colors: dict[str, str] = {}
+  cell_rows: dict[str, int] = {}
+  for cells in drifts.values():
+    for index, cell in enumerate(cells):
+      cell_colors.setdefault(cell.cell, charts.treatment_color(index))
+      cell_rows.setdefault(cell.cell, index)
+  color: alt.Color | None = None
+  if multi_cell:
+    color = alt.Color(
+        'cell:N',
+        scale=alt.Scale(
+            domain=list(cell_colors), range=list(cell_colors.values())
+        ),
+        legend=None,
+    )
+    band = base.mark_area(opacity=0.15).encode(
+        y=_y('lower'), y2='mde_effect', detail='cell:N', color=color
+    )
+    line = base.mark_line(strokeWidth=2.4, point='transparent').encode(
+        y=_y('drift'), detail='cell:N', color=color, tooltip=tooltip
+    )
+  else:
+    band = base.mark_area(color=charts.GREY_300, opacity=0.45).encode(
+        y=_y('lower'), y2='mde_effect', detail='cell:N'
+    )
+    line = base.mark_line(
+        color=charts.PURPLE, strokeWidth=2.4, point='transparent'
+    ).encode(y=_y('drift'), detail='cell:N', tooltip=tooltip)
+  edges = []
+  for edge in ('mde_effect', 'lower'):
+    edge_line = base.mark_line(
+        color=charts.GREY_700, strokeDash=[5, 4], strokeWidth=1
+    ).encode(y=_y(edge), detail='cell:N')
+    if color is not None:
+      # Each band's dashed edges take its cell's colour.
+      edge_line = edge_line.encode(color=color)
+    edges.append(edge_line)
+  # The rule keeps the axis title so the layers don't add 'zero' to it.
+  zero = charts.rule(
+      pd.DataFrame({'zero': [0.0]}), charts.GREY_700, y=_y('zero')
+  )
+  # Above the end of a rising line, below the end of a falling one; with
+  # several cells, each cell's label sits one row further out, in its colour.
+  label_cells: list[str | None] = list(cell_colors) if multi_cell else [None]
+  ends = []
+  for cell_label in label_cells:
+    row = 0 if cell_label is None else cell_rows[cell_label]
+    for test, baseline, sign in (('>=', 'bottom', -1), ('<', 'top', 1)):
+      where = f"datum.label != '' && datum.drift {test} 0"
+      if cell_label is not None:
+        where += f' && datum.cell === {json.dumps(cell_label)}'
+      ends.append(
+          base.transform_filter(where)
+          .mark_text(
+              align='right',
+              baseline=baseline,
+              dx=-4,
+              dy=sign * (6 + _END_LABEL_ROW * row),
+              color=(
+                  charts.GREY_900
+                  if cell_label is None
+                  else cell_colors[cell_label]
+              ),
+          )
+          .encode(y=_y('drift'), text='label:N')
+      )
+  return (
+      alt.layer(band, *edges, zero, line, *ends)
+      .properties(width=_PRETEST_WIDTH, height=_PRETEST_HEIGHT)
+      .add_params(charts.design_selection_param(selected_design_id))
   )

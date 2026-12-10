@@ -17,6 +17,7 @@
 from collections.abc import Iterable, Mapping, Sequence
 import dataclasses
 import datetime
+import itertools
 import math
 import types
 
@@ -1883,11 +1884,190 @@ def _tradeoff_spec(
   )
 
 
+def _largest_geos_spec(
+    designs: Mapping[str, api.Design],
+    metrics: Sequence[report_data.CandidateMetrics],
+    names: Mapping[str, str],
+) -> formatter.ChartSpec | None:
+  """The largest geos chart, or None without pretest conversions."""
+  geos = {
+      design_id: report_data.largest_geos(design)
+      for design_id, design in designs.items()
+  }
+  if all(frame.empty for frame in geos.values()):
+    return None
+  labels = {
+      design_id: list(report_data.group_labels(design).values())
+      for design_id, design in designs.items()
+  }
+  has_spend = any(frame['spend_share'].notna().any() for frame in geos.values())
+  # The takeaways name geos as the chart's y axis does.
+  geo_names = design_charts.geo_labels(
+      list(
+          itertools.chain.from_iterable(
+              frame['location'] for frame in geos.values()
+          )
+      ),
+      names,
+  )
+  takeaways = {}
+  for m in metrics:
+    design_id = m.summary.design_id
+    frame = geos[design_id]
+    if frame.empty:
+      continue
+    spend_gaps: list[tuple[str, float]] | None = None
+    if frame['spend_share'].notna().any():
+      gaps = frame[frame['spend_gap']]
+      spend_gaps = [
+          (geo_names[location], ratio)
+          for location, ratio in zip(gaps['location'], gaps['spend_ratio'])
+      ]
+    takeaways[design_id] = report_text.largest_geos_takeaway(
+        m.summary.rank,
+        n_treatment=int(frame['group'].isin(labels[design_id]).sum()),
+        n_geos=len(frame),
+        gaps=spend_gaps,
+    )
+  chart = design_charts.largest_geos_chart(
+      geos,
+      names,
+      treatment_labels=list(labels.values()),
+      selected_design_id=metrics[0].summary.design_id,
+      has_spend=has_spend,
+  )
+  return summarizer_base.chart_spec(
+      'largest-geos',
+      chart,
+      charts.Framing(
+          title=report_text.largest_geos_title(has_spend),
+          reading_guide=report_text.largest_geos_guide(
+              max(len(frame) for frame in geos.values()),
+              has_spend,
+              report_data.SPEND_GAP_RATIO,
+          ),
+      ),
+      candidate_descriptions=takeaways,
+  )
+
+
+def _aa_drift_spec(
+    designs: Mapping[str, api.Design],
+    metrics: Sequence[report_data.CandidateMetrics],
+    *,
+    multi_cell: bool,
+) -> formatter.ChartSpec | None:
+  """The AA drift chart, or None if no candidate has an AA drift."""
+  drifts = {
+      design_id: report_data.aa_drift(design)
+      for design_id, design in designs.items()
+  }
+  takeaways = {}
+  without_series = []
+  guide = None
+  for m in metrics:
+    design = designs[m.summary.design_id]
+    cells = drifts[m.summary.design_id]
+    # Only designs with a config have an AA drift.
+    config = design.design_config
+    if config is None:
+      continue
+    if not cells:
+      without_series.append(m.summary.design_id)
+      continue
+    dates = cells[0].frame['date']
+    takeaways[m.summary.design_id] = report_text.aa_drift_takeaway(
+        m.summary.rank,
+        (dates.iloc[0].date(), dates.iloc[-1].date()),
+        [(c.cell, c.drift, c.share_of_mde, c.p_value) for c in cells],
+        m.aa_passed,
+        m.alpha,
+    )
+    # The guide describes the AA window of the best-ranked candidate.
+    if guide is None:
+      guide = report_text.aa_chart_guide(
+          report_text.duration_label(
+              config.experiment_duration.days,
+              is_weekly=report_data.is_weekly_design(design),
+          ),
+          m.alpha,
+          multi_cell,
+      )
+  if not takeaways:
+    return None
+  # Candidates without the series (e.g. loaded from JSON) say why their chart
+  # is empty.
+  for design_id in without_series:
+    takeaways[design_id] = report_text.NO_PRETEST_SERIES_NOTE
+  return summarizer_base.chart_spec(
+      'aa-drift',
+      design_charts.aa_drift_chart(
+          drifts,
+          selected_design_id=metrics[0].summary.design_id,
+          multi_cell=multi_cell,
+      ),
+      charts.Framing(title=report_text.AA_CHART_TITLE, reading_guide=guide),
+      candidate_descriptions=takeaways,
+  )
+
+
+def _fit_takeaway(
+    metrics: report_data.CandidateMetrics, fit: pd.DataFrame
+) -> str:
+  """Pretest fit takeaway of a candidate, or why its fit chart is empty."""
+  # Candidates without the series (e.g. loaded from JSON) say why.
+  if fit.empty:
+    return report_text.NO_PRETEST_SERIES_NOTE
+  return report_text.fit_takeaway(
+      metrics.summary.rank,
+      r2=metrics.r2,
+      min_r2=metrics.min_r2,
+      passed=metrics.fit_passed,
+  )
+
+
+def _pretest_check_blocks(
+    designs: Mapping[str, api.Design],
+    metrics: Sequence[report_data.CandidateMetrics],
+) -> list[formatter.Spec]:
+  """The pretest fit and AA drift charts, or a note without their series."""
+  fits = {
+      design_id: report_data.pretest_fit(design)
+      for design_id, design in designs.items()
+  }
+  if all(frame.empty for frame in fits.values()):
+    return [formatter.TextSpec(report_text.NO_PRETEST_SERIES_NOTE, detail=True)]
+  multi_cell = any(len(m.summary.cells) > 1 for m in metrics)
+  fit_spec = summarizer_base.chart_spec(
+      'pretest-fit',
+      design_charts.pretest_fit_chart(
+          fits,
+          selected_design_id=metrics[0].summary.design_id,
+          multi_cell=multi_cell,
+      ),
+      charts.Framing(
+          title=report_text.FIT_CHART_TITLE,
+          reading_guide=report_text.fit_chart_guide(multi_cell),
+      ),
+      candidate_descriptions={
+          m.summary.design_id: _fit_takeaway(m, fits[m.summary.design_id])
+          for m in metrics
+      },
+  )
+  return [
+      formatter.RowSpec([
+          fit_spec,
+          _aa_drift_spec(designs, metrics, multi_cell=multi_cell),
+      ])
+  ]
+
+
 def candidate_comparison_card(
     design_set: api.DesignSet,
     *,
     goals: report_data.DesignGoals,
     summaries: Sequence[report_data.CandidateSummary],
+    names: Mapping[str, str],
     map_blocks: Sequence[formatter.Spec] = (),
     currency_symbol: str = '',
 ) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
@@ -1895,15 +2075,16 @@ def candidate_comparison_card(
 
   Every block follows the candidate selected in the ranked table or the
   tradeoff chart. A single candidate has nothing to compare, so its card has
-  only `map_blocks`, without the cue, table, and chart.
+  no cue, ranked table, or tradeoff chart.
 
   Args:
     design_set: Output of `run_design`.
     goals: The goals that `summaries` were ranked against.
     summaries: Ranked candidates from `report_data.design_summaries`; the
       first is selected when the page opens.
+    names: Display name per geo location.
     map_blocks: Assignment map and legend blocks of the candidates, shown
-      under the ranked table and the tradeoff chart.
+      beside the largest geos.
     currency_symbol: Currency prefix of spends and iCPAs.
 
   Returns:
@@ -1915,6 +2096,7 @@ def candidate_comparison_card(
   if not summaries:
     raise ValueError('summaries must contain at least one candidate.')
   metrics = report_data.candidate_metrics(design_set, summaries, goals)
+  designs = {s.design_id: design_set.designs[s.design_id] for s in summaries}
   spend_label, spend_help = report_text.spend_definition(
       _shared_experiment_type(summaries)
   )
@@ -1932,7 +2114,16 @@ def candidate_comparison_card(
             currency_symbol=currency_symbol,
         ),
     ])
-  blocks = [comparison, *map_blocks]
+  # The map and its legend stack in one column beside the largest geos.
+  geo_blocks = [
+      formatter.RowSpec(map_blocks) if map_blocks else None,
+      _largest_geos_spec(designs, metrics, names),
+  ]
+  blocks: list[formatter.Spec | None] = [
+      comparison,
+      formatter.RowSpec(geo_blocks) if any(geo_blocks) else None,
+      *_pretest_check_blocks(designs, metrics),
+  ]
   return (
       formatter.CardSpec(
           id='comparison',

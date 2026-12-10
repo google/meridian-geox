@@ -1735,15 +1735,18 @@ class DataQualityCardTest(parameterized.TestCase):
     self.assertIsNone(design_cards.data_quality_card(design, names={}))
 
 
-def _comparison_set() -> api.DesignSet:
-  """Three candidates with pretest conversions and spend."""
-  design_set = report_test_utils.make_design_set(n_candidates=3)
-  data = report_test_utils.make_data(
-      report_test_utils.locations(12), include_metrics=True
+def _comparison_set(
+    cells: int = 1,
+    time_granularity: api.TimeGranularity = api.TimeGranularity.DAILY,
+) -> api.DesignSet:
+  """Three candidates with pretest conversions, spend and counterfactuals."""
+  return report_test_utils.make_design_set(
+      n_candidates=3,
+      cells=cells,
+      include_metrics=True,
+      time_granularity=time_granularity,
+      drift=10.0,
   )
-  for design_id, design in design_set.designs.items():
-    design_set.designs[design_id] = dataclasses.replace(design, data=data)
-  return design_set
 
 
 def _default_goals(
@@ -1757,12 +1760,14 @@ def _default_goals(
 def _comparison_card(
     design_set: api.DesignSet,
     goals: report_data.DesignGoals,
+    names: Mapping[str, str] | None = None,
     **kwargs: Any,
 ) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
   return design_cards.candidate_comparison_card(
       design_set,
       goals=goals,
       summaries=report_data.design_summaries(design_set, goals),
+      names=names or {},
       currency_symbol='$',
       **kwargs,
   )
@@ -1872,10 +1877,15 @@ class CandidateComparisonCardTest(parameterized.TestCase):
         ),
     )
     self.assertEqual(
-        _layout(self.blocks), [['candidate-table', 'tradeoff-chart']]
+        _layout(self.blocks),
+        [
+            ['candidate-table', 'tradeoff-chart'],
+            ['largest-geos'],
+            ['pretest-fit', 'aa-drift'],
+        ],
     )
 
-  def test_single_candidate_keeps_only_the_map(self):
+  def test_single_candidate_skips_the_comparison(self):
     design_set = report_test_utils.make_design_set(n_candidates=1)
     card_spec, blocks = _comparison_card(
         design_set,
@@ -1883,7 +1893,10 @@ class CandidateComparisonCardTest(parameterized.TestCase):
         map_blocks=[formatter.TextSpec('Map'), formatter.TextSpec('Legend')],
     )
     self.assertIsNone(card_spec.cue)
-    self.assertEqual(_layout(blocks), ['TextSpec', 'TextSpec'])
+    # The map row and the pretest-series note stay; table and chart go.
+    self.assertEqual(
+        _layout(blocks), [[['TextSpec', 'TextSpec']], 'TextSpec']
+    )
 
   def test_design_icpa_alone_is_not_named_as_a_goal(self):
     design_set = report_test_utils.make_design_set(
@@ -1935,15 +1948,14 @@ class CandidateComparisonCardTest(parameterized.TestCase):
           ),
       )
 
-  def test_map_blocks_follow_the_table_and_chart(self):
+  def test_map_blocks_stack_beside_the_largest_geos(self):
     _, blocks = _comparison_card(
         self.design_set,
         _default_goals(self.design_set),
         map_blocks=[formatter.TextSpec('Map'), formatter.TextSpec('Legend')],
     )
     self.assertEqual(
-        _layout(blocks),
-        [['candidate-table', 'tradeoff-chart'], 'TextSpec', 'TextSpec'],
+        _layout(blocks)[1], [['TextSpec', 'TextSpec'], 'largest-geos']
     )
 
   def test_ranked_table(self):
@@ -2115,7 +2127,7 @@ class CandidateComparisonCardTest(parameterized.TestCase):
         ),
     )
     _, blocks = _comparison_card(design_set, _default_goals(design_set))
-    self.assertEqual(_layout(blocks), [['candidate-table']])
+    self.assertEqual(_layout(blocks)[0], ['candidate-table'])
 
   @parameterized.named_parameters(
       ('mde_goal', dict(target_mde=0.05), ['mde']),
@@ -2179,14 +2191,204 @@ class CandidateComparisonCardTest(parameterized.TestCase):
         ),
     )
 
+  @parameterized.named_parameters(('with_spend', True), ('no_spend', False))
+  def test_largest_geos_chart(self, has_spend):
+    if has_spend:
+      chart = self.specs['largest-geos']
+    else:
+      design_set = _map_designs(
+          _comparison_set(),
+          lambda _, design: dataclasses.replace(
+              design,
+              data=cast(pd.DataFrame, design.data).drop(columns=['spend']),
+          ),
+      )
+      _, blocks = _comparison_card(design_set, _default_goals(design_set))
+      chart = _specs_by_id(blocks)['largest-geos']
+
+    self.assertEqual(
+        json.loads(chart.chart_json)['title']['text'],
+        report_text.largest_geos_title(has_spend),
+    )
+    self.assertEqual(
+        chart.reading_guide,
+        report_text.largest_geos_guide(
+            12, has_spend, report_data.SPEND_GAP_RATIO
+        ),
+    )
+    # Where the fixture has spend, it tracks conversions in every geo.
+    gaps = [] if has_spend else None
+    self.assertEqual(
+        chart.candidate_descriptions[self.design_ids[0]],
+        report_text.largest_geos_takeaway(
+            1, n_treatment=2, n_geos=12, gaps=gaps
+        ),
+    )
+    self.assertLen(chart.candidate_descriptions, 3)
+
+  def test_largest_geos_takeaway_names_geos_like_the_chart(self):
+    geos = report_test_utils.locations(12)
+
+    def without_spend_in_largest_geo(_, design):
+      data = cast(pd.DataFrame, design.data).copy()
+      # The largest geo has no spend, so its two shares disagree.
+      data.loc[data['location'] == geos[-1], 'spend'] = 0.0
+      return dataclasses.replace(design, data=data)
+
+    design_set = _map_designs(_comparison_set(), without_spend_in_largest_geo)
+
+    _, blocks = _comparison_card(
+        design_set,
+        _default_goals(design_set),
+        names={geos[-1]: 'Springfield', geos[-2]: 'Springfield'},
+    )
+
+    takeaway = _specs_by_id(blocks)['largest-geos'].candidate_descriptions[
+        self.design_ids[0]
+    ]
+    # Told apart by location, as on the chart's y axis.
+    self.assertIn(f'Springfield ({geos[-1]}) (no spend)', takeaway)
+
+  def test_largest_geos_takeaway_checks_spend_per_candidate(self):
+    second_id = self.design_ids[1]
+
+    def without_spend_in_second(design_id, design):
+      if design_id != second_id:
+        return design
+      data = cast(pd.DataFrame, design.data).drop(columns=['spend'])
+      return dataclasses.replace(design, data=data)
+
+    design_set = _map_designs(_comparison_set(), without_spend_in_second)
+
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    takeaways = _specs_by_id(blocks)['largest-geos'].candidate_descriptions
+
+    self.assertEqual(
+        takeaways[self.design_ids[0]],
+        report_text.largest_geos_takeaway(
+            1, n_treatment=2, n_geos=12, gaps=[]
+        ),
+    )
+    self.assertEqual(
+        takeaways[second_id],
+        report_text.largest_geos_takeaway(
+            2, n_treatment=2, n_geos=12, gaps=None
+        ),
+    )
+
+  @parameterized.named_parameters(
+      ('single_cell', 1, api.TimeGranularity.DAILY, '30 days'),
+      ('multi_cell', 2, api.TimeGranularity.DAILY, '30 days'),
+      ('weekly', 1, api.TimeGranularity.WEEKLY, '4 weeks'),
+  )
+  def test_pretest_checks(self, cells, time_granularity, duration):
+    design_set = report_test_utils.with_metric(
+        _comparison_set(cells, time_granularity), 'cell_1', 'r2', 0.85
+    )
+    if cells > 1:
+      design_set = report_test_utils.with_metric(
+          design_set, 'cell_2', 'r2', 0.85
+      )
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    specs = _specs_by_id(blocks)
+    first_id, first = report_test_utils.first_design(design_set)
+    fit = specs['pretest-fit']
+    self.assertEqual(fit.reading_guide, report_text.fit_chart_guide(cells > 1))
+    self.assertEqual(
+        'strokeDash' in json.loads(fit.chart_json)['encoding'], cells > 1
+    )
+    self.assertEqual(
+        fit.candidate_descriptions[first_id],
+        report_text.fit_takeaway(1, r2=0.85, min_r2=0.8, passed=True),
+    )
+    self.assertLen(fit.candidate_descriptions, 3)
+    aa = specs['aa-drift']
+    self.assertEqual(
+        aa.reading_guide, report_text.aa_chart_guide(duration, 0.1, cells > 1)
+    )
+    drifts = report_data.aa_drift(first)
+    self.assertLen(drifts, cells)
+    dates = drifts[0].frame['date']
+    self.assertEqual(
+        aa.candidate_descriptions[first_id],
+        report_text.aa_drift_takeaway(
+            1,
+            (dates.iloc[0].date(), dates.iloc[-1].date()),
+            [(c.cell, c.drift, c.share_of_mde, c.p_value) for c in drifts],
+            True,
+            0.1,
+        ),
+    )
+    if time_granularity == api.TimeGranularity.DAILY and cells == 1:
+      # The window and drift of the daily fixture, spelled out.
+      self.assertEqual(
+          aa.candidate_descriptions[first_id],
+          report_text.aa_drift_takeaway(
+              1,
+              (datetime.date(2020, 3, 1), datetime.date(2020, 3, 30)),
+              [('Treatment', 300.0, 300.0 / 450.0, 0.5)],
+              True,
+              0.1,
+          ),
+      )
+    self.assertLen(aa.candidate_descriptions, 3)
+
+  def test_aa_drift_needs_a_design_config(self):
+    no_config = _map_designs(
+        _comparison_set(),
+        lambda _, design: dataclasses.replace(design, design_config=None),
+    )
+    _, blocks = _comparison_card(no_config, report_data.DesignGoals())
+    # The pretest fit stays; the AA drift needs the config's AA window.
+    self.assertEqual(_layout(blocks)[-1], ['pretest-fit'])
+
+  def test_candidates_without_series_say_why_their_charts_are_empty(self):
+    plain = report_test_utils.make_design_set(
+        n_candidates=3, include_metrics=True
+    )
+    second_id = self.design_ids[1]
+    # As when a JSON-loaded candidate joins in-memory ones.
+    design_set = _map_designs(
+        _comparison_set(),
+        lambda design_id, design: (
+            plain.designs[design_id] if design_id == second_id else design
+        ),
+    )
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    specs = _specs_by_id(blocks)
+    for chart_id in ('pretest-fit', 'aa-drift'):
+      takeaways = specs[chart_id].candidate_descriptions
+      self.assertEqual(
+          takeaways[second_id], report_text.NO_PRETEST_SERIES_NOTE, chart_id
+      )
+      self.assertNotEqual(
+          takeaways[self.design_ids[0]],
+          report_text.NO_PRETEST_SERIES_NOTE,
+          chart_id,
+      )
+
+  def test_without_pretest_conversions_or_counterfactuals(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    _, blocks = _comparison_card(design_set, _default_goals(design_set))
+    self.assertEqual(
+        _layout(blocks), [['candidate-table', 'tradeoff-chart'], 'TextSpec']
+    )
+    self.assertEqual(
+        blocks[-1],
+        formatter.TextSpec(report_text.NO_PRETEST_SERIES_NOTE, detail=True),
+    )
+
   def test_renders_one_takeaway_per_candidate_and_block(self):
     page = _render_card(
         (self.card_spec, self.blocks), default_candidate=self.design_ids[0]
     )
-    self.assertIn('tradeoff-chart', _extract_chart_specs(page))
+    self.assertContainsSubset(
+        ['tradeoff-chart', 'largest-geos', 'pretest-fit', 'aa-drift'],
+        _extract_chart_specs(page),
+    )
     self.assertIn('aria-controls="candidate-table-tip"', page)
-    # The table and the tradeoff chart.
-    self.assertEqual(page.count(f'data-candidate="{self.design_ids[1]}"'), 2)
+    # The table and the four charts.
+    self.assertEqual(page.count(f'data-candidate="{self.design_ids[1]}"'), 5)
 
   def test_empty_summaries_raise(self):
     with self.assertRaisesRegex(ValueError, 'at least one candidate'):
@@ -2194,6 +2396,7 @@ class CandidateComparisonCardTest(parameterized.TestCase):
           self.design_set,
           goals=report_data.DesignGoals(),
           summaries=[],
+          names={},
       )
 
 

@@ -237,6 +237,31 @@ class DesignSummarizerTest(absltest.TestCase):
       with self.assertRaisesRegex(ValueError, 'at least one scored candidate'):
         summarizer.summarize(empty_set)
 
+  def test_summarize_adds_the_comparison_diagnostics(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    geos = report_test_utils.locations(12)
+    data = report_test_utils.make_data(geos, include_metrics=True)
+    for design_id, design in design_set.designs.items():
+      design_set.designs[design_id] = report_test_utils.with_counterfactuals(
+          dataclasses.replace(design, data=data)
+      )
+    # The geo with the most conversions.
+    summarizer = design_summarizer.DesignSummarizer(
+        geo_metadata={geos[-1]: 'Springfield'}
+    )
+
+    specs = _extract_chart_specs(summarizer.summarize(design_set))
+
+    self.assertContainsSubset(
+        ['largest-geos', 'pretest-fit', 'aa-drift'], specs
+    )
+    rows = next(
+        rows
+        for rows in specs['largest-geos']['datasets'].values()
+        if rows and 'geo_name' in rows[0]
+    )
+    self.assertIn('Springfield', {row['geo_name'] for row in rows})
+
   def test_summarize_adds_the_data_quality_card(self):
     design_id = 'cand0000-0000-0000-0000-000000000000'
     design_set = api.DesignSet(

@@ -2768,6 +2768,11 @@ class ComparisonCopyTest(parameterized.TestCase):
         guide, 'AA (placebo) check on the last 4 weeks of the pretest'
     )
     self.assertEqual('Each cell has its own line and band' in guide, multi_cell)
+    # The band is grey for one cell and tinted per cell otherwise.
+    self.assertEqual('Grey band:' in guide, not multi_cell)
+    self.assertEqual(
+        "Shaded band (in each cell's colour):" in guide, multi_cell
+    )
     self.assertEndsWith(guide, 'it passes at ≥ 0.1.')
 
   @parameterized.named_parameters(
