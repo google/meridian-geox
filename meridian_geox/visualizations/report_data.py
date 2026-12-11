@@ -28,7 +28,7 @@ import numbers
 import re
 import statistics
 import types
-from typing import Any, Literal, TypeGuard
+from typing import Any, Literal, NamedTuple, TypeGuard
 
 from meridian_geox import api
 from meridian_geox import util
@@ -54,6 +54,17 @@ _SENSITIVITY_POINTS = 81
 _SENSITIVITY_MDE_SCALE = 2.2
 _SENSITIVITY_GOAL_SCALE = 1.35
 _SENSITIVITY_RISING_SHARE = 0.8
+# Power simulator slider factors, BAU bounds, and standard alpha choices.
+_SIM_ALPHAS = (0.05, 0.1, 0.2)
+_SIM_SPEND_MIN_DIVISOR = 5.0
+_SIM_SPEND_MAX_FACTOR = 3.0
+_SIM_SPEND_STEP_DIVISOR = 100.0
+_SIM_CPIC_MIN_DIVISOR = 5.0
+_SIM_CPIC_MAX_FACTOR = 3.0
+_SIM_CPIC_STEP_DIVISOR = 50.0
+_SIM_GO_DARK_MAX_PCT = 100.0
+_SIM_BELL_SE_PAD = 3.5
+_SIM_BELL_MU_SCALE = 1.8
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1003,6 +1014,8 @@ def design_schedule(
 class _NormalPowerParams:
   """Validated normal-approximation power parameters for a design."""
 
+  alpha: float
+  test_type: api.TestType
   target_power: float
   z_crit: float
   z_sum: float
@@ -1025,7 +1038,13 @@ def _normal_power_params(
   z_sum = z_crit + _NORMAL.inv_cdf(power)
   if not 0 < z_sum < math.inf:
     return None
-  return _NormalPowerParams(target_power=power, z_crit=z_crit, z_sum=z_sum)
+  return _NormalPowerParams(
+      alpha=alpha,
+      test_type=test_type,
+      target_power=power,
+      z_crit=z_crit,
+      z_sum=z_sum,
+  )
 
 
 def conclusive_chance(
@@ -1443,6 +1462,328 @@ class PowerSimulator:
       raise ValueError(
           f'cell_options labels must be non-blank, got {self.cell_options!r}.'
       )
+
+
+class _RawSimulatorCell(NamedTuple):
+  """Internal per-cell simulator inputs plus transient metadata."""
+
+  cell: SimulatorCell
+  cell_label: str
+  experiment_type: api.ExperimentType
+  planned_spend: float | None
+  mde_abs: float
+
+
+def _collect_simulator_cells(
+    design_set: api.DesignSet,
+    summaries: Sequence[CandidateSummary],
+) -> (
+    tuple[list[_RawSimulatorCell], CandidateSummary, _NormalPowerParams] | None
+):
+  """Collects validated simulator cells in ranked candidate and cell order."""
+  raw_cells: list[_RawSimulatorCell] = []
+  first_summary: CandidateSummary | None = None
+  first_params: _NormalPowerParams | None = None
+
+  for summary in summaries:
+    design = design_set.designs.get(summary.design_id)
+    if design is None:
+      continue
+    params = _normal_power_params(design)
+    if params is None:
+      continue
+    candidate_cells: list[_RawSimulatorCell] = []
+    candidate_valid = bool(summary.cells)
+    for cell_name, cell in summary.cells.items():
+      if not 0 < cell.mde_abs < math.inf:
+        candidate_valid = False
+        break
+      se_abs = cell.mde_abs / params.z_sum
+      if not 0 < se_abs < math.inf:
+        candidate_valid = False
+        break
+      trt_vol: float | None = None
+      if 0 < cell.mde < math.inf:
+        candidate_vol = cell.mde_abs / cell.mde
+        if 0 < candidate_vol < math.inf:
+          trt_vol = candidate_vol
+      planned = (
+          abs(cell.budget) if 0 < abs(cell.budget) < math.inf else None
+      )
+      bau: float | None = None
+      if cell.experiment_type != api.ExperimentType.HOLDBACK:
+        raw_bau = treatment_bau_spend(design, cell=cell_name)
+        if raw_bau is not None and 0 < raw_bau < math.inf:
+          bau = raw_bau
+      max_pct = (
+          _SIM_GO_DARK_MAX_PCT
+          if cell.experiment_type == api.ExperimentType.GO_DARK
+          else None
+      )
+      candidate_cells.append(
+          _RawSimulatorCell(
+              cell=SimulatorCell(
+                  design_id=summary.design_id,
+                  cell=cell_name,
+                  se_abs=se_abs,
+                  treatment_conversions=trt_vol,
+                  bau_spend=bau,
+                  max_bau_pct=max_pct,
+              ),
+              cell_label=cell.label,
+              experiment_type=cell.experiment_type,
+              planned_spend=planned,
+              mde_abs=cell.mde_abs,
+          )
+      )
+    if candidate_valid and candidate_cells:
+      raw_cells.extend(candidate_cells)
+      if first_summary is None:
+        first_summary = summary
+        first_params = params
+
+  if not raw_cells or first_summary is None or first_params is None:
+    return None
+  return raw_cells, first_summary, first_params
+
+
+def _simulator_cell_options(
+    raw_cells: Sequence[_RawSimulatorCell],
+) -> tuple[tuple[str, str], ...]:
+  """`(cell, label)` pill options when multiple cells exist, else `()`."""
+  labels_by_cell: dict[str, list[str]] = {}
+  for item in raw_cells:
+    labels_by_cell.setdefault(item.cell.cell, []).append(item.cell_label)
+  if len(labels_by_cell) <= 1:
+    return ()
+  options: list[tuple[str, str]] = []
+  for cell_name in sorted(labels_by_cell, key=util.cell_id_from_cell_name):
+    unique = list(dict.fromkeys(labels_by_cell[cell_name]))
+    label = (
+        unique[0]
+        if len(unique) == 1
+        else f'Treatment {util.cell_id_from_cell_name(cell_name)}'
+    )
+    options.append((cell_name, label))
+  return tuple(options)
+
+
+def _decimal_places(value: float, max_places: int = 10) -> int:
+  """Number of decimal places in `value`, up to `max_places`."""
+  fraction = f'{value:.{max_places}f}'.rstrip('0').partition('.')[2]
+  return len(fraction)
+
+
+def _scaled_slider(
+    initial: float,
+    min_divisor: float,
+    max_factor: float,
+    step_divisor: float,
+) -> SliderRange | None:
+  """Builds a positive proportional `SliderRange`, or `None` if unusable."""
+  raw_min = initial / min_divisor
+  raw_max = max_factor * initial
+  raw_step = initial / step_divisor
+  if not (0 < raw_min < raw_max < math.inf and 0 < raw_step < math.inf):
+    return None
+  step_digits = report_text.icpd_digits(raw_step, min_digits=2)
+  step = round(raw_step, step_digits)
+  if step > 0:
+    # Round bounds to the finer of the step's and `initial`'s precision, so
+    # they stay on `initial`'s step grid (range inputs never snap `initial`)
+    # without float drift such as 0.6000000000000001.
+    digits = max(step_digits, _decimal_places(initial))
+    steps_below = max(1, round((initial - raw_min) / step))
+    minimum = round(initial - steps_below * step, digits)
+    if minimum <= 0:
+      steps_below = max(1, int((initial - step) // step))
+      minimum = round(initial - steps_below * step, digits)
+    steps_above = max(1, round((raw_max - initial) / step))
+    maximum = round(initial + steps_above * step, digits)
+  else:
+    minimum, maximum, step = raw_min, raw_max, raw_step
+  if not (
+      0 < minimum < maximum < math.inf
+      and 0 < step < math.inf
+      and minimum <= initial <= maximum
+  ):
+    return None
+  return SliderRange(
+      minimum=minimum, maximum=maximum, step=step, initial=initial
+  )
+
+
+def _simulator_spend_config(
+    raw_cells: Sequence[_RawSimulatorCell],
+    first_summary: CandidateSummary,
+    goals: DesignGoals,
+) -> tuple[SimulatorSpendMode, SliderRange, float, float] | None:
+  """Resolves spend mode, slider bounds, initial spend, and max base spend."""
+  first = raw_cells[0]
+  holdback = [
+      c
+      for c in first_summary.cells.values()
+      if c.experiment_type == api.ExperimentType.HOLDBACK
+  ]
+  uses_cell_budgets = _uses_cell_budgets(holdback, goals)
+  initial_spend = _cell_spend(
+      first_summary.cells[first.cell.cell],
+      goals,
+      len(holdback),
+      uses_cell_budgets,
+  )
+  if not 0 < initial_spend < math.inf:
+    # Only the selected candidate's own budget can stand in, so the slider
+    # never starts from another candidate's spend.
+    fallback = next(
+        (
+            r.planned_spend
+            for r in raw_cells
+            if r.cell.design_id == first_summary.design_id
+            and r.planned_spend is not None
+        ),
+        None,
+    )
+    if fallback is None:
+      return None
+    initial_spend = fallback
+  spend_slider = _scaled_slider(
+      initial_spend,
+      _SIM_SPEND_MIN_DIVISOR,
+      _SIM_SPEND_MAX_FACTOR,
+      _SIM_SPEND_STEP_DIVISOR,
+  )
+  if spend_slider is None:
+    return None
+  return 'currency', spend_slider, spend_slider.initial, spend_slider.initial
+
+
+def _snap_alpha(alpha: float) -> float:
+  """`alpha`, or the standard level it equals within `_GOAL_REL_TOL`."""
+  for standard in _SIM_ALPHAS:
+    if math.isclose(alpha, standard, rel_tol=_GOAL_REL_TOL):
+      return standard
+  return alpha
+
+
+def _simulator_alpha_options(
+    initial_alpha: float, other_alphas: Sequence[float] = ()
+) -> tuple[float, tuple[float, ...]]:
+  """The snapped initial alpha and the sorted options holding every alpha."""
+  initial = _snap_alpha(initial_alpha)
+  options = list(_SIM_ALPHAS)
+  # Every candidate's own alpha is offered once, so any candidate can be
+  # simulated at the level it was designed for.
+  for alpha in (initial, *(_snap_alpha(a) for a in other_alphas)):
+    if not any(
+        math.isclose(alpha, option, rel_tol=_GOAL_REL_TOL) for option in options
+    ):
+      options.append(alpha)
+  return initial, tuple(sorted(options))
+
+
+def power_simulator(
+    design_set: api.DesignSet,
+    summaries: Sequence[CandidateSummary],
+    goals: DesignGoals = DesignGoals(),
+) -> PowerSimulator | None:
+  """Prepares per-candidate inputs and control bounds for the power simulator.
+
+  Uses the same normal-approximation standard error (`mde_abs / z_sum`) and
+  holdback spend allocation as `conclusive_chance`. The spend slider and the
+  planning iCPA start from the selected candidate's first cell; in multi-cell
+  designs they keep those values when another cell is picked.
+
+  Args:
+    design_set: Output of `run_design`.
+    summaries: Ranked candidate summaries from `design_summaries`.
+    goals: Design goals (already defaulted with `default_goals`).
+
+  Returns:
+    A `PowerSimulator` describing the candidate cells and control ranges, or
+    `None` when no candidate has a usable standard error, spend, and iCPA.
+  """
+  if not summaries:
+    return None
+  collected = _collect_simulator_cells(design_set, summaries)
+  if collected is None:
+    return None
+  raw_cells, first_summary, first_params = collected
+
+  spend_config = _simulator_spend_config(raw_cells, first_summary, goals)
+  if spend_config is None:
+    return None
+  spend_mode, spend_slider, first_spend, max_base_spend = spend_config
+
+  first_design = design_set.designs[first_summary.design_id]
+  if (
+      goals.target_cpic is not None
+      and not goals.cpic_from_design
+      and 0 < goals.target_cpic < math.inf
+  ):
+    planning_cpic = goals.target_cpic
+    cpic_is_user_goal = True
+  else:
+    holdback_cpic = _holdback_cpics(first_design).get(raw_cells[0].cell.cell)
+    if holdback_cpic is not None:
+      planning_cpic = holdback_cpic
+    elif goals.target_cpic is not None and 0 < goals.target_cpic < math.inf:
+      planning_cpic = goals.target_cpic
+    else:
+      raw_cpic = first_spend / raw_cells[0].mde_abs
+      if not 0 < raw_cpic < math.inf:
+        return None
+      cpic_digits = report_text.icpd_digits(raw_cpic, min_digits=2)
+      rounded_cpic = round(raw_cpic, cpic_digits)
+      planning_cpic = rounded_cpic if rounded_cpic > 0 else raw_cpic
+    cpic_is_user_goal = False
+  if not 0 < planning_cpic < math.inf:
+    return None
+  cpic_slider = _scaled_slider(
+      planning_cpic,
+      _SIM_CPIC_MIN_DIVISOR,
+      _SIM_CPIC_MAX_FACTOR,
+      _SIM_CPIC_STEP_DIVISOR,
+  )
+  if cpic_slider is None:
+    return None
+
+  max_se = max(r.cell.se_abs for r in raw_cells)
+  max_base_mu = max_base_spend / planning_cpic
+  x_min = -_SIM_BELL_SE_PAD * max_se
+  x_max = _SIM_BELL_MU_SCALE * max_base_mu + _SIM_BELL_SE_PAD * max_se
+  if not (math.isfinite(x_min) and math.isfinite(x_max) and x_min < x_max):
+    return None
+
+  candidate_alphas = [
+      params.alpha
+      for design_id in dict.fromkeys(r.cell.design_id for r in raw_cells)
+      if (params := _normal_power_params(design_set.designs[design_id]))
+  ]
+  initial_alpha, alpha_options = _simulator_alpha_options(
+      first_params.alpha, candidate_alphas
+  )
+  cell_types = {r.experiment_type for r in raw_cells}
+  shared_type = next(iter(cell_types)) if len(cell_types) == 1 else None
+
+  return PowerSimulator(
+      cells=tuple(r.cell for r in raw_cells),
+      cell_options=_simulator_cell_options(raw_cells),
+      selected_design_id=first_summary.design_id,
+      spend_mode=spend_mode,
+      spend_slider=spend_slider,
+      cpic_slider=cpic_slider,
+      planning_cpic=planning_cpic,
+      cpic_is_user_goal=cpic_is_user_goal,
+      initial_test_type=first_params.test_type,
+      initial_alpha=initial_alpha,
+      alpha_options=alpha_options,
+      has_heavy_up=any(
+          r.experiment_type == api.ExperimentType.HEAVY_UP for r in raw_cells
+      ),
+      shared_experiment_type=shared_type,
+      bell_x_domain=(x_min, x_max),
+  )
 
 
 def pretest_window(
