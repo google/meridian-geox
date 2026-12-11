@@ -28,7 +28,7 @@ import numbers
 import re
 import statistics
 import types
-from typing import Any, TypeGuard
+from typing import Any, Literal, TypeGuard
 
 from meridian_geox import api
 from meridian_geox import util
@@ -1200,6 +1200,249 @@ def national_budget_scope(
       treatment_share=share,
       chance=chance,
   )
+
+
+# --------------------------------------------------------------------------
+# Interactive power simulator.
+# --------------------------------------------------------------------------
+
+SimulatorSpendMode = Literal['currency', 'bau_pct']
+
+
+@dataclasses.dataclass(frozen=True)
+class SliderRange:
+  """Numeric bounds and default of a simulator slider.
+
+  Attributes:
+    minimum: Lower bound (finite).
+    maximum: Upper bound (finite, strictly greater than `minimum`).
+    step: Step increment (finite and positive).
+    initial: Initial slider value inside `[minimum, maximum]`.
+  """
+
+  minimum: float
+  maximum: float
+  step: float
+  initial: float
+
+  def __post_init__(self):
+    values = (self.minimum, self.maximum, self.step, self.initial)
+    if any(not math.isfinite(v) for v in values):
+      raise ValueError(f'SliderRange values must be finite, got {values}.')
+    if self.step <= 0:
+      raise ValueError(f'SliderRange step must be positive, got {self.step}.')
+    if not self.minimum < self.maximum:
+      raise ValueError(
+          'SliderRange minimum must be less than maximum, got'
+          f' {self.minimum} and {self.maximum}.'
+      )
+    if not self.minimum <= self.initial <= self.maximum:
+      raise ValueError(
+          f'SliderRange initial {self.initial} must lie in'
+          f' [{self.minimum}, {self.maximum}].'
+      )
+
+
+@dataclasses.dataclass(frozen=True)
+class SimulatorCell:
+  """Power simulator parameters for one candidate's treatment cell.
+
+  Attributes:
+    design_id: Candidate design ID (non-blank).
+    cell: Cell name (non-blank, e.g. `'cell_1'`).
+    se_abs: Standard error of incremental conversions over the test duration
+      (positive and finite).
+    treatment_conversions: Expected baseline treatment-geo conversions over the
+      test duration (`mde_abs / mde`), or `None` when relative MDE is unusable.
+    bau_spend: Estimated treatment-geo BAU spend over the test duration for
+      non-holdback cells, or `None` for holdback cells or when spend data is
+      unavailable.
+    max_bau_pct: Upper cap on simulated BAU percent change (`100.0` for
+      go-dark cells, which cannot pause more than 100% of BAU), or `None`.
+  """
+
+  design_id: str
+  cell: str
+  se_abs: float
+  treatment_conversions: float | None
+  bau_spend: float | None
+  max_bau_pct: float | None
+
+  def __post_init__(self):
+    if not self.design_id.strip() or not self.cell.strip():
+      raise ValueError(
+          'SimulatorCell design_id and cell must be non-blank, got'
+          f' {self.design_id!r} and {self.cell!r}.'
+      )
+    if not 0 < self.se_abs < math.inf:
+      raise ValueError(
+          f'se_abs must be finite and positive, got {self.se_abs}.'
+      )
+    for name, value in (
+        ('treatment_conversions', self.treatment_conversions),
+        ('bau_spend', self.bau_spend),
+        ('max_bau_pct', self.max_bau_pct),
+    ):
+      if value is not None and not 0 < value < math.inf:
+        raise ValueError(f'{name} must be finite and positive, got {value}.')
+
+
+@dataclasses.dataclass(frozen=True)
+class PowerSimulator:
+  """Data and control configuration for the interactive power simulator.
+
+  Attributes:
+    cells: Validated per-candidate, per-cell simulator inputs, in ranked
+      candidate order then cell-ID order.
+    cell_options: `(cell, label)` pairs for the cell selector pills when the
+      candidates span multiple cells, else empty.
+    selected_design_id: Initial candidate design ID selected when the page
+      opens (the best-ranked candidate with usable cells).
+    spend_mode: `'bau_pct'` when every simulated cell is non-holdback with a
+      positive BAU spend (spend slider is `% of treatment-geo BAU`), else
+      `'currency'` (spend slider is in currency units).
+    spend_slider: Range and initial value of the spend slider (in currency or
+      `%` points depending on `spend_mode`).
+    cpic_slider: Range and initial value of the target iCPA slider (currency
+      per incremental conversion).
+    planning_cpic: Anchor iCPA (currency per incremental conversion) used for
+      the reference rule and guardrail checks.
+    cpic_is_user_goal: Whether `planning_cpic` came from an explicit user
+      target iCPA rather than being defaulted from the design or spend/MDE.
+    initial_test_type: Initial hypothesis sidedness from the recommended
+      candidate's config (defaults to `TWO_SIDED`).
+    initial_alpha: Initial significance level in `(0, 1)` from the recommended
+      candidate's config (defaults to `0.1`).
+    alpha_options: Strictly increasing significance levels offered by the
+      alpha radio control (always includes `initial_alpha`).
+    has_heavy_up: Whether any simulated cell is a `HEAVY_UP` cell (adds
+      diminishing-returns guidance).
+    shared_experiment_type: Experiment type shared by all simulated cells, or
+      `None` when types differ across cells.
+    bell_x_domain: `(x_min, x_max)` domain of the incremental-conversions axis
+      on the bell-curve panel.
+  """
+
+  cells: tuple[SimulatorCell, ...]
+  cell_options: tuple[tuple[str, str], ...]
+  selected_design_id: str
+  spend_mode: SimulatorSpendMode
+  spend_slider: SliderRange
+  cpic_slider: SliderRange
+  planning_cpic: float
+  cpic_is_user_goal: bool
+  initial_test_type: api.TestType
+  initial_alpha: float
+  alpha_options: tuple[float, ...]
+  has_heavy_up: bool
+  shared_experiment_type: api.ExperimentType | None
+  bell_x_domain: tuple[float, float]
+
+  def __post_init__(self):
+    if not self.cells:
+      raise ValueError('PowerSimulator requires at least one cell.')
+    cell_keys = [(c.design_id, c.cell) for c in self.cells]
+    if len(set(cell_keys)) != len(cell_keys):
+      raise ValueError('PowerSimulator cells cannot have duplicate keys.')
+    if self.spend_mode not in ('currency', 'bau_pct'):
+      raise ValueError(
+          "spend_mode must be 'currency' or 'bau_pct', got"
+          f' {self.spend_mode!r}.'
+      )
+    if self.spend_mode == 'bau_pct' and any(
+        c.bau_spend is None for c in self.cells
+    ):
+      raise ValueError('bau_pct spend_mode requires bau_spend on every cell.')
+    if self.spend_slider.minimum <= 0:
+      raise ValueError(
+          'spend_slider minimum must be positive, got'
+          f' {self.spend_slider.minimum}.'
+      )
+    if self.cpic_slider.minimum <= 0:
+      raise ValueError(
+          'cpic_slider minimum must be positive, got'
+          f' {self.cpic_slider.minimum}.'
+      )
+    if self.selected_design_id not in {c.design_id for c in self.cells}:
+      raise ValueError(
+          f'selected_design_id {self.selected_design_id!r} not found in cells.'
+      )
+    unique_cells = {c.cell for c in self.cells}
+    option_cells = [cell for cell, _ in self.cell_options]
+    if len(unique_cells) <= 1:
+      if self.cell_options:
+        raise ValueError(
+            'cell_options must be empty when only one cell is present.'
+        )
+    elif len(set(option_cells)) != len(option_cells) or set(
+        option_cells
+    ) != unique_cells:
+      raise ValueError(
+          f'cell_options {option_cells!r} must match unique cells'
+          f' {sorted(unique_cells)!r}.'
+      )
+    if not 0 < self.planning_cpic < math.inf:
+      raise ValueError(
+          'planning_cpic must be finite and positive, got'
+          f' {self.planning_cpic}.'
+      )
+    if not 0 < self.initial_alpha < 1:
+      raise ValueError(
+          f'initial_alpha must be in (0, 1), got {self.initial_alpha}.'
+      )
+    if not self.alpha_options or any(
+        not 0 < a < 1 for a in self.alpha_options
+    ):
+      raise ValueError(
+          'alpha_options must be non-empty values in (0, 1), got'
+          f' {self.alpha_options}.'
+      )
+    if any(a >= b for a, b in zip(self.alpha_options, self.alpha_options[1:])):
+      raise ValueError(
+          'alpha_options must be strictly increasing, got'
+          f' {self.alpha_options}.'
+      )
+    if self.initial_alpha not in self.alpha_options:
+      raise ValueError(
+          f'initial_alpha {self.initial_alpha} must be in alpha_options'
+          f' {self.alpha_options}.'
+      )
+    x_min, x_max = self.bell_x_domain
+    if not (math.isfinite(x_min) and math.isfinite(x_max) and x_min < x_max):
+      raise ValueError(
+          'bell_x_domain must be finite with x_min < x_max, got'
+          f' {self.bell_x_domain}.'
+      )
+    if not isinstance(self.initial_test_type, api.TestType):
+      raise ValueError(
+          'initial_test_type must be a TestType, got'
+          f' {self.initial_test_type!r}.'
+      )
+    if self.shared_experiment_type is not None and not isinstance(
+        self.shared_experiment_type, api.ExperimentType
+    ):
+      raise ValueError(
+          'shared_experiment_type must be an ExperimentType or None, got'
+          f' {self.shared_experiment_type!r}.'
+      )
+    # `shared_experiment_type` is the type of every cell and `has_heavy_up`
+    # whether any cell is heavy-up, so the two must agree.
+    if self.shared_experiment_type is not None and self.has_heavy_up != (
+        self.shared_experiment_type == api.ExperimentType.HEAVY_UP
+    ):
+      raise ValueError(
+          f'has_heavy_up={self.has_heavy_up} contradicts'
+          f' shared_experiment_type={self.shared_experiment_type.name}.'
+      )
+    if (
+        self.spend_mode == 'bau_pct'
+        and self.shared_experiment_type == api.ExperimentType.HOLDBACK
+    ):
+      raise ValueError('bau_pct spend_mode is invalid for HOLDBACK cells.')
+    if any(not label.strip() for _, label in self.cell_options):
+      raise ValueError(
+          f'cell_options labels must be non-blank, got {self.cell_options!r}.'
+      )
 
 
 def pretest_window(

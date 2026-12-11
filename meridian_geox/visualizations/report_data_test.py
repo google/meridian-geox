@@ -4629,5 +4629,268 @@ class RegionsSplitAndAnalysisExclusionsTest(parameterized.TestCase):
     )
 
 
+def _slider(**overrides: float) -> report_data.SliderRange:
+  """A valid `SliderRange` from 1 to 10, with `overrides`."""
+  kwargs = dict(minimum=1.0, maximum=10.0, step=1.0, initial=5.0)
+  kwargs.update(overrides)
+  return report_data.SliderRange(**kwargs)
+
+
+def _simulator_cell(**overrides: Any) -> report_data.SimulatorCell:
+  """A valid `SimulatorCell` for `d1`/`cell_1`, with `overrides`."""
+  kwargs: dict[str, Any] = dict(
+      design_id='d1',
+      cell='cell_1',
+      se_abs=100.0,
+      treatment_conversions=1_000.0,
+      bau_spend=500.0,
+      max_bau_pct=None,
+  )
+  kwargs.update(overrides)
+  return report_data.SimulatorCell(**kwargs)
+
+
+def _two_cells() -> tuple[report_data.SimulatorCell, ...]:
+  """Two valid cells of candidate `d1`."""
+  return (
+      _simulator_cell(max_bau_pct=100.0),
+      _simulator_cell(cell='cell_2', se_abs=120.0, bau_spend=800.0),
+  )
+
+
+def _simulator_kwargs(**overrides: Any) -> dict[str, Any]:
+  """Valid single-cell holdback `PowerSimulator` kwargs, with `overrides`."""
+  kwargs: dict[str, Any] = dict(
+      cells=(_simulator_cell(),),
+      cell_options=(),
+      selected_design_id='d1',
+      spend_mode='currency',
+      spend_slider=_slider(),
+      cpic_slider=_slider(),
+      planning_cpic=2.0,
+      cpic_is_user_goal=False,
+      initial_test_type=api.TestType.TWO_SIDED,
+      initial_alpha=0.1,
+      alpha_options=(0.05, 0.1, 0.2),
+      has_heavy_up=False,
+      shared_experiment_type=_HOLDBACK,
+      bell_x_domain=(-350.0, 1_000.0),
+  )
+  kwargs.update(overrides)
+  return kwargs
+
+
+class PowerSimulatorTest(parameterized.TestCase):
+
+  @parameterized.named_parameters(
+      ('nan_min', dict(minimum=math.nan, maximum=10.0, step=1.0, initial=5.0)),
+      ('inf_max', dict(minimum=1.0, maximum=math.inf, step=1.0, initial=5.0)),
+      ('zero_step', dict(minimum=1.0, maximum=10.0, step=0.0, initial=5.0)),
+      ('neg_step', dict(minimum=1.0, maximum=10.0, step=-1.0, initial=5.0)),
+      ('min_eq_max', dict(minimum=5.0, maximum=5.0, step=1.0, initial=5.0)),
+      ('min_gt_max', dict(minimum=10.0, maximum=5.0, step=1.0, initial=5.0)),
+      ('init_below', dict(minimum=2.0, maximum=10.0, step=1.0, initial=1.0)),
+      ('init_above', dict(minimum=2.0, maximum=10.0, step=1.0, initial=11.0)),
+  )
+  def test_slider_range_invalid_raises(self, kwargs: dict[str, float]):
+    with self.assertRaises(ValueError):
+      report_data.SliderRange(**kwargs)
+
+  @parameterized.named_parameters(
+      ('blank_design_id', dict(design_id=' ')),
+      ('empty_cell', dict(cell='')),
+      ('zero_se', dict(se_abs=0.0)),
+      ('nan_se', dict(se_abs=math.nan)),
+      ('inf_se', dict(se_abs=math.inf)),
+      ('zero_conv', dict(treatment_conversions=0.0)),
+      ('neg_bau', dict(bau_spend=-10.0)),
+      ('inf_max_pct', dict(max_bau_pct=math.inf)),
+  )
+  def test_simulator_cell_invalid_raises(self, overrides: dict[str, Any]):
+    kwargs: dict[str, Any] = dict(
+        design_id='d1',
+        cell='cell_1',
+        se_abs=100.0,
+        treatment_conversions=1_000.0,
+        bau_spend=500.0,
+        max_bau_pct=100.0,
+    )
+    kwargs.update(overrides)
+    with self.assertRaises(ValueError):
+      report_data.SimulatorCell(**kwargs)
+
+  @parameterized.named_parameters(
+      ('initial_at_minimum', 1.0),
+      ('initial_at_maximum', 10.0),
+  )
+  def test_slider_range_accepts_inclusive_bounds(self, initial: float):
+    slider = report_data.SliderRange(
+        minimum=1.0, maximum=10.0, step=1.0, initial=initial
+    )
+    self.assertEqual(slider.initial, initial)
+
+  def test_power_simulator_valid_single_cell(self):
+    sim = report_data.PowerSimulator(**_simulator_kwargs())
+    self.assertEqual(sim.cell_options, ())
+    self.assertEqual(sim.spend_mode, 'currency')
+
+  def test_power_simulator_valid_multicell_bau_pct(self):
+    options = (('cell_1', 'Treatment 1'), ('cell_2', 'Treatment 2'))
+    sim = report_data.PowerSimulator(
+        **_simulator_kwargs(
+            cells=_two_cells(),
+            cell_options=options,
+            spend_mode='bau_pct',
+            has_heavy_up=True,
+            shared_experiment_type=None,
+        )
+    )
+    self.assertEqual(sim.cell_options, options)
+    self.assertEqual(sim.spend_mode, 'bau_pct')
+
+  @parameterized.named_parameters(
+      ('empty_cells', dict(cells=()), 'at least one cell'),
+      (
+          'duplicate_cell_keys',
+          dict(cells=(_simulator_cell(), _simulator_cell(se_abs=120.0))),
+          'duplicate keys',
+      ),
+      ('bad_spend_mode', dict(spend_mode='percent'), 'spend_mode must be'),
+      (
+          'non_positive_spend_min',
+          dict(spend_slider=_slider(minimum=0.0)),
+          'spend_slider minimum',
+      ),
+      (
+          'non_positive_cpic_min',
+          dict(cpic_slider=_slider(minimum=-1.0)),
+          'cpic_slider minimum',
+      ),
+      (
+          'unexpected_cell_options_for_single_cell',
+          dict(cell_options=(('cell_1', 'Treatment'),)),
+          'must be empty',
+      ),
+      (
+          'cell_options_missing_a_cell',
+          dict(cells=_two_cells(), cell_options=(('cell_1', 'Treatment 1'),)),
+          'must match unique cells',
+      ),
+      (
+          'cell_options_duplicate_cell',
+          dict(
+              cells=_two_cells(),
+              cell_options=(('cell_1', 'A'), ('cell_1', 'B')),
+          ),
+          'must match unique cells',
+      ),
+      (
+          'cell_options_unknown_cell',
+          dict(
+              cells=_two_cells(),
+              cell_options=(
+                  ('cell_1', 'A'),
+                  ('cell_2', 'B'),
+                  ('cell_3', 'C'),
+              ),
+          ),
+          'must match unique cells',
+      ),
+      (
+          'blank_cell_option_label',
+          dict(
+              cells=_two_cells(),
+              cell_options=(('cell_1', 'Treatment 1'), ('cell_2', ' ')),
+          ),
+          'labels must be non-blank',
+      ),
+      (
+          'bau_pct_without_bau_spend',
+          dict(
+              spend_mode='bau_pct',
+              cells=(_simulator_cell(bau_spend=None),),
+              shared_experiment_type=_GO_DARK,
+          ),
+          'requires bau_spend',
+      ),
+      (
+          'bau_pct_for_holdback',
+          dict(spend_mode='bau_pct'),
+          'invalid for HOLDBACK',
+      ),
+      (
+          'unknown_selected_design',
+          dict(selected_design_id='missing'),
+          'not found in cells',
+      ),
+      ('zero_planning_cpic', dict(planning_cpic=0.0), 'planning_cpic'),
+      ('alpha_out_of_range', dict(initial_alpha=1.0), 'initial_alpha'),
+      ('nan_alpha', dict(initial_alpha=math.nan), 'initial_alpha'),
+      ('alpha_not_in_options', dict(initial_alpha=0.15), 'in alpha_options'),
+      ('empty_alpha_options', dict(alpha_options=()), 'non-empty'),
+      (
+          'alpha_option_out_of_range',
+          dict(alpha_options=(0.1, 1.5)),
+          'non-empty values',
+      ),
+      (
+          'nan_alpha_option',
+          dict(alpha_options=(math.nan, 0.1)),
+          'non-empty values',
+      ),
+      (
+          'unsorted_alpha_options',
+          dict(alpha_options=(0.2, 0.1, 0.05)),
+          'strictly increasing',
+      ),
+      (
+          'duplicate_alpha_options',
+          dict(alpha_options=(0.05, 0.1, 0.1)),
+          'strictly increasing',
+      ),
+      (
+          'inverted_bell_domain',
+          dict(bell_x_domain=(10.0, -10.0)),
+          'bell_x_domain',
+      ),
+      (
+          'equal_bell_domain',
+          dict(bell_x_domain=(10.0, 10.0)),
+          'bell_x_domain',
+      ),
+      (
+          'nan_bell_domain',
+          dict(bell_x_domain=(-10.0, math.nan)),
+          'bell_x_domain',
+      ),
+      (
+          'test_type_not_enum',
+          dict(initial_test_type='TWO_SIDED'),
+          'must be a TestType',
+      ),
+      (
+          'experiment_type_not_enum',
+          dict(shared_experiment_type='HOLDBACK'),
+          'must be an ExperimentType',
+      ),
+      (
+          'heavy_up_without_has_heavy_up',
+          dict(shared_experiment_type=_HEAVY_UP),
+          'contradicts',
+      ),
+      ('holdback_with_has_heavy_up', dict(has_heavy_up=True), 'contradicts'),
+      (
+          'go_dark_with_has_heavy_up',
+          dict(shared_experiment_type=_GO_DARK, has_heavy_up=True),
+          'contradicts',
+      ),
+  )
+  def test_power_simulator_invalid_raises(
+      self, overrides: dict[str, Any], message: str
+  ):
+    with self.assertRaisesRegex(ValueError, message):
+      report_data.PowerSimulator(**_simulator_kwargs(**overrides))
+
+
 if __name__ == '__main__':
   absltest.main()
