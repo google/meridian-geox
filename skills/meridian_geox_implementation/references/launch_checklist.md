@@ -26,7 +26,7 @@ The cooldown is optional but highly recommended when conversions lag the ads.
 - [ ] Capped daily budget: campaign duplicated so that each copy has its own budget (restricting the geos of a capped campaign re-spends the saved budget in control geos); modified directly only if uncapped
 - [ ] Broad national targets removed; positive geo targeting only
 - [ ] Location option = "Physical Presence: People located within your targeted locations"
-- [ ] Local/offline marketing balanced between groups (geos that can't be balanced belong in the design's exclusions; after the lock, raise it as CP7)
+- [ ] Local/offline marketing balanced between groups (geos that can't be balanced belong in the design's exclusions; after the lock, raise it through change control)
 - [ ] Start/end timestamps synchronized across platforms
 - [ ] Weekly data: the test starts on <weekday>, the first day of each data week; the test and cooldown are whole weeks
 - [ ] Automated bidding learning period accounted for in duration
@@ -35,7 +35,7 @@ The cooldown is optional but highly recommended when conversions lag the ads.
 - [ ] No geo additions, removals, or swaps
 - [ ] Control geos stay at BAU
 - [ ] Optional delivery/data checks at ~25/50/75 % (weekly data: after whole weeks; no lift)
-- [ ] Every change logged as a deviation (CP7)
+- [ ] Every change logged as a deviation (change control)
 
 ## Cooldown, if planned (<end+1> to <cooldown_end>)
 - [ ] All geos at their existing BAU: go-dark and go-dim geos return to full spend, heavy-up geos drop back
@@ -157,4 +157,5 @@ removed from targeting instead of dimmed) or above 0.75. `cannot compute` means
 that there's no baseline: no pretest spend in the treatment or control geos, or
 no control spend during the test; check that cell's delivery by hand. The
 delivery ratio is this skill's heuristic for checking delivery only, not the
-library's incremental spend. Report facts; any remediation is a CP7 decision.
+library's incremental spend. Report facts; any remediation is a change-control
+decision.

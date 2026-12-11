@@ -9,7 +9,7 @@ Status: LOCKED <date> [PRACTICE RUN] · Option <n> of lock run <RUN> · meridian
 ## Objective
 <question 1 answer; channel/campaigns; KPI definition and kpi_type>
 
-## Inputs (CP3, verbatim)
+## Inputs (requirements interview, verbatim)
 | Setting | Value | Source |
 | period (daily or weekly) / experiment types / cells / duration / budget / CpIC / constraints / alpha, power, test type |
 
@@ -25,7 +25,7 @@ In library rank order, plus the recommended design if it ranks below 5.
 Label any exploratory (n_candidates=1000) rows.
 
 ## Recommendation and rationale
-<the plain-language guide to choosing first (the text of the CP4 question, SKILL.md step 5), then: detectable lift vs. expected, budget fit, business at risk, fit quality>
+<the plain-language guide to choosing first (the text of the design lock question, SKILL.md step 5), then: detectable lift vs. expected, budget fit, business at risk, fit quality>
 
 ## Feasibility gates
 - Budget within limit: yes/no per cell

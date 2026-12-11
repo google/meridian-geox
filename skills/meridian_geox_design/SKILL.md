@@ -89,8 +89,8 @@ Turns `artifacts/prepared_data.csv` into a locked, pre-registered design.
 
 ## Stage Rules
 
-*   **Checkpoints**: CP3, requirements interview (step 1), and CP4, lock (step
-    6).
+*   **Checkpoints**: the requirements interview (step 1) and the design lock
+    (step 6).
 *   **Pre-registration**: The lock writes `analysis_plan.json`. It binds the
     locked design by SHA-256 and starts the `deviations` list with the
     signed-off data-prep and design deviations (stages `data_prep` and
@@ -121,7 +121,7 @@ Turns `artifacts/prepared_data.csv` into a locked, pre-registered design.
 ## Inputs and outputs
 
 *   **Input:** `artifacts/prepared_data.csv` (from `meridian-geox-data-prep`)
-    and the CP2 decisions and period (daily or weekly) in
+    and the geo unit, exclusion, and period (daily or weekly) decisions in
     `reports/data_prep_report.md`. If missing, route to data-prep first.
 *   **Outputs:** `artifacts/locked_design.json`, `artifacts/analysis_plan.json`,
     `artifacts/geo_lists/*.csv`, `artifacts/design_metrics_*.csv`,
@@ -131,7 +131,7 @@ Turns `artifacts/prepared_data.csv` into a locked, pre-registered design.
 
 ## Workflow
 
-### 1. CP3 — requirements interview
+### 1. Requirements interview checkpoint
 
 Ask at most 7 business questions (plus the optional advanced one) from
 [requirements_interview.md](references/requirements_interview.md). Each answer
@@ -148,10 +148,10 @@ dates to exclude as weeks, each given by its first day as in
     [script_template.md](references/script_template.md); check every parameter
     against [api_design.md](references/api_design.md).
 *   **Exploratory runs** set `n_candidates=1000` and must be labelled
-    "exploratory" in every output. They are an early look, not CP4: summarize
-    them in a few lines, with no options guide and no lock question. The **lock
-    run** uses library defaults: if the user wants to lock, start it in the same
-    reply; otherwise ask with the question tool whether to start it.
+    "exploratory" in every output. They are an early look, not the design lock:
+    summarize them in a few lines, with no options guide and no lock question.
+    The **lock run** uses library defaults: if the user wants to lock, start it
+    in the same reply; otherwise ask with the question tool whether to start it.
 *   Use `compare_designs` for trade-offs that change the search: duration (e.g.
     28 vs. 42 vs. 56 days, which is 4, 6, or 8 weeks for weekly data),
     `max_conversions_percent`, cell count, or RANDOM vs. STRATIFIED_SAMPLING.
@@ -177,8 +177,8 @@ Explain each column with
 fraction), `mde_abs`, `r2`, `p_value (AA)`, `budget`, `design_implied_cpic`,
 `treatment_conversions_pct` (0-100), `treatment_geo_count`. Explain the ranking:
 candidates passed `min_r2` and the A/A test, then are sorted by their largest
-per-cell MDE, smallest first. Explain the options with its guide, in the CP4
-question (step 5); keep the full metrics for the details table and
+per-cell MDE, smallest first. Explain the options with its guide, in the design
+lock question (step 5); keep the full metrics for the details table and
 `design_report.md`.
 
 ### 4. Feasibility gates (report each explicitly)
@@ -216,10 +216,10 @@ ladder in [troubleshooting.md](references/troubleshooting.md).
     budget); give each option a short paragraph headed by its option number and
     any label (best within budget (recommended), lowest MDE, lowest budget) that
     says what the user gets, what they give up, and when they would pick it; end
-    with a bottom line. This guide is the text of the CP4 question (step 6):
-    don't post it as a message first, because a reply without a tool call ends
-    your turn before the question is asked, and the question's options are too
-    short to explain the choice.
+    with a bottom line. This guide is the text of the design lock question
+    (step 6): don't post it as a message first, because a reply without a tool
+    call ends your turn before the question is asked, and the question's options
+    are too short to explain the choice.
 *   **Recommended:** the highest-ranked design the library returned (up to
     `design_output_count`, 10 by default) whose every cell's `budget` fits the
     user's budget (no budget given → rank 1, and say no budget was set).
@@ -236,7 +236,7 @@ ladder in [troubleshooting.md](references/troubleshooting.md).
     loaded from JSON, it silently draws nothing. The script exports every
     candidate first, so a plotting error can't lose the search.
 
-### 6. CP4 — lock
+### 6. Design lock checkpoint
 
 Ask with the question tool, with the guide from step 5 as the question's text:
 one option per design shown ("Option 1 — Recommended: …" first, then the rest in
@@ -298,7 +298,8 @@ launch planning (meridian-geox-implementation) now, or stop here?"
 
 *   [api_design.md](references/api_design.md) — verified signatures and
     pitfalls.
-*   [requirements_interview.md](references/requirements_interview.md) — CP3.
+*   [requirements_interview.md](references/requirements_interview.md) — the
+    requirements interview.
 *   [interpreting_metrics.md](references/interpreting_metrics.md) — metrics.
 *   [troubleshooting.md](references/troubleshooting.md) — when nothing fits.
 *   [report_template.md](references/report_template.md) — report and plan.

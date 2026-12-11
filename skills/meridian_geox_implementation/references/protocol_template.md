@@ -28,7 +28,7 @@ About 7-14 weeks in total (GeoX docs): planning and design (up to 2 weeks) → t
 
 ## Rules during the test
 - No geo changes; control at BAU; delivery/data checks only (no interim lift).
-- All changes go through CP7 and are logged in plan.deviations.
+- All changes go through change control and are logged in plan.deviations.
 
 ## Analysis commitment
 Analyze once, on the pre-registered window as amended by logged deviations, with

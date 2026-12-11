@@ -1,4 +1,4 @@
-# CP3 requirements interview
+# Requirements interview
 
 Ask in business language, at most 7 questions (batch them in one question-tool
 call where the agent supports it). Offer the default in brackets. Map each

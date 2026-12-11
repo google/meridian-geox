@@ -15,7 +15,7 @@ Mirror Meridian's GeoX adapter
 | `estimated_bau_spend` present, > 0 | Adapter + `ExperimentInfo.total_spend > 0` | Check spend in the pretest and test windows (see below).          |
 | `standard_error` > 0               | `ExperimentResult`                         | Ineligible.                                                       |
 | point + 1.96 × SE ≥ 0              | `ExperimentResult` (95 % CI upper bound)   | Significantly negative: ineligible; discuss the result instead.   |
-| start < end                        | `ExperimentInfo`                           | Fix the window (CP7).                                             |
+| start < end                        | `ExperimentInfo`                           | Fix the window (change control).                                  |
 | Experiment finished (skill policy) | Meridian only warns on a future end date   | `04_calibrate.py` stops: wait until the test (and cooldown) ends. |
 
 <!-- mdformat on -->
@@ -36,7 +36,7 @@ to the experiment's estimate. Passing an explicit `baseline_prior` is the user's
 decision (Meridian docs page "Set custom ROI priors using past experiments",
 `https://developers.google.com/meridian/docs/advanced-modeling/set-custom-priors-past-experiments`).
 
-## Checks at CP6
+## Checks at the channel and KPI mapping checkpoint
 
 *   **Marginal lift** (`calibration_warnings: marginal_lift_estimand`): HEAVY_UP
     and go-dim measure marginal, not average, ROI. Meridian's docs recommend

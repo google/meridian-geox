@@ -19,7 +19,7 @@ missing-days checks then count weeks.
 
 | `quality_metrics.metric` | Trigger | Effect with defaults |
 | ------------------------ | ------- | -------------------- |
-| Too Many Geos | > 500 unique geos | Warning only. Consider aggregation (CP2a). |
+| Too Many Geos | > 500 unique geos | Warning only. Consider aggregation (geo unit checkpoint). |
 | Percentage of missing conversion days | > 30% of periods (calendar days, or weeks for weekly data) from the first to the last date with no positive total over all geos (absent from the file, or zero or negative) | Warning only. |
 | Percentage of missing spend days (cell_k) | GO_DARK/HEAVY_UP cell; > 30% of periods (days or weeks) with no positive total spend | Warning only. |
 | Duplicate Entries | Any duplicated (date, location) | Warning; duplicates are aggregated (summed). |
@@ -34,8 +34,9 @@ missing-days checks then count weeks.
 *   Show the full `quality_metrics` table (metric, value, message, threshold).
 *   List `outlier_geos` and `outlier_dates` explicitly and say: "With the
     default settings, the design step will exclude these automatically."
-*   Ask (CP2b): keep defaults, or set `exclude_geos_no_response=False` /
-    `exclude_outlier_dates=False`. Record the choice for the design script.
+*   Ask (quality checks and exclusions checkpoint): keep defaults, or set
+    `exclude_geos_no_response=False` / `exclude_outlier_dates=False`. Record the
+    choice for the design script.
 *   Outlier dates often line up with promotions or holidays — ask the user
     whether they recognise them; don't explain them away yourself.
 *   These design checks treat every date as pretest. Don't run them on post-test

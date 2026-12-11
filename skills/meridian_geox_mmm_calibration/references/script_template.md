@@ -16,7 +16,7 @@ from meridian.model.calibration import prior_builder
 ROOT = pathlib.Path("geox_project")
 warnings.simplefilter("always")  # surface Meridian UserWarnings
 
-# ---- CONFIG (confirmed at CP6) ----
+# ---- CONFIG (confirmed at the channel and KPI mapping checkpoint) ----
 CHANNEL = "<model channel name>"
 ADSTOCK_ALPHA = 0.5  # point estimate of the user's alpha prior for CHANNEL (0.5 = default Uniform(0, 1))
 POINT_ESTIMATE_ADJUSTMENT = None  # only if the user asked
@@ -60,21 +60,21 @@ if datetime.date.fromisoformat(cand["end_date"]) > datetime.date.today():  # ski
   raise SystemExit(f"The experiment ends on {cand['end_date']}, after today: calibrate once the test "
                    "(and any cooldown) has ended.")
 if result.get("calibration_warnings"):
-  print("WARNINGS (confirm at CP6):", result["calibration_warnings"])
+  print("WARNINGS (confirm at the channel and KPI mapping checkpoint):", result["calibration_warnings"])
 
 input_data = load_input_data()
 user_spec = load_model_spec(input_data)
 paid = sorted(input_data.get_all_paid_channels())
 print("paid channels:", paid, "| model kpi_type:", input_data.kpi_type)
 if CHANNEL not in paid:
-  raise SystemExit(f"{CHANNEL!r} is not one of the model's paid media or RF channels {paid}: confirm the mapping (CP6).")
+  raise SystemExit(f"{CHANNEL!r} is not one of the model's paid media or RF channels {paid}: confirm the channel and KPI mapping.")
 if input_data.kpi_type == "revenue" and cand["kpi_type"] == "non_revenue":
   raise SystemExit("Revenue model, non-revenue experiment: Meridian would use the iCPD (KPI per dollar) as ROI. "
                    "Re-run the GeoX analysis on a revenue KPI, or don't calibrate.")
 is_rf = input_data.rf_channel is not None and CHANNEL in input_data.rf_channel.values
 prior_type = user_spec.effective_rf_prior_type if is_rf else user_spec.effective_media_prior_type
 if prior_type != "roi":
-  raise SystemExit(f"{CHANNEL!r} uses {prior_type!r} priors, not ROI priors: ask the user before switching (CP6).")
+  raise SystemExit(f"{CHANNEL!r} uses {prior_type!r} priors, not ROI priors: ask the user before switching (channel and KPI mapping).")
 
 builder = prior_builder.CalibrationBuilder(
     input_data,

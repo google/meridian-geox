@@ -6,9 +6,10 @@ plan) and `03_analyze.py` (step 4).
 ## `scripts/03b_retrospective_plan.py` (no pre-registered plan)
 
 Writes `analysis_plan.json` after the fact, so that `03_analyze.py` runs
-unchanged. The test dates and the KPI come from the user (CP5); everything else
-comes from the locked design. The plan says `"pre_registered": false`, and its
-first deviation records that it was written after the test.
+unchanged. The test dates and the KPI come from the user (at the analysis window
+checkpoint); everything else comes from the locked design. The plan says
+`"pre_registered": false`, and its first deviation records that it was written
+after the test.
 
 ```python
 """Writes a retrospective analysis_plan.json (meridian-geox-analysis step 1)."""
@@ -23,7 +24,7 @@ import meridian_geox as geox
 
 ROOT = pathlib.Path("geox_project")
 
-# ---- CONFIG (from the user, confirmed at CP5) ----
+# ---- CONFIG (from the user, confirmed at the analysis window checkpoint) ----
 DESIGN_SOURCE = "<path to the user's locked design JSON>"
 DESIGN_ID = "unknown"  # the design_id, if the user has it
 TEST_START = "YYYY-MM-DD"  # first test day
@@ -47,7 +48,7 @@ test_end = datetime.date.fromisoformat(TEST_END)
 last = datetime.date.fromisoformat(COOLDOWN_END or TEST_END)  # the window's last day
 test_days = (test_end - start).days + 1
 if test_days < 1 or last < test_end:
-  raise SystemExit("TEST_END must be on or after TEST_START, and COOLDOWN_END after TEST_END. Ask the user (CP5).")
+  raise SystemExit("TEST_END must be on or after TEST_START, and COOLDOWN_END after TEST_END. Ask the user (analysis window checkpoint).")
 if test_days != cfg.experiment_duration.days:
   print(f"WARNING: the test ran {test_days} days; the design planned "
         f"{cfg.experiment_duration.days}. Report it.")
@@ -60,7 +61,7 @@ if json.loads(raw)["design_config"].get("time_granularity") in (2, "WEEKLY"):
   first = design.data["date"].min().date()
   if (start - first).days % 7 or test_days % 7 or (last - start).days % 7 != 6:
     raise SystemExit(f"Weekly design: the test and any cooldown are whole weeks that start on a {first:%A}, "
-                     "the first day of the data's weeks. Ask the user (CP5).")
+                     "the first day of the data's weeks. Ask the user (analysis window checkpoint).")
 plan = {
     "schema_version": "1",
     "meridian_geox_version": geox.__version__,
@@ -113,9 +114,9 @@ Z95 = 1.96  # Meridian's CONFIDENCE_LEVEL_Z_SCORE_95, used only for the eligibil
 ADVANCED = ("n_placebo_candidates", "n_top_placebos", "min_placebo_r2",
             "min_placebo_count_warning", "min_placebo_count_error")
 
-# ---- CONFIG (confirmed at CP5) ----
+# ---- CONFIG (confirmed at the analysis window checkpoint) ----
 EXCLUDE_OUTLIER_DATES = True
-CARRY_DESIGN_EXCLUDED_DATES = False  # library default; True only if confirmed at CP5
+CARRY_DESIGN_EXCLUDED_DATES = False  # library default; True only if confirmed at the analysis window checkpoint
 ADVANCED_OVERRIDES = {}  # library defaults; only what the user asked, e.g. {"n_placebo_candidates": 5000}
 # ------------------------------------
 
@@ -173,7 +174,7 @@ def budget_pct(cell):
 plan = json.loads((ROOT / "artifacts" / "analysis_plan.json").read_text())
 design_bytes = (ROOT / plan["design"]["file"]).read_bytes()
 if hashlib.sha256(design_bytes).hexdigest() != plan["design"]["sha256"]:
-  raise SystemExit("Locked design does not match analysis_plan.json: stop (CP7).")
+  raise SystemExit("Locked design does not match analysis_plan.json: stop (change control).")
 design = geox.Design.load_from_json(design_bytes.decode())
 # The data's period, from the locked design (time_granularity 2 is WEEKLY; absent means
 # daily). Read the file: releases without weekly support drop the field on load.
@@ -197,7 +198,7 @@ window = plan["analysis_window"]
 start, last_day = pd.Timestamp(window["start"]), pd.Timestamp(window["end"])
 if weekly and (((data["date"] - start).dt.days % 7).any() or (last_day - start).days % 7 != 6):
   raise SystemExit("Weekly design: every date in analysis_data.csv must fall on the test start's weekday, and the "
-                   "window must end on the last day of a week. Check the week labels (data prep) or the plan (CP7).")
+                   "window must end on the last day of a week. Check the week labels (data prep) or the plan (change control).")
 # Each weekly date stands for its week: the library takes the final week's first day as
 # analysis_end_date, and Meridian's GeoX adapter adds the other 6 days back.
 end = last_day - period + pd.Timedelta(days=1)  # daily: the window's last day
@@ -376,5 +377,5 @@ Notes:
 *   **`ADVANCED_OVERRIDES`:** only for settings the user asked to change; they
     change the statistics. The script records them in `analysis_settings` and
     `overridden_settings`, and the report labels the run (e.g. fast profile).
-*   Never edit `locked_design.json`; any window change is a CP7 deviation
-    recorded in `analysis_plan.json` before re-running.
+*   Never edit `locked_design.json`; any window change is a change-control
+    deviation recorded in `analysis_plan.json` before re-running.

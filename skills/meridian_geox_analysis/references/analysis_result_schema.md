@@ -70,8 +70,9 @@ Skill-owned until the library ships an official `AnalysisResult` export.
     `overridden_settings` lists the ones the user changed from library defaults.
 *   `quality_check.detected_outlier_dates`: pretest dates the analysis checks
     flagged, whether or not they were dropped (`exclude_outlier_dates`).
-*   `carried_design_excluded_dates`: the CP5 decision about passing the design's
-    manual `constraints.excluded_dates` to the analysis.
+*   `carried_design_excluded_dates`: the decision, at the analysis window
+    checkpoint, about passing the design's manual `constraints.excluded_dates`
+    to the analysis.
 *   `library_warnings`: the warnings `meridian_geox` logged during `analyze`
     (for example a low valid-placebo count).
 *   `design_mde_relative`: the locked design's MDE for the cell, relative like

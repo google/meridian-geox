@@ -1,10 +1,11 @@
 # Design script templates
 
 Two scripts: `02_design.py` (search, shortlist, candidate export, figures) and
-`02b_lock_design.py` (CP4). Candidates are exported right after the search so
-locking never needs a re-run. Each run is stamped (`RUN`) and saves its options
-in its own `design_metrics_<tag>_<RUN>.csv`: option numbers restart at 1 in
-every run, so the lock looks the option up in the run the user picked from.
+`02b_lock_design.py` (design lock). Candidates are exported right after the
+search so locking never needs a re-run. Each run is stamped (`RUN`) and saves
+its options in its own `design_metrics_<tag>_<RUN>.csv`: option numbers restart
+at 1 in every run, so the lock looks the option up in the run the user picked
+from.
 
 ## `scripts/02_design.py`
 
@@ -28,7 +29,7 @@ EXPLORATORY = True  # False for the lock run (library defaults)
 TAG = "exploratory" if EXPLORATORY else "final"
 RUN = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")  # names this run's options file
 
-# ---- CONFIG (from CP2 / CP3) ----
+# ---- CONFIG (from data prep and the requirements interview) ----
 USER_BUDGET = {"cell_1": 100_000.0}  # {} if none; only filters and labels library outputs
 TIME_GRANULARITY = "DAILY"  # the data's period, as in 01_prepare_data.py: "DAILY" or "WEEKLY"
 if TIME_GRANULARITY not in ("DAILY", "WEEKLY"):
@@ -144,7 +145,7 @@ for design_id in shown:
   plt.close("all")
 ```
 
-## `scripts/02b_lock_design.py` (CP4)
+## `scripts/02b_lock_design.py` (design lock)
 
 ```python
 """Locks the chosen design and writes the pre-registration (meridian-geox-design)."""
@@ -159,7 +160,7 @@ import meridian_geox as geox
 import pandas as pd
 
 ROOT = pathlib.Path("geox_project")
-# ---- CONFIG (from CP4) ----
+# ---- CONFIG (from the design lock) ----
 CHOSEN_OPTION = 1  # the option number the user picked (Option n = rank n of its lock run)
 CHOSEN_RUN = None  # that lock run's stamp, as 02_design.py printed it; None if there is only one
 OBJECTIVE = "Measure incrementality of <channel>"
@@ -262,7 +263,7 @@ pd.Series(sorted(design.control_geos), name="location").to_csv(geo_dir / "contro
 pd.Series(sorted(design.excluded_geos), name="location").to_csv(geo_dir / "excluded.csv", index=False)
 print(f"Locked Option {CHOSEN_OPTION} of lock run {lock_run}: artifacts/locked_design.json "
       "(its design_id is in analysis_plan.json)")
-# What the user chose at CP4, to check against their choice. GO_DARK and HEAVY_UP
+# What the user chose at the design lock, to check against their choice. GO_DARK and HEAVY_UP
 # cells also show the spend change that the launch stage applies.
 print(chosen.drop(columns="design_id").to_string(index=False))
 budgets = design.constraints.budget_constraint

@@ -91,9 +91,10 @@ for the design and analysis skills.
 
 ## Stage Rules
 
-*   **Checkpoints**: CP1, columns and KPI (step 2); CP2a, geo unit (step 5); and
-    CP2b, quality checks and exclusions (step 6). CP2a and CP2b are separate
-    stops: the geo unit must be settled before the quality checks run.
+*   **Checkpoints**: the columns and KPI (step 2), the geo unit (step 5), and
+    the quality checks and exclusions (step 6). The geo unit and the quality
+    checks are separate stops: the geo unit must be settled before the quality
+    checks run.
 *   **No-default questions**: day/month order that the data can't settle, dates
     that don't match the format or carry times of day, data that isn't daily or
     weekly, weekly dates on different weekdays, KPI or spend cells that aren't
@@ -145,22 +146,22 @@ print(sys.version_info[:3], geox.__version__)
 
 ### 1. Profile without dumping data
 
-Before CP1 the column roles are unknown, so read every column as text and print
-only column-level aggregates: shape, column names, per-column blanks and
-distinct counts, how many values look numeric, whether values carry currency
-symbols or commas, the lengths of digit-only values, and, for date-like columns,
-the largest value of each date part (they settle the day/month order) and how
-many times aren't midnight. Use the raw-profile snippet in
-[script_template.md](references/script_template.md) (`scripts/00_profile.py`).
-Its `read_raw` keeps leading zeros and keeps text such as `NA` or `N/A` as text,
-so only empty cells count as blank.
+Before the columns and KPI checkpoint, the column roles are unknown, so read
+every column as text and print only column-level aggregates: shape, column
+names, per-column blanks and distinct counts, how many values look numeric,
+whether values carry currency symbols or commas, the lengths of digit-only
+values, and, for date-like columns, the largest value of each date part (they
+settle the day/month order) and how many times aren't midnight. Use the
+raw-profile snippet in [script_template.md](references/script_template.md)
+(`scripts/00_profile.py`). Its `read_raw` keeps leading zeros and keeps text
+such as `NA` or `N/A` as text, so only empty cells count as blank.
 
 *   Digit-only geo IDs of different lengths (for example, 3 to 5 digits for ZIP
     codes) have probably lost their leading zeros, usually because Excel or
     Parquet stored them as numbers. Tell the user: those geos won't match a
     mapping table or a later export that keeps the zeros.
 
-### 2. CP1 — columns and KPI
+### 2. Columns and KPI checkpoint
 
 Propose a mapping using [column_mapping.md](references/column_mapping.md), then
 ask the user to confirm:
@@ -241,7 +242,7 @@ default you applied in the data prep report.
     so that the script adds zero rows for every geo. Default: continue without
     them (the library drops them) and list them in the report.
 
-### 5. CP2a — geo unit
+### 5. Geo unit checkpoint
 
 Use [geo_mapping.md](references/geo_mapping.md):
 
@@ -255,7 +256,7 @@ Use [geo_mapping.md](references/geo_mapping.md):
 *   Record the mapping table in the script (`MAPPING_PATH`), so that post-test
     data is aggregated to the same geos as the design.
 
-### 6. CP2b — quality checks and exclusions
+### 6. Quality checks and exclusions checkpoint
 
 Run `geox.check_design_data_quality` with a **provisional** `DesignConfig`
 (duration and experiment types the user expects, and for weekly data
@@ -280,7 +281,7 @@ Library rules (`run_design` raises if one fails):
 The library checks both before its quality checks and never re-checks them after
 it drops outliers. So also run this skill check (stricter, not a library rule):
 both counts still pass after removing the `outlier_geos` and `outlier_dates`
-that the user's CP2b settings exclude.
+that the user's quality check settings exclude.
 
 If a check fails, say which one (library rule or skill check) and what would fix
 it (more history, shorter test, fewer cells).
@@ -307,7 +308,7 @@ check failed, repeat it in the question, with what the design step can change to
 fix it (for example, a shorter test).
 
 *   **Continue (default, listed first):** load `meridian-geox-design` and start
-    at its step 1 (CP3).
+    at its step 1 (the requirements interview).
 *   **Stop:** print the resume prompt: "Use meridian-geox-design with
     geox_project/artifacts/prepared_data.csv".
 

@@ -87,11 +87,12 @@ From `locked_design.json` to a correctly targeted, monitored live test.
 
 ## Stage Rules
 
-*   **Checkpoints**: the campaign mapping (step 2, multi-cell designs), and CP7,
-    any deviation from the plan: a lock mismatch (step 1), an interim look or
-    early stop that the user makes on their own (step 4), or any change to
-    dates, geos, or budget (step 5). CP7 is the change-control checkpoint that
-    every stage shares; CP5 and CP6 belong to analysis and calibration.
+*   **Checkpoints**: the campaign mapping (step 2, multi-cell designs), and
+    change control for any deviation from the plan: a lock mismatch (step 1), an
+    interim look or early stop that the user makes on their own (step 4), or any
+    change to dates, geos, or budget (step 5). Change control is the checkpoint
+    that every stage shares; the analysis window and the channel and KPI mapping
+    belong to analysis and calibration.
 *   **Pre-registration**: Never edit `locked_design.json` or re-lock, even with
     the user's approval. Log every change in the `deviations` list of
     `analysis_plan.json` (step 5), so that the analysis report discloses it.
@@ -123,7 +124,7 @@ ROOT = pathlib.Path("geox_project")
 plan = json.loads((ROOT / "artifacts" / "analysis_plan.json").read_text())
 raw = (ROOT / plan["design"]["file"]).read_bytes()
 if hashlib.sha256(raw).hexdigest() != plan["design"]["sha256"]:
-  raise SystemExit("locked_design.json does not match analysis_plan.json (CP7).")
+  raise SystemExit("locked_design.json does not match analysis_plan.json (change control).")
 design = geox.Design.load_from_json(raw.decode())
 cfg = design.design_config
 # Weekly data: time_granularity 2 in the file. Read the file: releases without weekly
@@ -133,7 +134,7 @@ if weekly and not hasattr(geox.api, "TimeGranularity"):
   raise SystemExit("The locked design is weekly: use a meridian-geox version with weekly support.")
 types = {c: t.name for c, t in cfg.experiment_types.items()}
 if types != {c: v["experiment_type"] for c, v in plan["cells"].items()}:
-  raise SystemExit(f"plan cells don't match the design's types {types} (CP7).")
+  raise SystemExit(f"plan cells don't match the design's types {types} (change control).")
 period = plan["test_period"]
 days = (pd.Timestamp(period["end"]) - pd.Timestamp(period["start"])).days + 1
 if days != cfg.experiment_duration.days:
@@ -141,30 +142,30 @@ if days != cfg.experiment_duration.days:
   print(f"test_period is {days} days; the design is {cfg.experiment_duration.days};",
         "a deviation records the new end" if logged else "no deviation records it")
   if not logged:
-    raise SystemExit("Duration mismatch that no logged deviation explains (CP7).")
+    raise SystemExit("Duration mismatch that no logged deviation explains (change control).")
 if weekly:  # whole weeks: start on a week's first day, end on a week's last day
   first = design.data["date"].min()
   ends = (period["end"], plan["analysis_window"]["end"])
   if (pd.Timestamp(period["start"]) - first).days % 7 or any((pd.Timestamp(e) - first).days % 7 != 6 for e in ends):
     raise SystemExit(f"Weekly design: the test starts on a {first.day_name()}, the first day of the data's weeks, "
-                     "and the test and analysis window end on the last day of a week (CP7).")
+                     "and the test and analysis window end on the last day of a week (change control).")
 print({c: len(d.treatment_geos) for c, d in design.designs.items()},
       "control:", len(design.control_geos), "excluded:", len(design.excluded_geos))
 ```
 
 A hash or cell-type mismatch, or a duration mismatch that no logged deviation
-explains (one whose `change` records the current `test_period.end`), is a CP7
-event: stop before writing anything and ask. Never re-lock, even if the user
-approves: rewriting the hash would hide whatever changed the design. Offer only
-two ways forward: restore the locked file (the design stage exported it as
-`artifacts/candidates_final/<design_id>.json`; copy it back and re-run this
-check), or go back to `meridian-geox-design` to lock a new design, which starts
-a new pre-registration.
+explains (one whose `change` records the current `test_period.end`), is a
+change-control event: stop before writing anything and ask. Never re-lock, even
+if the user approves: rewriting the hash would hide whatever changed the design.
+Offer only two ways forward: restore the locked file (the design stage exported
+it as `artifacts/candidates_final/<design_id>.json`; copy it back and re-run
+this check), or go back to `meridian-geox-design` to lock a new design, which
+starts a new pre-registration.
 
 For weekly data (the locked design's `time_granularity`), the test also starts
 on the first day of a data week, and the test and analysis window end on the
-last day of a week. A plan that breaks this is a CP7 event too: before launch,
-offer to move the dates by whole weeks (step 5).
+last day of a week. A plan that breaks this is a change-control event too:
+before launch, offer to move the dates by whole weeks (step 5).
 
 ### 2. Targeting kit
 
@@ -236,9 +237,10 @@ only, never cooldown:
     computed once, for the whole analysis window. Stopping, extending, or
     changing the test because of an interim result inflates false positives.
     Explain this and offer the delivery and data checks instead. If the user
-    compares results or stops early on their own, record a deviation (CP7).
+    compares results or stops early on their own, record it as a change-control
+    deviation.
 
-### 5. CP7 — change control
+### 5. Change control checkpoint
 
 Any change to dates, geos, or budget: explain the impact first, then ask. The
 geo and control-spend rows follow the GeoX docs; the date and treatment-budget

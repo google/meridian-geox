@@ -90,8 +90,8 @@ model. Fitting is handed to the Meridian model-building skill.
 
 ## Stage Rules
 
-*   **Checkpoints**: CP6, channel and KPI mapping (step 2), and CP7 if the
-    experiment window needs fixing (see
+*   **Checkpoints**: the channel and KPI mapping (step 2), and change control if
+    the experiment window needs fixing (see
     [eligibility.md](references/eligibility.md)).
 *   **Pre-registration**: List the plan deviations recorded in
     `analysis_result.json` in the calibration report (step 4).
@@ -123,7 +123,7 @@ go-dim), explain that Meridian's docs recommend against calibrating
 marginal-lift results (estimand mismatch with the MMM's zero-spend
 counterfactual) and ask before continuing.
 
-### 2. CP6 — mapping
+### 2. Channel and KPI mapping checkpoint
 
 Confirm with the user (question tool), listing the model's paid media and RF
 channels from `InputData.get_all_paid_channels()`:

@@ -89,9 +89,10 @@ Analyzes the locked design over the pre-registered window — once.
 
 ## Stage Rules
 
-*   **Checkpoints**: CP5, analysis window and quality-check settings (step 3),
-    and CP7, any deviation from the plan, such as a lock mismatch (step 1) or a
-    change to the window. CP6 belongs to calibration.
+*   **Checkpoints**: the analysis window and quality-check settings (step 3),
+    and change control for any deviation from the plan, such as a lock mismatch
+    (step 1) or a change to the window. The channel and KPI mapping belongs to
+    calibration.
 *   **Pre-registration**: Analyze the locked design over the pre-registered
     window, once. Log every change in the plan's `deviations` list; the script
     copies the list into `analysis_result.json`, and the report discloses it. A
@@ -112,7 +113,7 @@ Analyzes the locked design over the pre-registered window — once.
 
 ## Workflow
 
-### 1. Verify the lock (CP7 on failure)
+### 1. Verify the lock (change control on failure)
 
 Load the plan and the design; if the design file's SHA-256 doesn't match
 `plan.design.sha256`, **stop**. Never analyze a different or re-run design.
@@ -124,7 +125,8 @@ so plainly, offer a real test (from `meridian-geox-data-prep`), and stop.
 **No plan** (a legacy study, or a design made outside these skills): say plainly
 that the analysis is not pre-registered. Ask for the test dates, any cooldown
 (whole weeks from the first day of a data week, for a weekly design), and the
-KPI (part of CP5), then write `scripts/03b_retrospective_plan.py` from
+KPI (part of the analysis window checkpoint), then write
+`scripts/03b_retrospective_plan.py` from
 [script_template.md](references/script_template.md). It copies the design into
 `artifacts/locked_design.json` byte for byte and writes `analysis_plan.json`
 with `"pre_registered": false` and a first deviation recording that the plan was
@@ -172,13 +174,13 @@ Requirements:
     Rows of excluded geos don't count: the library drops them first.
 *   Single-cell iCPD needs a `spend` column; multi-cell needs `spend_cell_k`.
 
-### 3. CP5 — analysis window
+### 3. Analysis window checkpoint
 
 Show the plan's `analysis_window` (start, end incl. cooldown,
-`pretest_end_date`) and confirm. Any change is a CP7 deviation with a reason.
-For a weekly design, the window is whole weeks: `03_analyze.py` passes the final
-week's first day to the library as `analysis_end_date`, because each weekly
-date stands for its week. Also confirm at CP5:
+`pretest_end_date`) and confirm. Any change is a change-control deviation with
+a reason. For a weekly design, the window is whole weeks: `03_analyze.py` passes
+the final week's first day to the library as `analysis_end_date`, because each
+weekly date stands for its week. Also confirm at this checkpoint:
 
 *   **Quality checks:** pass `QualityCheckConfig(exclude_outlier_dates=...)`
     explicitly (default True = analysis re-detects outlier pretest dates and
@@ -208,8 +210,8 @@ Write `scripts/03_analyze.py` from
     `min_placebo_r2` or the count thresholds silently;
 *   a `WARNING` that (date, geo) rows are missing in the window: the library
     counts each as 0. Give the count, ask whether to accept that or get a
-    complete export (a CP5 decision, unless the user accepted the zero-fill at
-    data prep), and disclose it in the report.
+    complete export (part of the analysis window checkpoint, unless the user
+    accepted the zero-fill at data prep), and disclose it in the report.
 
 ### 5. Interpret each cell against the shared control
 

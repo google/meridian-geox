@@ -1,7 +1,7 @@
 # Column mapping synonyms
 
-Propose a mapping, show it as a table, and confirm at CP1. Matching is
-case-insensitive; strip spaces, `_`, `-`.
+Propose a mapping, show it as a table, and confirm it at the columns and KPI
+checkpoint. Matching is case-insensitive; strip spaces, `_`, `-`.
 
 <!-- mdformat off(GitHub renders a table row only when it is on one line) -->
 

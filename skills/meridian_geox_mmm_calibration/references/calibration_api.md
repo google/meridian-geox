@@ -95,13 +95,13 @@ model_spec = dataclasses.replace(  # user_spec: the user's ModelSpec
 
 | Message (substring)                                                  | Meaning                                                                                                           |
 | -------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------- |
-| `not found in the model's paid media or RF channels`                 | Wrong channel name; re-ask CP6.                                                                                   |
+| `not found in the model's paid media or RF channels`                 | Wrong channel name; re-ask the channel and KPI mapping.                                                           |
 | `statistically significant negative lift`                            | 95 % CI upper bound < 0 — ineligible.                                                                             |
 | `Standard error must be positive`                                    | Ineligible.                                                                                                       |
 | `Total spend must be positive`                                       | Zero or negative BAU spend — ineligible.                                                                          |
 | `Expected float, int, or sequence thereof` (TypeError)               | A required value (spend, point estimate, standard error) is null — ineligible; never fill it in.                  |
-| `Experiment start date must be before the experiment end date`       | Fix dates (CP7).                                                                                                  |
-| `cannot exceed total channel spend`                                  | Experiment spend > the channel's total spend in `InputData`: check the mapping, currency, and model window (CP6). |
+| `Experiment start date must be before the experiment end date`       | Fix dates (change control).                                                                                       |
+| `cannot exceed total channel spend`                                  | Experiment spend > the channel's total spend in `InputData`: check the mapping, currency, and model window.       |
 | `spend is required for calibration but is not available`             | `InputData` has no spend for the channel's type; calibration needs it.                                            |
 | `outcome is not in terms of revenue is not supported`                | Non-revenue model without `revenue_per_kpi`: add it to `InputData`, or don't calibrate.                           |
 | `Invalid 'experiment_kpi_types'`                                     | Use `revenue` or `non_revenue` (underscore, not `non-revenue`).                                                   |

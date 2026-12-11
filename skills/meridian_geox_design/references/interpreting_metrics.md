@@ -37,17 +37,17 @@ Use only library numbers. A good explanation covers:
 *   fit quality (`r2`) and A/A (`p_value (AA)`);
 *   automatic exclusions that apply to every design.
 
-Quote the library numbers in `design_report.md`; in the CP4 question, follow
-[explaining the options](#explaining-the-options). Example phrasing: "Option 2
-is the best design within your budget: of the designs you can afford, it can
-spot the smallest lift. Option 1 can spot a slightly smaller lift, but it costs
-more than your budget."
+Quote the library numbers in `design_report.md`; in the design lock question,
+follow [explaining the options](#explaining-the-options). Example phrasing:
+"Option 2 is the best design within your budget: of the designs you can afford,
+it can spot the smallest lift. Option 1 can spot a slightly smaller lift, but it
+costs more than your budget."
 
 ## Explaining the options
 
-Use this as the text of the CP4 question, not as a message before it. Write for
-someone who doesn't know much about statistics and has to choose: describe what
-each option means in practice and when they would pick it.
+Use this as the text of the design lock question, not as a message before it.
+Write for someone who doesn't know much about statistics and has to choose:
+describe what each option means in practice and when they would pick it.
 
 1.  **Open with how to choose.** One sentence on what the options are (different
     ways to split the geos into a group that gets the change and one that
