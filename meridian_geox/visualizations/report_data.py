@@ -62,7 +62,18 @@ _SIM_SPEND_STEP_DIVISOR = 100.0
 _SIM_CPIC_MIN_DIVISOR = 5.0
 _SIM_CPIC_MAX_FACTOR = 3.0
 _SIM_CPIC_STEP_DIVISOR = 50.0
+_SIM_GO_DARK_MIN_PCT = 10.0
 _SIM_GO_DARK_MAX_PCT = 100.0
+_SIM_HEAVY_UP_MIN_PCT = 5.0
+_SIM_HEAVY_UP_MAX_PCT = 300.0
+# `% of BAU` sliders up to this max use 1-point steps; wider ones use about
+# `_SIM_BAU_PCT_MAX_STEPS` whole-point steps.
+_SIM_BAU_PCT_FINE_MAX = 500.0
+_SIM_BAU_PCT_MAX_STEPS = 300
+# Plans within this many points of a whole percent use 1-point steps; others
+# keep one decimal with `_SIM_FRACTIONAL_PCT_STEP` steps.
+_SIM_WHOLE_PCT_TOL = 1e-6
+_SIM_FRACTIONAL_PCT_STEP = 0.1
 _SIM_BELL_SE_PAD = 3.5
 _SIM_BELL_MU_SCALE = 1.8
 
@@ -1574,6 +1585,79 @@ def _decimal_places(value: float, max_places: int = 10) -> int:
   return len(fraction)
 
 
+def _cell_planned_pct(item: _RawSimulatorCell) -> float | None:
+  """Planned spend as `% of treatment-geo BAU`, capped by `max_bau_pct`."""
+  if item.planned_spend is None or item.cell.bau_spend is None:
+    return None
+  pct = 100.0 * item.planned_spend / item.cell.bau_spend
+  if not 0 < pct < math.inf:
+    return None
+  if item.cell.max_bau_pct is not None:
+    pct = min(pct, item.cell.max_bau_pct)
+  return pct
+
+
+def _bau_pct_slider(
+    raw_cells: Sequence[_RawSimulatorCell],
+) -> SliderRange | None:
+  """Builds the `% of BAU` slider for non-holdback cells with BAU spend."""
+  planned_pct = _cell_planned_pct(raw_cells[0])
+  if planned_pct is None:
+    planned_pct = 100.0
+  # A fractional plan (e.g. a 35.5% heavy-up) keeps one decimal with 0.1
+  # steps, so the opening spend matches `conclusive_chance`'s exact budget;
+  # whole percentages keep 1-point steps.
+  fractional = not math.isclose(
+      planned_pct, round(planned_pct), rel_tol=0.0, abs_tol=_SIM_WHOLE_PCT_TOL
+  )
+  fine_step = _SIM_FRACTIONAL_PCT_STEP if fractional else 1.0
+  start = round(planned_pct, 1) if fractional else float(round(planned_pct))
+  if all(r.experiment_type == api.ExperimentType.GO_DARK for r in raw_cells):
+    # Never above the start, so the start is always on the slider.
+    minimum = min(_SIM_GO_DARK_MIN_PCT, max(fine_step, start))
+    maximum = _SIM_GO_DARK_MAX_PCT
+    initial = round(min(max(start, minimum), maximum), 1)
+    return SliderRange(
+        minimum=minimum, maximum=maximum, step=fine_step, initial=initial
+    )
+  initial = max(fine_step, start)
+  cell_pcts = [
+      p for r in raw_cells if (p := _cell_planned_pct(r)) is not None
+  ]
+  max_planned = max([initial, *cell_pcts])
+  scaled_max = max_planned * _SIM_SPEND_MAX_FACTOR
+  if not math.isfinite(scaled_max):
+    return None
+  raw_min = min(_SIM_HEAVY_UP_MIN_PCT, initial)
+  raw_max = max(_SIM_HEAVY_UP_MAX_PCT, float(round(scaled_max)))
+  step = (
+      fine_step
+      if raw_max <= _SIM_BAU_PCT_FINE_MAX
+      else float(max(1, round((raw_max - raw_min) / _SIM_BAU_PCT_MAX_STEPS)))
+  )
+  # Align min and max onto initial's step grid so HTML range inputs land on
+  # exact initial and max values without snapping off-grid. Rounding to one
+  # decimal drops float drift from a fractional start.
+  if step > 1.0:
+    steps_below = int((initial - raw_min) // step)
+    minimum = round(initial - steps_below * step, 1)
+    if minimum <= 0:
+      # Float precision at extreme ratios can push the grid below zero; keep
+      # the lowest grid point above zero.
+      steps_below = max(0, math.ceil(initial / step) - 1)
+      minimum = round(initial - steps_below * step, 1)
+    steps_above = max(1, math.ceil((raw_max - initial) / step))
+    maximum = round(initial + steps_above * step, 1)
+  else:
+    minimum, maximum = raw_min, raw_max
+  # Like `_scaled_slider`, return None rather than raise on unusable bounds.
+  if not (0 < minimum <= initial <= maximum < math.inf and minimum < maximum):
+    return None
+  return SliderRange(
+      minimum=minimum, maximum=maximum, step=step, initial=initial
+  )
+
+
 def _scaled_slider(
     initial: float,
     min_divisor: float,
@@ -1613,6 +1697,16 @@ def _scaled_slider(
   )
 
 
+def _effective_bau_spend(cell: SimulatorCell, pct: float) -> float:
+  """Currency spend of a non-holdback cell at a `% of BAU` slider setting."""
+  if cell.bau_spend is None:
+    return 0.0
+  capped = (
+      min(pct, cell.max_bau_pct) if cell.max_bau_pct is not None else pct
+  )
+  return (capped / 100.0) * cell.bau_spend
+
+
 def _simulator_spend_config(
     raw_cells: Sequence[_RawSimulatorCell],
     first_summary: CandidateSummary,
@@ -1620,6 +1714,23 @@ def _simulator_spend_config(
 ) -> tuple[SimulatorSpendMode, SliderRange, float, float] | None:
   """Resolves spend mode, slider bounds, initial spend, and max base spend."""
   first = raw_cells[0]
+  all_bau = all(
+      r.experiment_type != api.ExperimentType.HOLDBACK
+      and r.cell.bau_spend is not None
+      for r in raw_cells
+  )
+  if all_bau:
+    spend_slider = _bau_pct_slider(raw_cells)
+    if spend_slider is None:
+      return None
+    first_spend = _effective_bau_spend(first.cell, spend_slider.initial)
+    max_base = max(
+        _effective_bau_spend(r.cell, spend_slider.initial) for r in raw_cells
+    )
+    if not (0 < first_spend < math.inf and 0 < max_base < math.inf):
+      return None
+    return 'bau_pct', spend_slider, first_spend, max_base
+
   holdback = [
       c
       for c in first_summary.cells.values()
