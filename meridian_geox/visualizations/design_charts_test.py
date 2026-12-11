@@ -1505,5 +1505,401 @@ class PretestChartsTest(parameterized.TestCase):
       design_charts.aa_drift_chart({'cand1': []}, selected_design_id='cand1')
 
 
+def _collect_calcs(node: Any) -> dict[str, set[str]]:
+  """Collects `{field: {calculate_expr, ...}}` across a compiled spec."""
+  calcs: dict[str, set[str]] = {}
+  if isinstance(node, dict):
+    if 'calculate' in node and 'as' in node:
+      calcs.setdefault(node['as'], set()).add(node['calculate'])
+    for value in node.values():
+      for key, exprs in _collect_calcs(value).items():
+        calcs.setdefault(key, set()).update(exprs)
+  elif isinstance(node, list):
+    for item in node:
+      for key, exprs in _collect_calcs(item).items():
+        calcs.setdefault(key, set()).update(exprs)
+  return calcs
+
+
+class PowerSimulatorChartTest(parameterized.TestCase):
+
+  def _make_simulator(
+      self,
+      *,
+      spend_mode: report_data.SimulatorSpendMode = 'currency',
+      planning_cpic: float = 1.0,
+      cpic_is_user_goal: bool = True,
+      has_heavy_up: bool = False,
+      shared_type: api.ExperimentType | None = api.ExperimentType.HOLDBACK,
+      multi_cell: bool = False,
+      treatment_conversions: float | None = 500_000.0,
+      alpha_options: tuple[float, ...] = (0.05, 0.1, 0.2),
+      initial_alpha: float = 0.1,
+      initial_test_type: api.TestType = api.TestType.TWO_SIDED,
+  ) -> report_data.PowerSimulator:
+    bau = 40_000.0 if spend_mode == 'bau_pct' else None
+    max_pct = 100.0 if shared_type == api.ExperimentType.GO_DARK else None
+    cells = [
+        report_data.SimulatorCell(
+            design_id='d1',
+            cell='cell_1',
+            se_abs=3_500.0,
+            treatment_conversions=treatment_conversions,
+            bau_spend=bau,
+            max_bau_pct=100.0 if multi_cell else max_pct,
+        ),
+        report_data.SimulatorCell(
+            design_id='d2',
+            cell='cell_1',
+            se_abs=4_000.0,
+            treatment_conversions=treatment_conversions,
+            bau_spend=bau,
+            max_bau_pct=100.0 if multi_cell else max_pct,
+        ),
+    ]
+    cell_options: tuple[tuple[str, str], ...] = ()
+    if multi_cell:
+      cells.extend([
+          report_data.SimulatorCell(
+              design_id='d1',
+              cell='cell_2',
+              se_abs=3_800.0,
+              treatment_conversions=treatment_conversions,
+              bau_spend=bau,
+              max_bau_pct=None,
+          ),
+          report_data.SimulatorCell(
+              design_id='d2',
+              cell='cell_2',
+              se_abs=4_100.0,
+              treatment_conversions=treatment_conversions,
+              bau_spend=bau,
+              max_bau_pct=None,
+          ),
+      ])
+      cell_options = (
+          ('cell_1', 'Treatment 1 · ads paused'),
+          ('cell_2', 'Treatment 2 · spend increased'),
+      )
+    if spend_mode == 'bau_pct':
+      spend_slider = report_data.SliderRange(
+          minimum=5.0, maximum=300.0, step=1.0, initial=100.0
+      )
+    else:
+      spend_slider = report_data.SliderRange(
+          minimum=2_400.0, maximum=36_000.0, step=120.0, initial=12_000.0
+      )
+    cpic_slider = report_data.SliderRange(
+        minimum=0.2 * planning_cpic,
+        maximum=3.0 * planning_cpic,
+        step=0.02 * planning_cpic,
+        initial=planning_cpic,
+    )
+    return report_data.PowerSimulator(
+        cells=tuple(cells),
+        cell_options=cell_options,
+        selected_design_id='d1',
+        spend_mode=spend_mode,
+        spend_slider=spend_slider,
+        cpic_slider=cpic_slider,
+        planning_cpic=planning_cpic,
+        cpic_is_user_goal=cpic_is_user_goal,
+        initial_test_type=initial_test_type,
+        initial_alpha=initial_alpha,
+        alpha_options=alpha_options,
+        has_heavy_up=has_heavy_up,
+        shared_experiment_type=shared_type,
+        bell_x_domain=(-14_000.0, 35_000.0),
+    )
+
+  def test_single_cell_holdback_spec_structure_and_params(self):
+    sim = self._make_simulator(
+        alpha_options=(0.025, 0.05, 0.1, 0.2),
+        initial_alpha=0.025,
+        initial_test_type=api.TestType.ONE_SIDED,
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='$')
+    )
+
+    params = _params(spec)
+    self.assertCountEqual(
+        params,
+        ['sim_spend', 'sim_cpic', 'sim_sided', 'sim_alpha',
+         charts.DESIGN_SELECTION],
+    )
+    self.assertEqual(params['sim_spend']['value'], 12_000.0)
+    self.assertEqual(
+        params['sim_spend']['bind'],
+        {
+            'input': 'range',
+            'min': 2_400.0,
+            'max': 36_000.0,
+            'step': 120.0,
+            'name': 'Campaign spend ($): ',
+        },
+    )
+    self.assertEqual(params['sim_cpic']['value'], 1.0)
+    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target iCPA ($): ')
+    self.assertEqual(params['sim_sided']['value'], 'ONE_SIDED')
+    self.assertEqual(params['sim_alpha']['value'], 0.025)
+    self.assertEqual(
+        params['sim_alpha']['bind']['labels'],
+        ['0.025 (97.5%)', '0.05 (95%)', '0.10 (90%)', '0.20 (80%)'],
+    )
+    self.assertEqual(params[charts.DESIGN_SELECTION]['value'], 'd1')
+    self.assertEqual(
+        spec['resolve']['scale'],
+        {'x': 'independent', 'y': 'independent', 'color': 'independent'},
+    )
+
+    # Top-level vconcat: the scorecard.
+    self.assertLen(spec['vconcat'], 1)
+    (scorecard,) = spec['vconcat']
+    self.assertEqual(scorecard['width'], 940)
+    self.assertEqual(scorecard['height'], 64)
+
+    calcs = _collect_calcs(spec)
+    self.assertEqual(calcs['effective_spend'], {'sim_spend'})
+    self.assertIn(
+        "abs(round(datum.ci90_lo)) === 0 ? '0'",
+        next(iter(calcs['kpi_worst'])),
+    )
+    self.assertEqual(
+        calcs['worst_icpa'],
+        {'datum.ci90_lo >= 0.5 ? datum.spend / datum.ci90_lo : -1'},
+    )
+    self.assertEqual(
+        calcs['kpi_lift'],
+        {"(abs(round(datum.mu)) === 0 ? '0' : format(datum.mu, '+,.0f'))"},
+    )
+    (z_ci90,) = calcs['z_ci90']
+    self.assertRegex(
+        z_ci90, r"ONE_SIDED' \? 1\.28155156554\d* : 1\.64485362695"
+    )
+    (mde80,) = calcs['mde80']
+    self.assertRegex(mde80, r'\+ 0\.84162123357\d*\) \* datum\.se_abs')
+    kpi_power = next(iter(calcs['kpi_power']))
+    self.assertIn('0.799999999', kpi_power)
+    self.assertIn('min(datum.power, 0.7999)', kpi_power)
+    self.assertIn('min(datum.power, 0.4999)', kpi_power)
+    self.assertIn('0.799999999', next(iter(calcs['kpi_power_sub'])))
+    self.assertIn('<0.01%', next(iter(calcs['kpi_lift_sub'])))
+    (kpi_icpa,) = calcs['kpi_icpa']
+    self.assertIn(',.3f', kpi_icpa)
+    self.assertIn(',.4f', kpi_icpa)
+    (spend80_sub,) = calcs['kpi_spend80_sub']
+    # BAU share first, then the MDE at 80% power, else nothing.
+    self.assertIn('isValid(datum.bau_spend)', spend80_sub)
+    self.assertIn('" of treatment BAU"', spend80_sub)
+    self.assertIn('"MDE "', spend80_sub)
+    self.assertTrue(spend80_sub.endswith(": '')"))
+
+  def test_multicell_bau_pct_adds_cell_pills_and_caps_go_dark(self):
+    sim = self._make_simulator(
+        spend_mode='bau_pct',
+        planning_cpic=6.5,
+        cpic_is_user_goal=False,
+        has_heavy_up=True,
+        shared_type=None,
+        multi_cell=True,
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='€')
+    )
+
+    params = _params(spec)
+    self.assertIn('sim_cell', params)
+    self.assertEqual(params['sim_cell']['value'], [{'cell': 'cell_1'}])
+    self.assertEqual(
+        params['sim_cell']['select'],
+        {
+            'type': 'point',
+            'fields': ['cell'],
+            'clear': False,
+            'toggle': False,
+            'on': (
+                'click[event.item && event.item.datum && event.item.datum.cell]'
+            ),
+        },
+    )
+    self.assertEqual(
+        params['sim_spend']['bind']['name'],
+        'Spend changed (% of treatment-geo BAU): ',
+    )
+    # Pills sit above the scorecard, scoped by cand_id (omitting design_id so
+    # pill clicks never trigger the report's candidate-selection handler).
+    top_vconcat = spec['vconcat'][0]['vconcat']
+    self.assertLen(top_vconcat, 2)
+    pill_rows = _rows(spec, 'x0')
+    d1_pills = [r for r in pill_rows if r['cand_id'] == 'd1']
+    self.assertEqual(
+        [r['label'] for r in d1_pills],
+        ['Treatment 1 · ads paused', 'Treatment 2 · spend increased'],
+    )
+    self.assertTrue(all('design_id' not in r for r in pill_rows))
+
+    calcs = _collect_calcs(spec)
+    self.assertIn(
+        'isValid(datum.max_bau_pct) ? min(sim_spend, datum.max_bau_pct)'
+        ' : sim_spend',
+        calcs['effective_spend'],
+    )
+
+  def test_mixed_single_and_multicell_candidates_scope_pills_and_fallback(self):
+    slider = report_data.SliderRange(
+        minimum=2_400.0, maximum=36_000.0, step=120.0, initial=12_000.0
+    )
+    cpic_slider = report_data.SliderRange(
+        minimum=0.2, maximum=3.0, step=0.02, initial=1.0
+    )
+    sim = report_data.PowerSimulator(
+        cells=(
+            report_data.SimulatorCell(
+                design_id='d1',
+                cell='cell_1',
+                se_abs=3_500.0,
+                treatment_conversions=500_000.0,
+                bau_spend=None,
+                max_bau_pct=None,
+            ),
+            report_data.SimulatorCell(
+                design_id='d2',
+                cell='cell_1',
+                se_abs=3_800.0,
+                treatment_conversions=500_000.0,
+                bau_spend=None,
+                max_bau_pct=None,
+            ),
+            report_data.SimulatorCell(
+                design_id='d2',
+                cell='cell_2',
+                se_abs=4_000.0,
+                treatment_conversions=500_000.0,
+                bau_spend=None,
+                max_bau_pct=None,
+            ),
+        ),
+        cell_options=(
+            ('cell_1', 'Treatment 1'),
+            ('cell_2', 'Treatment 2 · spend increased'),
+        ),
+        selected_design_id='d1',
+        spend_mode='currency',
+        spend_slider=slider,
+        cpic_slider=cpic_slider,
+        planning_cpic=1.0,
+        cpic_is_user_goal=True,
+        initial_test_type=api.TestType.TWO_SIDED,
+        initial_alpha=0.1,
+        alpha_options=(0.05, 0.1, 0.2),
+        has_heavy_up=True,
+        shared_experiment_type=None,
+        bell_x_domain=(-14_000.0, 35_000.0),
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='{USD}')
+    )
+    # Only multi-cell candidate d2 renders pills; single-cell d1 has none and
+    # rows carry default_cell/cand_cells so switching back from cell_2 falls
+    # back cleanly to d1's cell_1.
+    pill_rows = _rows(spec, 'x0')
+    self.assertEqual({r['cand_id'] for r in pill_rows}, {'d2'})
+    cell_rows = _rows(spec, 'trt_vol')
+    d1_row = next(r for r in cell_rows if r['design_id'] == 'd1')
+    self.assertEqual(d1_row['default_cell'], 'cell_1')
+    self.assertEqual(d1_row['cand_cells'], ['cell_1'])
+
+  def test_single_cell_candidates_on_different_cells_have_no_pills(self):
+    cells = (
+        report_data.SimulatorCell(
+            design_id='d1',
+            cell='cell_1',
+            se_abs=3_500.0,
+            treatment_conversions=500_000.0,
+            bau_spend=None,
+            max_bau_pct=None,
+        ),
+        report_data.SimulatorCell(
+            design_id='d2',
+            cell='cell_2',
+            se_abs=3_800.0,
+            treatment_conversions=500_000.0,
+            bau_spend=None,
+            max_bau_pct=None,
+        ),
+    )
+    sim = dataclasses.replace(
+        self._make_simulator(),
+        cells=cells,
+        cell_options=(('cell_1', 'Treatment 1'), ('cell_2', 'Treatment 2')),
+    )
+    spec = _finite_spec(design_charts.power_simulator_chart(sim))
+    # Two cell names overall, but no candidate has more than one, so there
+    # is nothing to pick between: no pills and no cell filter.
+    self.assertNotIn('sim_cell', _params(spec))
+    cell_rows = _rows(spec, 'trt_vol')
+    self.assertTrue(all('default_cell' not in row for row in cell_rows))
+
+  @parameterized.named_parameters(
+      ('dollar_standard_cpic', '$', 1.0, ',.2f'),
+      ('dollar_sub_cent_cpic', '$', 0.005, ',.4f'),
+      ('no_currency', '', 1.0, ',.2f'),
+  )
+  def test_scorecard_money_formats(
+      self, currency_symbol: str, planning_cpic: float, want_fmt: str
+  ):
+    sim = self._make_simulator(planning_cpic=planning_cpic)
+    calcs = _collect_calcs(
+        _finite_spec(
+            design_charts.power_simulator_chart(
+                sim, currency_symbol=currency_symbol
+            )
+        )
+    )
+    (spend80,) = calcs['kpi_spend80']
+    (worst_sub,) = calcs['kpi_worst_sub']
+    (kpi_icpa,) = calcs['kpi_icpa']
+    prefix = f'"{currency_symbol}" + ' if currency_symbol else ''
+    self.assertEqual(spend80, f'{prefix}format(datum.spend80, ",.0f")')
+    self.assertIn(
+        f'{prefix}format(datum.worst_icpa, "{want_fmt}")', worst_sub
+    )
+    # The plain (non-tie) branch of the max detectable iCPA tile.
+    self.assertTrue(
+        kpi_icpa.endswith(f': ({prefix}format(datum.max_icpa, "{want_fmt}"))')
+    )
+    if not currency_symbol:
+      for expr in (spend80, worst_sub, kpi_icpa):
+        self.assertNotIn('"" +', expr)
+
+  @parameterized.named_parameters(
+      ('empty_currency_standard_cpic', '', 1.0, 'Target iCPA'),
+      ('sub_cent_cpic_adds_digits', '$', 0.005, 'Target iCPA ($)'),
+  )
+  def test_currency_and_precision_formatting(
+      self,
+      currency_symbol: str,
+      planning_cpic: float,
+      want_axis: str,
+  ):
+    sim = self._make_simulator(
+        planning_cpic=planning_cpic, treatment_conversions=None
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(
+            sim, currency_symbol=currency_symbol
+        )
+    )
+    params = _params(spec)
+    self.assertEqual(params['sim_cpic']['bind']['name'], f'{want_axis}: ')
+    # Missing treatment_conversions serializes cleanly as null (no NaN) and
+    # guards the lift division.
+    calcs = _collect_calcs(spec)
+    self.assertIn('isValid(datum.trt_vol)', next(iter(calcs['lift_pct'])))
+    if not currency_symbol:
+      self.assertNotIn('"" +', next(iter(calcs['kpi_spend80'])))
+
+
 if __name__ == '__main__':
   absltest.main()

@@ -20,6 +20,7 @@ import dataclasses
 import datetime
 import json
 import math
+import statistics
 import types
 
 import altair as alt
@@ -105,6 +106,41 @@ _END_LABEL_ROW = 14
 _SOLID_FIT_CELLS = frozenset({'Treatment', 'Treatment 1'})
 _SOLID_DASH = (1, 0)
 _CELL_DASH = (5, 3)
+
+# Power simulator layout, curve grid, and normal-quantile constants.
+_SIM_SURFACE = '#F8F9FA'
+_SIM_TEXT = '#3C4043'
+_SIM_WIDTH = 940
+_SIM_SCORECARD_HEIGHT = 64
+_SIM_KPI_XS = (94.0, 282.0, 470.0, 658.0, 846.0)
+_SIM_PILL_HEIGHT = 26
+_SIM_PILL_START_X = 40.0
+_SIM_PILL_MIN_WIDTH = 84.0
+_SIM_PILL_CHAR_WIDTH = 7.2
+_SIM_PILL_PADDING = 24.0
+_SIM_PILL_GAP = 8.0
+_SIM_VCONCAT_SPACING = 14
+_SIM_REL_TOL = 1e-9
+_SIM_HIGH_POWER = 0.8
+_SIM_MEDIUM_POWER = 0.5
+# Worst case is the lower end of a 90% confidence interval.
+_SIM_CI_LEVEL = 0.9
+_SIM_Z_POWER_80 = statistics.NormalDist().inv_cdf(_SIM_HIGH_POWER)
+_SIM_Z_CI90_ONE_SIDED = statistics.NormalDist().inv_cdf(_SIM_CI_LEVEL)
+_SIM_Z_CI90_TWO_SIDED = statistics.NormalDist().inv_cdf(
+    (1.0 + _SIM_CI_LEVEL) / 2.0
+)
+_SIM_HIGH_CUT = _SIM_HIGH_POWER - _SIM_REL_TOL
+_SIM_MEDIUM_CUT = _SIM_MEDIUM_POWER - _SIM_REL_TOL
+_SIM_PICKED_CELL = (
+    '(isValid(sim_cell.cell) ?'
+    ' (isArray(sim_cell.cell) ? sim_cell.cell[0] : sim_cell.cell) : null)'
+)
+_SIM_ACTIVE_CELL = (
+    f'(isValid({_SIM_PICKED_CELL})'
+    f' && indexof(datum.cand_cells, {_SIM_PICKED_CELL}) >= 0 ?'
+    f' {_SIM_PICKED_CELL} : datum.default_cell)'
+)
 
 
 def _month_starts(
@@ -1652,4 +1688,476 @@ def aa_drift_chart(
       alt.layer(band, *edges, zero, line, *ends)
       .properties(width=_PRETEST_WIDTH, height=_PRETEST_HEIGHT)
       .add_params(charts.design_selection_param(selected_design_id))
+  )
+
+
+# --------------------------------------------------------------------------
+# Interactive power simulator.
+# --------------------------------------------------------------------------
+
+
+def _vega_money(expr: str, fmt: str, currency_symbol: str) -> str:
+  """Returns a Vega expression formatting `expr` with `currency_symbol`."""
+  formatted = f'format({expr}, {json.dumps(fmt)})'
+  if currency_symbol:
+    return f'{json.dumps(currency_symbol)} + {formatted}'
+  return formatted
+
+
+def _vega_power_text(power_expr: str) -> str:
+  """Formats power so values below 50% or 80% never round onto the band."""
+  med_1 = f'({power_expr} < {_SIM_MEDIUM_CUT!r} && {power_expr} >= 0.495)'
+  med_2 = (
+      f"({power_expr} >= 0.4995 ?"
+      f" format(min({power_expr}, 0.4999), '.2%') :"
+      f" format({power_expr}, '.1%'))"
+  )
+  high_1 = f'({power_expr} < {_SIM_HIGH_CUT!r} && {power_expr} >= 0.795)'
+  high_2 = (
+      f"({power_expr} >= 0.7995 ?"
+      f" format(min({power_expr}, 0.7999), '.2%') :"
+      f" format({power_expr}, '.1%'))"
+  )
+  return (
+      f"({med_1} ? {med_2} : ({high_1} ? {high_2} :"
+      f" format({power_expr}, '.0%')))"
+  )
+
+
+def _vega_signed_int(value_expr: str) -> str:
+  """Formats an integer with explicit sign while avoiding `'-0'` / `'+0'`."""
+  return (
+      f"(abs(round({value_expr})) === 0 ? '0' :"
+      f" format({value_expr}, '+,.0f'))"
+  )
+
+
+def _candidate_cells_map(
+    simulator: report_data.PowerSimulator,
+) -> dict[str, list[str]]:
+  """Maps each candidate `design_id` to its ordered cell names."""
+  by_candidate: dict[str, list[str]] = {}
+  for cell in simulator.cells:
+    by_candidate.setdefault(cell.design_id, []).append(cell.cell)
+  return by_candidate
+
+
+def _simulator_cells_frame(
+    simulator: report_data.PowerSimulator,
+    cand_cells_map: Mapping[str, Sequence[str]] | None,
+) -> pd.DataFrame:
+  """Builds the 1-row-per-(candidate, cell) dataset for simulator metrics."""
+  rows: list[dict[str, object]] = []
+  for cell in simulator.cells:
+    row: dict[str, object] = {
+        'design_id': cell.design_id,
+        'cell': cell.cell,
+        'se_abs': cell.se_abs,
+        'trt_vol': cell.treatment_conversions,
+        'bau_spend': cell.bau_spend,
+        'max_bau_pct': cell.max_bau_pct,
+    }
+    if cand_cells_map is not None:
+      cand_cells = list(cand_cells_map[cell.design_id])
+      row['default_cell'] = cand_cells[0]
+      row['cand_cells'] = cand_cells
+    rows.append(row)
+  return pd.DataFrame(rows)
+
+
+def _simulator_filter(chart: alt.Chart, *, has_cells: bool) -> alt.Chart:
+  """Filters a simulator base chart to the selected candidate and cell."""
+  filtered = chart.transform_filter(
+      f'datum.design_id === {charts.DESIGN_SELECTION}'
+  )
+  if has_cells:
+    filtered = filtered.transform_filter(f'datum.cell === {_SIM_ACTIVE_CELL}')
+  return filtered
+
+
+def _simulator_spend_exprs(
+    spend_mode: report_data.SimulatorSpendMode,
+) -> tuple[str, str]:
+  """Returns `(effective_spend, spend_currency)` Vega expressions."""
+  if spend_mode == 'bau_pct':
+    effective = (
+        'isValid(datum.max_bau_pct) ? min(sim_spend, datum.max_bau_pct)'
+        ' : sim_spend'
+    )
+    return effective, 'datum.effective_spend / 100 * datum.bau_spend'
+  return 'sim_spend', 'datum.effective_spend'
+
+
+def _simulator_spend_and_crit(
+    chart: alt.Chart,
+    simulator: report_data.PowerSimulator,
+    *,
+    has_cells: bool,
+) -> alt.Chart:
+  """Applies candidate/cell filters plus spend and critical-z calculations."""
+  effective_expr, spend_expr = _simulator_spend_exprs(simulator.spend_mode)
+  z_crit_expr = (
+      "sim_sided === 'ONE_SIDED' ? quantileNormal(1 - sim_alpha, 0, 1)"
+      ' : quantileNormal(1 - sim_alpha / 2, 0, 1)'
+  )
+  return _simulator_filter(chart, has_cells=has_cells).transform_calculate(
+      effective_spend=effective_expr,
+      spend=spend_expr,
+      z_crit=z_crit_expr,
+  )
+
+
+def _simulator_core_transforms(
+    chart: alt.Chart,
+    simulator: report_data.PowerSimulator,
+    *,
+    has_cells: bool,
+) -> alt.Chart:
+  """Applies candidate/cell filters and full normal-power KPI calculations."""
+  z_ci90_expr = (
+      f"sim_sided === 'ONE_SIDED' ? {_SIM_Z_CI90_ONE_SIDED}"
+      f' : {_SIM_Z_CI90_TWO_SIDED}'
+  )
+  return _simulator_spend_and_crit(
+      chart, simulator, has_cells=has_cells
+  ).transform_calculate(
+      z_ci90=z_ci90_expr,
+      mu='datum.spend / sim_cpic',
+      power='cumulativeNormal(datum.mu / datum.se_abs - datum.z_crit, 0, 1)',
+      lift_pct=(
+          'isValid(datum.trt_vol) && datum.trt_vol > 0 ?'
+          ' datum.mu / datum.trt_vol : null'
+      ),
+      ci90_lo='datum.mu - datum.z_ci90 * datum.se_abs',
+      mde80=f'(datum.z_crit + {_SIM_Z_POWER_80}) * datum.se_abs',
+      spend80='datum.mde80 * sim_cpic',
+      max_icpa='datum.spend / datum.mde80',
+      worst_icpa='datum.ci90_lo >= 0.5 ? datum.spend / datum.ci90_lo : -1',
+  )
+
+
+def _simulator_cell_pills(
+    simulator: report_data.PowerSimulator,
+    cand_cells_map: Mapping[str, Sequence[str]],
+) -> alt.LayerChart | None:
+  """Builds candidate-scoped clickable cell pills when any candidate has >1."""
+  label_by_cell = dict(simulator.cell_options)
+  rows: list[dict[str, object]] = []
+  prompt_rows: list[dict[str, str]] = []
+  max_width = 0.0
+  for design_id, cell_names in cand_cells_map.items():
+    if len(cell_names) <= 1:
+      continue
+    prompt_rows.append(
+        {'cand_id': design_id, 'text': report_text.SIMULATOR_CELL_PROMPT}
+    )
+    cand_cells = list(cell_names)
+    x0 = _SIM_PILL_START_X
+    for cell_name in cand_cells:
+      label = label_by_cell[cell_name]
+      pill_width = max(
+          _SIM_PILL_MIN_WIDTH,
+          len(label) * _SIM_PILL_CHAR_WIDTH + _SIM_PILL_PADDING,
+      )
+      x1 = x0 + pill_width
+      rows.append({
+          'cand_id': design_id,
+          'cell': cell_name,
+          'label': label,
+          'x0': x0,
+          'x1': x1,
+          'xc': (x0 + x1) / 2.0,
+          'default_cell': cand_cells[0],
+          'cand_cells': cand_cells,
+      })
+      x0 = x1 + _SIM_PILL_GAP
+    max_width = max(max_width, x0 - _SIM_PILL_GAP)
+  if not rows:
+    return None
+  pills_df = pd.DataFrame(rows)
+  initial_cell = cand_cells_map[simulator.selected_design_id][0]
+  cell_selection = alt.selection_point(
+      name='sim_cell',
+      fields=['cell'],
+      value=[{'cell': initial_cell}],
+      clear=False,
+      toggle=False,
+      on='click[event.item && event.item.datum && event.item.datum.cell]',
+  )
+  cand_filter = f'datum.cand_id === {charts.DESIGN_SELECTION}'
+  active_pred = f'datum.cell === {_SIM_ACTIVE_CELL}'
+  rects = (
+      alt.Chart(pills_df)
+      .transform_filter(cand_filter)
+      .mark_rect(cornerRadius=_SIM_PILL_HEIGHT / 2.0, cursor='pointer')
+      .encode(
+          x=alt.X('x0:Q', scale=None, axis=None),
+          x2='x1:Q',
+          y=alt.value(0),
+          y2=alt.value(_SIM_PILL_HEIGHT),
+          fill=alt.condition(
+              active_pred, alt.value(charts.DARK_BLUE), alt.value('white')
+          ),
+          stroke=alt.condition(
+              active_pred,
+              alt.value(charts.DARK_BLUE),
+              alt.value(charts.GREY_300),
+          ),
+      )
+      .add_params(cell_selection)
+  )
+  labels = (
+      alt.Chart(pills_df)
+      .transform_filter(cand_filter)
+      .mark_text(fontSize=12, fontWeight=500, cursor='pointer')
+      .encode(
+          x=alt.X('xc:Q', scale=None, axis=None),
+          y=alt.value(_SIM_PILL_HEIGHT / 2.0),
+          text='label:N',
+          color=alt.condition(
+              active_pred, alt.value('white'), alt.value(_SIM_TEXT)
+          ),
+      )
+  )
+  prompt = (
+      alt.Chart(pd.DataFrame(prompt_rows))
+      .transform_filter(cand_filter)
+      .mark_text(align='left', fontSize=12, color=charts.GREY_700)
+      .encode(
+          x=alt.value(0),
+          y=alt.value(_SIM_PILL_HEIGHT / 2.0),
+          text='text:N',
+      )
+  )
+  return alt.layer(rects, labels, prompt).properties(
+      width=max_width, height=_SIM_PILL_HEIGHT
+  )
+
+
+def _simulator_scorecard(
+    cells_base: alt.Chart,
+    *,
+    cpic_digits: int,
+    currency_symbol: str,
+) -> alt.LayerChart:
+  """Builds the 5-column KPI scorecard strip."""
+  cpic_fmt = f',.{cpic_digits}f'
+  cpic_fmt_1 = f',.{cpic_digits + 1}f'
+  cpic_fmt_2 = f',.{cpic_digits + 2}f'
+  high_label, med_label, low_label = report_text.SIMULATOR_KPI_CHANCE_TIERS
+  icpa_meets = f'datum.max_icpa >= sim_cpic * (1 - {_SIM_REL_TOL})'
+  metrics = cells_base.transform_calculate(
+      kpi_power=_vega_power_text('datum.power'),
+      kpi_power_sub=(
+          f'datum.power >= {_SIM_HIGH_CUT!r} ? {json.dumps(high_label)}'
+          f' : (datum.power >= {_SIM_MEDIUM_CUT!r} ? {json.dumps(med_label)}'
+          f' : {json.dumps(low_label)})'
+      ),
+      kpi_power_color=(
+          f'datum.power >= {_SIM_HIGH_CUT!r} ? {json.dumps(charts.GREEN)}'
+          f' : (datum.power >= {_SIM_MEDIUM_CUT!r} ?'
+          f' {json.dumps(charts.GREY_900)} : {json.dumps(charts.RED)})'
+      ),
+      kpi_lift=_vega_signed_int('datum.mu'),
+      kpi_lift_sub=(
+          'isValid(datum.lift_pct) ?'
+          f' ({json.dumps(report_text.SIMULATOR_LIFT_PREFIX)} +'
+          ' (datum.lift_pct > 0 && datum.lift_pct < 0.00005 ?'
+          f' {json.dumps(report_text.SIMULATOR_LIFT_TINY)}'
+          " : (round(datum.lift_pct * 10000) === 0 ? '0.00%'"
+          " : '+' + format(datum.lift_pct, '.2%')))) : ''"
+      ),
+      kpi_worst=_vega_signed_int('datum.ci90_lo'),
+      kpi_worst_sub=(
+          'datum.worst_icpa > 0 ?'
+          f' {json.dumps(report_text.SIMULATOR_WORST_ICPA_PREFIX)} +'
+          f" {_vega_money('datum.worst_icpa', cpic_fmt, currency_symbol)}"
+          f' : {json.dumps(report_text.SIMULATOR_WORST_NEGATIVE)}'
+      ),
+      kpi_spend80=_vega_money('datum.spend80', ',.0f', currency_symbol),
+      kpi_spend80_sub=(
+          'isValid(datum.bau_spend) && datum.bau_spend > 0 ?'
+          " format(datum.spend80 / datum.bau_spend, '.0%') +"
+          f' {json.dumps(report_text.SIMULATOR_OF_BAU_SUFFIX)}'
+          ' : (isValid(datum.trt_vol) && datum.trt_vol > 0 ?'
+          f' {json.dumps(report_text.SIMULATOR_MDE_PREFIX)} +'
+          " format(datum.mde80 / datum.trt_vol, '.1%') : '')"
+      ),
+      # A max iCPA that misses the target but formats like it gets up to two
+      # more digits, so a miss never reads as equal (e.g. $0.9999 vs $1.00).
+      kpi_icpa=(
+          f'!({icpa_meets}) &&'
+          f' format(datum.max_icpa, {json.dumps(cpic_fmt)}) ==='
+          f' format(sim_cpic, {json.dumps(cpic_fmt)}) ?'
+          f' (format(datum.max_icpa, {json.dumps(cpic_fmt_1)}) ==='
+          f' format(sim_cpic, {json.dumps(cpic_fmt_1)}) ?'
+          f" ({_vega_money('datum.max_icpa', cpic_fmt_2, currency_symbol)})"
+          f" : ({_vega_money('datum.max_icpa', cpic_fmt_1, currency_symbol)}))"
+          f" : ({_vega_money('datum.max_icpa', cpic_fmt, currency_symbol)})"
+      ),
+      kpi_icpa_sub=(
+          f'{icpa_meets} ?'
+          f' {json.dumps(report_text.SIMULATOR_ICPA_MEETS_TARGET)}'
+          f' : {json.dumps(report_text.SIMULATOR_ICPA_BELOW_TARGET)}'
+      ),
+  )
+
+  background = (
+      alt.Chart(pd.DataFrame([{'_': 0}]))
+      .mark_rect(color=_SIM_SURFACE, stroke=charts.GREY_300, cornerRadius=6)
+      .encode(
+          x=alt.value(0),
+          x2=alt.value(_SIM_WIDTH),
+          y=alt.value(0),
+          y2=alt.value(_SIM_SCORECARD_HEIGHT),
+      )
+  )
+  titles_df = pd.DataFrame([
+      {'x': x, 'title': title}
+      for x, title in zip(_SIM_KPI_XS, report_text.SIMULATOR_KPI_TITLES)
+  ])
+  titles = (
+      alt.Chart(titles_df)
+      .mark_text(color=charts.GREY_700, fontWeight=600, fontSize=10)
+      .encode(
+          x=alt.X('x:Q', scale=None, axis=None),
+          y=alt.value(14),
+          text='title:N',
+      )
+  )
+
+  metric_layers: list[alt.Chart] = [
+      metrics.mark_text(fontSize=18, fontWeight=700).encode(
+          x=alt.value(_SIM_KPI_XS[0]),
+          y=alt.value(35),
+          text='kpi_power:N',
+          color=alt.Color('kpi_power_color:N', scale=None),
+      ),
+      metrics.mark_text(fontSize=11, color=charts.GREY_700).encode(
+          x=alt.value(_SIM_KPI_XS[0]),
+          y=alt.value(54),
+          text='kpi_power_sub:N',
+      ),
+  ]
+  for x_pos, val_field, sub_field in zip(
+      _SIM_KPI_XS[1:],
+      ('kpi_lift', 'kpi_worst', 'kpi_spend80', 'kpi_icpa'),
+      ('kpi_lift_sub', 'kpi_worst_sub', 'kpi_spend80_sub', 'kpi_icpa_sub'),
+  ):
+    metric_layers.append(
+        metrics.mark_text(
+            fontSize=18, fontWeight=700, color=charts.GREY_900
+        ).encode(x=alt.value(x_pos), y=alt.value(35), text=f'{val_field}:N')
+    )
+    metric_layers.append(
+        metrics.mark_text(fontSize=11, color=charts.GREY_700).encode(
+            x=alt.value(x_pos), y=alt.value(54), text=f'{sub_field}:N'
+        )
+    )
+
+  return alt.layer(background, titles, *metric_layers).properties(
+      width=_SIM_WIDTH, height=_SIM_SCORECARD_HEIGHT
+  )
+
+
+def power_simulator_chart(
+    simulator: report_data.PowerSimulator,
+    *,
+    currency_symbol: str = '',
+) -> alt.VConcatChart:
+  """Builds the interactive what-if power simulator chart.
+
+  Args:
+    simulator: Precomputed simulator inputs and bounds from
+      `report_data.power_simulator`.
+    currency_symbol: Currency symbol prefixed to monetary values.
+
+  Returns:
+    A `VConcatChart` with bound spend, target-iCPA, sidedness, and alpha
+    controls, optional cell selector pills, and the KPI scorecard.
+  """
+  # The finer of the plan and the slider step, so small iCPAs never round to
+  # $0.00 and match the slider; plans of $0.50 and up keep 2 decimals.
+  digits = report_text.icpd_digits(
+      min(simulator.planning_cpic, simulator.cpic_slider.step), min_digits=2
+  )
+
+  pills_chart: alt.LayerChart | None = None
+  cand_cells_map: dict[str, list[str]] | None = None
+  if simulator.cell_options:
+    raw_cells_map = _candidate_cells_map(simulator)
+    pills_chart = _simulator_cell_pills(simulator, raw_cells_map)
+    if pills_chart is not None:
+      cand_cells_map = raw_cells_map
+
+  cells_frame = _simulator_cells_frame(simulator, cand_cells_map)
+  cells_base = _simulator_core_transforms(
+      alt.Chart(cells_frame), simulator, has_cells=cand_cells_map is not None
+  )
+
+  scorecard = _simulator_scorecard(
+      cells_base, cpic_digits=digits, currency_symbol=currency_symbol
+  )
+  top_panel: alt.VConcatChart | alt.LayerChart = (
+      alt.vconcat(pills_chart, scorecard, spacing=10)
+      if pills_chart is not None
+      else scorecard
+  )
+
+  spend_param = alt.param(
+      name='sim_spend',
+      value=simulator.spend_slider.initial,
+      bind=alt.binding_range(
+          min=simulator.spend_slider.minimum,
+          max=simulator.spend_slider.maximum,
+          step=simulator.spend_slider.step,
+          name=report_text.simulator_spend_control_label(
+              simulator.shared_experiment_type,
+              spend_mode=simulator.spend_mode,
+              currency_symbol=currency_symbol,
+          ),
+      ),
+  )
+  cpic_param = alt.param(
+      name='sim_cpic',
+      value=simulator.cpic_slider.initial,
+      bind=alt.binding_range(
+          min=simulator.cpic_slider.minimum,
+          max=simulator.cpic_slider.maximum,
+          step=simulator.cpic_slider.step,
+          name=f'{report_text.simulator_cpic_axis_title(currency_symbol)}: ',
+      ),
+  )
+  sided_param = alt.param(
+      name='sim_sided',
+      value=simulator.initial_test_type.name,
+      bind=alt.binding_radio(
+          options=[v for v, _ in report_text.SIMULATOR_TEST_OPTIONS],
+          labels=[label for _, label in report_text.SIMULATOR_TEST_OPTIONS],
+          name=report_text.SIMULATOR_TEST_CONTROL_LABEL,
+      ),
+  )
+  alpha_param = alt.param(
+      name='sim_alpha',
+      value=simulator.initial_alpha,
+      bind=alt.binding_radio(
+          options=list(simulator.alpha_options),
+          labels=[
+              report_text.simulator_alpha_label(a)
+              for a in simulator.alpha_options
+          ],
+          name=report_text.SIMULATOR_ALPHA_CONTROL_LABEL,
+      ),
+  )
+  design_param = charts.design_selection_param(simulator.selected_design_id)
+
+  return (
+      alt.vconcat(
+          top_panel,
+          spacing=_SIM_VCONCAT_SPACING,
+      )
+      .add_params(
+          spend_param, cpic_param, sided_param, alpha_param, design_param
+      )
+      .resolve_scale(x='independent', y='independent', color='independent')
   )
