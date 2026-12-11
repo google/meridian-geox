@@ -103,11 +103,16 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
   ) -> str:
     """Renders an interactive HTML readout for `analysis_result`.
 
+    The readout has five cards: Executive summary, Detailed results, Observed
+    vs. counterfactual, Cumulative effect, and Regions split. Cards with
+    nothing to plot are left out.
+
     Args:
       analysis_result: Output of `geox.analyze(...)`.
-      data: Optional analysis input data; its spend columns enable the
-        observed spend lines. Column names are matched case-insensitively
-        (by `report_data.execution_checks`).
+      data: Optional analysis input data; its spend columns enable the observed
+        spend lines and spend pacing, and its pretest conversions fill the
+        Regions split legends. Column names are matched case-insensitively (by
+        `report_data.execution_checks`).
       response_is_value: Treat conversions as monetary value and lead with
         iROAS instead of iCPA.
       target_cpic: Optional positive target cost per incremental conversion
@@ -125,16 +130,17 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
     if not analysis_result.results:
       raise ValueError('analysis_result must contain non-empty results.')
     window = report_data.analysis_window(analysis_result)
+    # Same checks as Card 4; no design default is filled in.
+    validated_cpic = (
+        None
+        if target_cpic is None
+        else report_data.validate_target_cpic(target_cpic)
+    )
     text = report_text.AnalysisText(
         response_is_value,
         self._currency_symbol,
         period_unit='week' if window.is_weekly else 'day',
-        # Same checks as Card 4; no design default is filled in.
-        target_cpic=(
-            None
-            if target_cpic is None
-            else report_data.validate_target_cpic(target_cpic)
-        ),
+        target_cpic=validated_cpic,
     )
     readouts = report_data.cell_readouts(
         analysis_result, data, self._geo_metadata, response_is_value
@@ -150,6 +156,27 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
             ),
             analysis_cards.detailed_results_card(
                 analysis_result, readouts, text=text
+            ),
+            analysis_cards.observed_counterfactual_card(
+                analysis_result,
+                data=data,
+                geo_metadata=self._geo_metadata,
+                response_is_value=response_is_value,
+                currency_symbol=self._currency_symbol,
+            ),
+            analysis_cards.cumulative_effect_card(
+                analysis_result,
+                # `{}` keeps Card 4 from falling back to the design's target.
+                target_cpic={} if validated_cpic is None else validated_cpic,
+                response_is_value=response_is_value,
+                currency_symbol=self._currency_symbol,
+            ),
+            analysis_cards.regions_split_card(
+                analysis_result,
+                data=data,
+                geo_metadata=self._geo_metadata,
+                map_config=self._map_config,
+                response_is_value=response_is_value,
             ),
         ],
     )

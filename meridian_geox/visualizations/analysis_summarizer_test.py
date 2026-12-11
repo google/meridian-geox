@@ -14,6 +14,7 @@
 
 """Tests for the GeoX analysis summarizer."""
 
+import dataclasses
 import datetime
 import math
 from typing import Any
@@ -62,12 +63,28 @@ class AnalysisSummarizerTest(absltest.TestCase):
         'id="results"', 'Detailed results',
     ):
       self.assertIn(text, html)
-    # Card 2 follows the Executive summary, in the Full report only.
-    self.assertLess(html.index('id="executive"'), html.index('id="results"'))
-    self.assertIn('<card id="results" data-report-view="full_only">', html)
-    # The design's default holdback iCPA ($1.00) is not used as a target.
-    for phrase in ('within your', 'above your', '$1.00 target'):
+    # Cards 1-5 render in order; Cards 2 and 4 are in the Full report only.
+    views = (
+        ('executive', 'all_views'),
+        ('results', 'full_only'),
+        ('counterfactual', 'all_views'),
+        ('cumulative', 'full_only'),
+        ('geos', 'all_views'),
+    )
+    starts = [
+        html.index(f'<card id="{card}" data-report-view="{view}">')
+        for card, view in views
+    ]
+    self.assertEqual(starts, sorted(starts))
+    # `data` adds spend pacing to Card 3; without `map_config`, Card 5 has no
+    # map chart.
+    self.assertIn(report_text.SPEND_PACING_TITLE, html)
+    self.assertNotIn('geos-map', html)
+    # The design's default holdback iCPA ($1.00) is not used as a target, in
+    # Cards 1-2 or in Card 4.
+    for phrase in ('within your', 'above your', '$1.00 target', 'Target iCPA'):
       self.assertNotIn(phrase, html)
+    self.assertIn('How has efficiency evolved?', html)
 
   def test_invalid_target(self):
     result = report_test_utils.make_analysis_result(self.design, icpd=0.5)
@@ -92,6 +109,8 @@ class AnalysisSummarizerTest(absltest.TestCase):
     self.assertIn(f'<span>Test:</span> {test} (4 weeks)', html)
     self.assertIn('Treatment weekly spend', html)
     self.assertIn('4-week holdback test', html)
+    self.assertIn(report_text.gap_title('week'), html)
+    self.assertIn('id="cumulative"', html)
 
   def test_degenerate_icpd(self):
     html = self._html(report_test_utils.with_degenerate_icpd(
@@ -100,6 +119,29 @@ class AnalysisSummarizerTest(absltest.TestCase):
     self.assertNotIn('(implied)', html)
     self.assertNotIn('Cost per extra conversion', html)
     self.assertIn('— not estimable', html)
+
+  def test_skips_cards_with_nothing_to_plot(self):
+    result = report_test_utils.make_analysis_result(self.design, icpd=0.5)
+    metrics = result.results['cell_1']
+    no_series = dataclasses.replace(
+        result,
+        results={
+            'cell_1': dataclasses.replace(
+                metrics,
+                counterfactual_conversions=metrics.counterfactual_conversions[
+                    :0
+                ],
+                pointwise_difference=metrics.pointwise_difference[:0],
+                cumulative_lift=metrics.cumulative_lift[:0],
+                cumulative_icpd=None,
+            )
+        },
+    )
+    html = self._html(no_series)
+    self.assertNotIn('id="counterfactual"', html)
+    self.assertNotIn('id="cumulative"', html)
+    self.assertIn('id="executive"', html)
+    self.assertIn('id="geos"', html)
 
   def test_empty_results(self):
     result = report_test_utils.make_analysis_result(self.design, icpd=0.5)
@@ -119,6 +161,7 @@ class AnalysisSummarizerTest(absltest.TestCase):
     self.assertIn(f'<span>Test:</span> {test} (30 days)', html)
     # The design's geo count, not the map's 3 polygons.
     self.assertIn('<span>Region:</span> United States (10 geos)', html)
+    self.assertIn('geos-map', html)  # Card 5 draws the map.
 
   def test_variants(self):
     geos = report_test_utils.locations(10)
@@ -131,6 +174,9 @@ class AnalysisSummarizerTest(absltest.TestCase):
     )
     self.assertIn('within your $3.00 target', html)
     self.assertNotIn('$1.00 target', html)  # Not the design's own iCPA.
+    # Card 4 draws the same target.
+    self.assertIn('Is efficiency on target?', html)
+    self.assertIn('Target iCPA $3.00 = 0.333 per $1', html)
     self.assertIn('Treatment daily spend', html)
     interim = self._html(
         report_test_utils.make_analysis_result(
@@ -152,11 +198,17 @@ class AnalysisSummarizerTest(absltest.TestCase):
     )
     self.assertIn('2-cell geo test', multi_html)
     self.assertIn(f'kept spending: Geo {issue}', multi_html)
+    # Card 5 names geos through `geo_metadata` too.
+    start = multi_html.index('<card id="geos"')
+    geos_card = multi_html[start : multi_html.index('</card>', start)]
+    self.assertRegex(geos_card, r'Geo \d+')
     value = self._html(
         report_test_utils.make_analysis_result(self.design, icpd=0.5),
         response_is_value=True, currency_symbol='$',
     )
     self.assertIn('Measure incremental conversion value', value)
+    self.assertIn('Cumulative incremental conversion value', value)
+    self.assertIn('Cumulative iROAS is', value)
 
 
 if __name__ == '__main__':
