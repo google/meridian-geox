@@ -113,6 +113,10 @@ _SIM_TEXT = '#3C4043'
 _SIM_WIDTH = 940
 _SIM_SCORECARD_HEIGHT = 64
 _SIM_KPI_XS = (94.0, 282.0, 470.0, 658.0, 846.0)
+_SIM_BELL_WIDTH = 440
+_SIM_ICPA_WIDTH = 400
+_SIM_PANEL_HEIGHT = 190
+_SIM_PANEL_SPACING = 48
 _SIM_PILL_HEIGHT = 26
 _SIM_PILL_START_X = 40.0
 _SIM_PILL_MIN_WIDTH = 84.0
@@ -120,6 +124,11 @@ _SIM_PILL_CHAR_WIDTH = 7.2
 _SIM_PILL_PADDING = 24.0
 _SIM_PILL_GAP = 8.0
 _SIM_VCONCAT_SPACING = 14
+_SIM_BELL_Z_STEPS = 121
+_SIM_BELL_Z_LIMIT = 3.6
+_SIM_ICPA_GRID_STEPS = 57
+# Bell-panel labels past this share of the x-axis flip to right-aligned.
+_SIM_LABEL_FLIP_SHARE = 0.85
 _SIM_REL_TOL = 1e-9
 _SIM_HIGH_POWER = 0.8
 _SIM_MEDIUM_POWER = 0.5
@@ -2060,6 +2069,220 @@ def _simulator_scorecard(
   )
 
 
+def _vega_grid(
+    chart: alt.Chart, field: str, start: float, stop: float, steps: int
+) -> alt.Chart:
+  """Expands each row of `chart` into `steps` evenly spaced `field` values.
+
+  The browser builds the grid from the already-filtered row, so the spec
+  doesn't carry one copy of every cell per grid point.
+
+  Args:
+    chart: Chart whose rows are expanded.
+    field: Name of the new grid field.
+    start: First grid value.
+    stop: Last grid value.
+    steps: Number of grid values, including both ends.
+
+  Returns:
+    The chart with one row per grid value.
+  """
+  step = (stop - start) / (steps - 1)
+  # Half a step past `stop` so float rounding never drops the last value.
+  return chart.transform_calculate(
+      **{field: f'sequence({start!r}, {stop + step / 2!r}, {step!r})'}
+  ).transform_flatten([field])
+
+
+def _flip_labels(
+    base: alt.Chart, field: str, flip_at: float, **mark: object
+) -> list[alt.Chart]:
+  """Left-aligned labels at `field`, right-aligned past `flip_at`.
+
+  Labels near the right edge flip inward so clipping never cuts them off
+  before their rule leaves the panel.
+
+  Args:
+    base: Chart holding `field` and its `{field}_label` text.
+    field: Name of the x field the labels sit at.
+    flip_at: X value past which labels are right-aligned.
+    **mark: Other text mark properties.
+
+  Returns:
+    The left- and right-aligned text layers.
+  """
+  layers = []
+  for test, align, dx in (('<=', 'left', 4), ('>', 'right', -4)):
+    layers.append(
+        base.transform_filter(f'datum.{field} {test} {flip_at!r}')
+        .mark_text(align=align, dx=dx, clip=True, **mark)
+        .encode(x=f'{field}:Q', text=f'{field}_label:N')
+    )
+  return layers
+
+
+def _simulator_bell_panel(
+    simulator: report_data.PowerSimulator,
+    cells_base: alt.Chart,
+) -> alt.LayerChart:
+  """Builds the null vs. expected normal distribution panel."""
+  bell_base = _vega_grid(
+      cells_base, 'z', -_SIM_BELL_Z_LIMIT, _SIM_BELL_Z_LIMIT, _SIM_BELL_Z_STEPS
+  ).transform_calculate(
+      crit_x='datum.z_crit * datum.se_abs',
+      null_x='datum.z * datum.se_abs',
+      exp_x='datum.mu + datum.z * datum.se_abs',
+      pdf='densityNormal(datum.z, 0, 1)',
+  )
+  x_min, x_max = simulator.bell_x_domain
+  x_axis = alt.Axis(format='~s')
+  x_scale = alt.Scale(domain=[x_min, x_max], nice=False)
+
+  null_area = bell_base.mark_area(
+      color=charts.GREY_300, opacity=0.5, clip=True
+  ).encode(
+      x=alt.X(
+          'null_x:Q',
+          title=report_text.SIMULATOR_BELL_X_TITLE,
+          axis=x_axis,
+          scale=x_scale,
+      ),
+      y=alt.Y('pdf:Q', axis=None, title=None),
+  )
+  null_line = bell_base.mark_line(
+      color=charts.GREY_700, strokeDash=[4, 3], strokeWidth=1.6, clip=True
+  ).encode(x='null_x:Q', y='pdf:Q')
+  sig_area = (
+      bell_base.transform_filter('datum.exp_x >= datum.crit_x')
+      .mark_area(color=charts.CI_COLOR, opacity=0.6, clip=True)
+      .encode(x='exp_x:Q', y='pdf:Q')
+  )
+  exp_line = bell_base.mark_line(
+      color=charts.DARK_BLUE, strokeWidth=2.4, clip=True
+  ).encode(x='exp_x:Q', y='pdf:Q')
+
+  rules_base = cells_base.transform_calculate(
+      crit_x='datum.z_crit * datum.se_abs',
+      crit_x_label=_vega_signed_int('datum.crit_x'),
+      mu_label=_vega_signed_int('datum.mu'),
+  )
+  flip_at = x_min + _SIM_LABEL_FLIP_SHARE * (x_max - x_min)
+  crit_rule = rules_base.mark_rule(
+      color=charts.RED, strokeDash=[5, 4], strokeWidth=1.8, clip=True
+  ).encode(x='crit_x:Q')
+  mu_rule = rules_base.mark_rule(
+      color=charts.GREEN, strokeDash=[3, 3], strokeWidth=1.8, clip=True
+  ).encode(x='mu:Q')
+
+  return alt.layer(
+      null_area,
+      null_line,
+      sig_area,
+      exp_line,
+      crit_rule,
+      *_flip_labels(
+          rules_base, 'crit_x', flip_at, y=26, color=charts.RED, fontWeight=600
+      ),
+      mu_rule,
+      *_flip_labels(
+          rules_base, 'mu', flip_at, y=10, color=charts.GREEN, fontWeight=600
+      ),
+  ).properties(
+      width=_SIM_BELL_WIDTH,
+      height=_SIM_PANEL_HEIGHT,
+      title=charts.title_params(report_text.SIMULATOR_BELL_TITLE, offset=10),
+  )
+
+
+def _simulator_icpa_panel(
+    simulator: report_data.PowerSimulator,
+    cells_base: alt.Chart,
+    *,
+    currency_symbol: str,
+) -> alt.LayerChart:
+  """Builds the conclusive-chance vs. target-iCPA curve panel."""
+  c_min = simulator.cpic_slider.minimum
+  c_max = simulator.cpic_slider.maximum
+  step = (c_max - c_min) / (_SIM_ICPA_GRID_STEPS - 1)
+  # Digits follow the axis range and the finer of the curve grid and slider
+  # step, so small iCPAs (e.g. $0.02) never repeat a tick or hover label.
+  axis_digits = report_text.icpd_digits((c_max - c_min) / 10, min_digits=2)
+  axis_fmt = f',.{axis_digits}f'
+  hover_digits = report_text.icpd_digits(
+      min(step, simulator.cpic_slider.step), min_digits=2
+  )
+  hover_fmt = f',.{hover_digits}f'
+  tooltips = [
+      alt.Tooltip('cpic_label:N', title=report_text.SIMULATOR_TOOLTIP_ICPA),
+      alt.Tooltip(
+          'power_label:N', title=report_text.SIMULATOR_TOOLTIP_CHANCE
+      ),
+  ]
+  curve = (
+      _vega_grid(cells_base, 'c', c_min, c_max, _SIM_ICPA_GRID_STEPS)
+      .transform_calculate(
+          # The chance at each grid iCPA, not at the slider's iCPA.
+          curve_power=(
+              'cumulativeNormal('
+              '(datum.spend / datum.c) / datum.se_abs - datum.z_crit, 0, 1)'
+          ),
+          cpic_label=_vega_money('datum.c', hover_fmt, currency_symbol),
+          power_label=_vega_power_text('datum.curve_power'),
+      )
+      .mark_line(
+          color=charts.DARK_BLUE, strokeWidth=2.2, point='transparent'
+      )
+      .encode(
+          x=alt.X(
+              'c:Q',
+              title=report_text.simulator_cpic_axis_title(currency_symbol),
+              axis=alt.Axis(format=axis_fmt),
+              scale=alt.Scale(domain=[c_min, c_max], nice=False),
+          ),
+          y=charts.percent_y_axis(
+              'curve_power:Q', report_text.SIMULATOR_ICPA_Y_TITLE
+          ),
+          tooltip=tooltips,
+      )
+  )
+
+  ref_df = pd.DataFrame(
+      [{'c': simulator.planning_cpic, 'power': _SIM_HIGH_POWER}]
+  )
+  rule_80 = charts.rule(ref_df, charts.GREY_700, dash=(4, 4), y='power:Q')
+  rule_cpic = charts.rule(ref_df, charts.GREY_700, dash=(2, 3), x='c:Q')
+  rule_label = (
+      alt.Chart(ref_df)
+      .mark_text(
+          align='left',
+          baseline='top',
+          dx=4,
+          y=6,
+          color=charts.GREY_700,
+          text=report_text.simulator_cpic_rule_label(
+              cpic_is_user_goal=simulator.cpic_is_user_goal
+          ),
+      )
+      .encode(x='c:Q')
+  )
+  dot = (
+      cells_base.transform_calculate(
+          sim_cpic_value='sim_cpic',
+          cpic_label=_vega_money('sim_cpic', hover_fmt, currency_symbol),
+          power_label=_vega_power_text('datum.power'),
+      )
+      .mark_point(
+          filled=True, shape='circle', size=110, color=charts.DARK_BLUE
+      )
+      .encode(x='sim_cpic_value:Q', y='power:Q', tooltip=tooltips)
+  )
+  return alt.layer(curve, rule_80, rule_cpic, rule_label, dot).properties(
+      width=_SIM_ICPA_WIDTH,
+      height=_SIM_PANEL_HEIGHT,
+      title=charts.title_params(report_text.SIMULATOR_ICPA_TITLE, offset=10),
+  )
+
+
 def power_simulator_chart(
     simulator: report_data.PowerSimulator,
     *,
@@ -2074,7 +2297,8 @@ def power_simulator_chart(
 
   Returns:
     A `VConcatChart` with bound spend, target-iCPA, sidedness, and alpha
-    controls, optional cell selector pills, and the KPI scorecard.
+    controls, optional cell selector pills, KPI scorecard, and bell-curve and
+    iCPA-power panels.
   """
   # The finer of the plan and the slider step, so small iCPAs never round to
   # $0.00 and match the slider; plans of $0.50 and up keep 2 decimals.
@@ -2102,6 +2326,10 @@ def power_simulator_chart(
       alt.vconcat(pills_chart, scorecard, spacing=10)
       if pills_chart is not None
       else scorecard
+  )
+  bell = _simulator_bell_panel(simulator, cells_base)
+  icpa = _simulator_icpa_panel(
+      simulator, cells_base, currency_symbol=currency_symbol
   )
 
   spend_param = alt.param(
@@ -2154,6 +2382,7 @@ def power_simulator_chart(
   return (
       alt.vconcat(
           top_panel,
+          alt.hconcat(bell, icpa, spacing=_SIM_PANEL_SPACING),
           spacing=_SIM_VCONCAT_SPACING,
       )
       .add_params(

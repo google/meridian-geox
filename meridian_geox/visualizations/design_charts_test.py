@@ -1653,14 +1653,108 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         {'x': 'independent', 'y': 'independent', 'color': 'independent'},
     )
 
-    # Top-level vconcat: the scorecard.
-    self.assertLen(spec['vconcat'], 1)
-    (scorecard,) = spec['vconcat']
+    # Top-level vconcat: scorecard, hconcat(bell, icpa).
+    self.assertLen(spec['vconcat'], 2)
+    scorecard, panels = spec['vconcat']
     self.assertEqual(scorecard['width'], 940)
     self.assertEqual(scorecard['height'], 64)
+    bell, icpa = panels['hconcat']
+    self.assertEqual(panels['spacing'], 48)
+    self.assertEqual(bell['width'], 440)
+    self.assertEqual(bell['height'], 190)
+    self.assertEqual(
+        bell['title']['text'], 'Would the expected lift stand out from noise?'
+    )
+    self.assertEqual(
+        bell['layer'][0]['encoding']['x']['scale'],
+        {'domain': [-14_000.0, 35_000.0], 'nice': False},
+    )
+    self.assertTrue(all(layer['mark']['clip'] for layer in bell['layer']))
+
+    self.assertEqual(icpa['width'], 400)
+    self.assertEqual(icpa['height'], 190)
+    self.assertEqual(
+        icpa['title']['text'], 'How fast does the chance drop as iCPA rises?'
+    )
+    # Curve uses transparent points so hover tooltips work along the line.
+    self.assertEqual(icpa['layer'][0]['mark']['point'], 'transparent')
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['title'], 'Target iCPA ($)'
+    )
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['y']['scale'], {'domain': [0, 1]}
+    )
+    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Planning iCPA')
 
     calcs = _collect_calcs(spec)
     self.assertEqual(calcs['effective_spend'], {'sim_spend'})
+
+    # Grids are built in the browser from the filtered cell rows.
+    def sequence_args(expr: str) -> list[float]:
+      match = re.fullmatch(r'sequence\(([^,]+), ([^,]+), ([^,]+)\)', expr)
+      self.assertIsNotNone(match, expr)
+      return [float(v) for v in match.groups()]
+
+    (z_grid,) = calcs['z']
+    self.assertSequenceAlmostEqual(sequence_args(z_grid), [-3.6, 3.63, 0.06])
+    (c_grid,) = calcs['c']
+    # 57 points from the slider minimum to its maximum: step (3.0 - 0.2) / 56.
+    self.assertSequenceAlmostEqual(sequence_args(c_grid), [0.2, 3.025, 0.05])
+    self.assertIn({'flatten': ['c']}, icpa['layer'][0]['transform'])
+    self.assertIn(
+        {'flatten': ['z']},
+        itertools.chain.from_iterable(
+            layer.get('transform', []) for layer in bell['layer']
+        ),
+    )
+
+    # The curve plots the chance at each grid iCPA, not at the slider's.
+    self.assertEqual(
+        calcs['curve_power'],
+        {
+            'cumulativeNormal('
+            '(datum.spend / datum.c) / datum.se_abs - datum.z_crit, 0, 1)'
+        },
+    )
+    self.assertEqual(icpa['layer'][0]['encoding']['y']['field'], 'curve_power')
+    # 80% rule, then the planning-iCPA rule, both at the planning point.
+    rule_80, rule_cpic = icpa['layer'][1], icpa['layer'][2]
+    for layer in (rule_80, rule_cpic):
+      self.assertEqual(layer['mark']['type'], 'rule')
+      self.assertEqual(
+          spec['datasets'][layer['data']['name']], [{'c': 1.0, 'power': 0.8}]
+      )
+    self.assertEqual(rule_80['encoding']['y']['field'], 'power')
+    self.assertEqual(rule_cpic['encoding']['x']['field'], 'c')
+    # The dot sits at the slider's iCPA and its chance, with both tooltips.
+    dot = icpa['layer'][4]
+    self.assertEqual(dot['mark']['type'], 'point')
+    self.assertEqual(dot['encoding']['x']['field'], 'sim_cpic_value')
+    self.assertEqual(dot['encoding']['y']['field'], 'power')
+    self.assertLen(dot['encoding']['tooltip'], 2)
+    self.assertEqual(calcs['sim_cpic_value'], {'sim_cpic'})
+
+    # Bell labels flip to right-aligned past 85% of the x-axis.
+    flip_at = -14_000.0 + 0.85 * (35_000.0 - -14_000.0)
+    labels = [
+        (
+            layer['transform'][-1]['filter'],
+            layer['mark']['align'],
+            layer['mark']['dx'],
+            layer['encoding']['text']['field'],
+        )
+        for layer in bell['layer']
+        if layer['mark']['type'] == 'text'
+    ]
+    self.assertEqual(
+        labels,
+        [
+            (f'datum.crit_x <= {flip_at!r}', 'left', 4, 'crit_x_label'),
+            (f'datum.crit_x > {flip_at!r}', 'right', -4, 'crit_x_label'),
+            (f'datum.mu <= {flip_at!r}', 'left', 4, 'mu_label'),
+            (f'datum.mu > {flip_at!r}', 'right', -4, 'mu_label'),
+        ],
+    )
     self.assertIn(
         "abs(round(datum.ci90_lo)) === 0 ? '0'",
         next(iter(calcs['kpi_worst'])),
@@ -1739,6 +1833,10 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     )
     self.assertTrue(all('design_id' not in r for r in pill_rows))
 
+    # Non-user iCPA uses the "Design iCPA" label.
+    icpa = spec['vconcat'][1]['hconcat'][1]
+    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Design iCPA')
+
     calcs = _collect_calcs(spec)
     self.assertIn(
         'isValid(datum.max_bau_pct) ? min(sim_spend, datum.max_bau_pct)'
@@ -1809,6 +1907,14 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     d1_row = next(r for r in cell_rows if r['design_id'] == 'd1')
     self.assertEqual(d1_row['default_cell'], 'cell_1')
     self.assertEqual(d1_row['cand_cells'], ['cell_1'])
+    # The bell and iCPA grids expand these same rows in the browser, so they
+    # keep the fallback fields; no pre-expanded grid rows ship in the spec.
+    self.assertFalse(
+        any(
+            rows and 'se_abs' in rows[0] and ('z' in rows[0] or 'c' in rows[0])
+            for rows in spec['datasets'].values()
+        )
+    )
 
   def test_single_cell_candidates_on_different_cells_have_no_pills(self):
     cells = (
@@ -1874,13 +1980,37 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         self.assertNotIn('"" +', expr)
 
   @parameterized.named_parameters(
-      ('empty_currency_standard_cpic', '', 1.0, 'Target iCPA'),
-      ('sub_cent_cpic_adds_digits', '$', 0.005, 'Target iCPA ($)'),
+      (
+          'empty_currency_standard_cpic',
+          '',
+          1.0,
+          ',.2f',
+          ',.2f',
+          'Target iCPA',
+      ),
+      (
+          'two_cent_cpic_keeps_ticks_distinct',
+          '$',
+          0.02,
+          ',.3f',
+          ',.4f',
+          'Target iCPA ($)',
+      ),
+      (
+          'sub_cent_cpic_adds_digits',
+          '$',
+          0.005,
+          ',.3f',
+          ',.4f',
+          'Target iCPA ($)',
+      ),
   )
   def test_currency_and_precision_formatting(
       self,
       currency_symbol: str,
       planning_cpic: float,
+      want_fmt: str,
+      want_hover_fmt: str,
       want_axis: str,
   ):
     sim = self._make_simulator(
@@ -1893,6 +2023,22 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     )
     params = _params(spec)
     self.assertEqual(params['sim_cpic']['bind']['name'], f'{want_axis}: ')
+    icpa = spec['vconcat'][1]['hconcat'][1]
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['axis']['format'], want_fmt
+    )
+    self.assertEqual(icpa['layer'][0]['encoding']['x']['title'], want_axis)
+    # The axis spans exactly the slider range, without Vega's nice padding.
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['scale'],
+        {
+            'domain': [sim.cpic_slider.minimum, sim.cpic_slider.maximum],
+            'nice': False,
+        },
+    )
+    hover_labels = _collect_calcs(spec)['cpic_label']
+    self.assertLen(hover_labels, 2)
+    self.assertTrue(all(want_hover_fmt in label for label in hover_labels))
     # Missing treatment_conversions serializes cleanly as null (no NaN) and
     # guards the lift division.
     calcs = _collect_calcs(spec)
