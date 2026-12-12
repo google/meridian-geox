@@ -20,6 +20,7 @@ import dataclasses
 import datetime
 import json
 import math
+import re
 import statistics
 import types
 
@@ -117,6 +118,15 @@ _SIM_BELL_WIDTH = 440
 _SIM_ICPA_WIDTH = 400
 _SIM_PANEL_HEIGHT = 190
 _SIM_PANEL_SPACING = 48
+_SIM_TAKEAWAY_HEIGHT = 59
+# Guardrail ratios of the simulated iCPA to the planning iCPA, and of the
+# simulated spend to the starting spend (see `report_text.SimulatorGuardrails`).
+_SIM_CPIC_UNREALISTIC_RATIO = 0.5
+_SIM_CPIC_OPTIMISTIC_RATIO = 0.95
+_SIM_CPIC_CONSERVATIVE_RATIO = 1.05
+_SIM_CPIC_VERY_CONSERVATIVE_RATIO = 2.0
+_SIM_SPEND_HIGH_RATIO = 2.0
+_SIM_SPEND_LOW_RATIO = 0.5
 _SIM_PILL_HEIGHT = 26
 _SIM_PILL_START_X = 40.0
 _SIM_PILL_MIN_WIDTH = 84.0
@@ -1705,6 +1715,26 @@ def aa_drift_chart(
 # --------------------------------------------------------------------------
 
 
+def _vega_format(template: str, **exprs: str) -> str:
+  """Turns `{field}` tokens in `template` into a Vega concatenation expr."""
+  if not exprs:
+    return json.dumps(template)
+  pattern = re.compile(
+      '|'.join(re.escape(f'{{{key}}}') for key in exprs)
+  )
+  parts: list[str] = []
+  pos = 0
+  for match in pattern.finditer(template):
+    if match.start() > pos:
+      parts.append(json.dumps(template[pos : match.start()]))
+    key = match.group(0)[1:-1]
+    parts.append(f'({exprs[key]})')
+    pos = match.end()
+  if pos < len(template):
+    parts.append(json.dumps(template[pos:]))
+  return ' + '.join(parts) if parts else "''"
+
+
 def _vega_money(expr: str, fmt: str, currency_symbol: str) -> str:
   """Returns a Vega expression formatting `expr` with `currency_symbol`."""
   formatted = f'format({expr}, {json.dumps(fmt)})'
@@ -2283,6 +2313,125 @@ def _simulator_icpa_panel(
   )
 
 
+def _simulator_takeaway(
+    simulator: report_data.PowerSimulator,
+    cells_base: alt.Chart,
+    *,
+    cpic_fmt: str,
+    currency_symbol: str,
+) -> alt.LayerChart:
+  """Builds the live summary lines and guardrail check below the charts."""
+  spend_phrase = report_text.simulator_spend_phrase(
+      simulator.shared_experiment_type, spend_mode=simulator.spend_mode
+  )
+  cpic_expr = _vega_money('sim_cpic', cpic_fmt, currency_symbol)
+  spend_expr = _vega_money('datum.spend', ',.0f', currency_symbol)
+  spend80_expr = _vega_money('datum.spend80', ',.0f', currency_symbol)
+
+  if simulator.spend_mode == 'bau_pct':
+    line1_tpl = report_text.SIMULATOR_TAKEAWAY_LINE1.replace(
+        '{bau_pct}', report_text.SIMULATOR_TAKEAWAY_BAU_PCT
+    )
+    line1_expr = _vega_format(
+        line1_tpl,
+        spend=spend_expr,
+        phrase=json.dumps(spend_phrase),
+        # Up to one decimal, so a fractional plan (35.5%) isn't rounded.
+        pct="format(datum.effective_spend, '.1~f')",
+        cpic=cpic_expr,
+    )
+  else:
+    line1_tpl = report_text.SIMULATOR_TAKEAWAY_LINE1.replace('{bau_pct}', '')
+    line1_expr = _vega_format(
+        line1_tpl,
+        spend=spend_expr,
+        phrase=json.dumps(spend_phrase),
+        cpic=cpic_expr,
+    )
+  line1b_expr = _vega_format(
+      report_text.SIMULATOR_TAKEAWAY_LINE1B,
+      power=_vega_power_text('datum.power'),
+      spend80=spend80_expr,
+  )
+
+  guardrails = report_text.simulator_guardrails(
+      planning_cpic=simulator.planning_cpic,
+      cpic_is_user_goal=simulator.cpic_is_user_goal,
+      has_heavy_up=simulator.has_heavy_up,
+      currency_symbol=currency_symbol,
+  )
+  plan = simulator.planning_cpic
+  spend0 = simulator.spend_slider.initial
+  lo_tol, hi_tol = 1.0 - _SIM_REL_TOL, 1.0 + _SIM_REL_TOL
+  cpic_lo_red = _SIM_CPIC_UNREALISTIC_RATIO * plan * lo_tol
+  cpic_lo_warn = _SIM_CPIC_OPTIMISTIC_RATIO * plan * lo_tol
+  cpic_hi_info = _SIM_CPIC_CONSERVATIVE_RATIO * plan * hi_tol
+  cpic_hi_warn = _SIM_CPIC_VERY_CONSERVATIVE_RATIO * plan * hi_tol
+  if simulator.spend_mode == 'bau_pct':
+    # `effective_spend` is capped per cell (e.g. a go-dark cell at 100% of
+    # BAU), so cap the starting spend the same way; otherwise a capped cell
+    # next to a large heavy-up could never clear the <0.5x check.
+    spend_ref = (
+        f'(isValid(datum.max_bau_pct) ? min({spend0!r}, datum.max_bau_pct)'
+        f' : {spend0!r})'
+    )
+    spend_hi = f'{_SIM_SPEND_HIGH_RATIO * hi_tol!r} * {spend_ref}'
+    spend_lo = f'{_SIM_SPEND_LOW_RATIO * lo_tol!r} * {spend_ref}'
+  else:
+    spend_hi = repr(_SIM_SPEND_HIGH_RATIO * spend0 * hi_tol)
+    spend_lo = repr(_SIM_SPEND_LOW_RATIO * spend0 * lo_tol)
+
+  msg_unrealistic = _vega_format(guardrails.unrealistic_cpic, cpic=cpic_expr)
+  msg_optimistic = _vega_format(guardrails.optimistic_cpic, cpic=cpic_expr)
+  msg_very_cons = _vega_format(
+      guardrails.very_conservative_cpic, cpic=cpic_expr
+  )
+  msg_cons = _vega_format(guardrails.conservative_cpic, cpic=cpic_expr)
+
+  line2_expr = (
+      f'sim_cpic < {cpic_lo_red!r} ? ({msg_unrealistic}) : ('
+      f'sim_cpic < {cpic_lo_warn!r} ? ({msg_optimistic}) : ('
+      f'sim_cpic > {cpic_hi_warn!r} ? ({msg_very_cons}) : ('
+      f'datum.effective_spend > {spend_hi} ?'
+      f' {json.dumps(guardrails.spend_high)} : ('
+      f'datum.effective_spend < {spend_lo} ?'
+      f' {json.dumps(guardrails.spend_low)} : ('
+      f'sim_cpic > {cpic_hi_info!r} ? ({msg_cons}) :'
+      f' {json.dumps(guardrails.aligned)})))))'
+  )
+  line2_color_expr = (
+      f'sim_cpic < {cpic_lo_red!r} ? {json.dumps(charts.RED)} : (('
+      f'sim_cpic < {cpic_lo_warn!r} || sim_cpic > {cpic_hi_warn!r}'
+      f' || datum.effective_spend > {spend_hi}'
+      f' || datum.effective_spend < {spend_lo}) ?'
+      f' {json.dumps(charts.ORANGE)} : {json.dumps(charts.GREY_700)})'
+  )
+
+  takeaway_base = cells_base.transform_calculate(
+      line1=line1_expr,
+      line1b=line1b_expr,
+      line2=line2_expr,
+      line2_color=line2_color_expr,
+  )
+  line1 = takeaway_base.mark_text(
+      align='left', baseline='top', fontSize=12, color=_SIM_TEXT
+  ).encode(x=alt.value(0), y=alt.value(0), text='line1:N')
+  line1b = takeaway_base.mark_text(
+      align='left', baseline='top', fontSize=12, color=_SIM_TEXT
+  ).encode(x=alt.value(12), y=alt.value(17), text='line1b:N')
+  line2 = takeaway_base.mark_text(
+      align='left', baseline='top', fontSize=12, fontWeight=500
+  ).encode(
+      x=alt.value(0),
+      y=alt.value(38),
+      text='line2:N',
+      color=alt.Color('line2_color:N', scale=None),
+  )
+  return alt.layer(line1, line1b, line2).properties(
+      width=_SIM_WIDTH, height=_SIM_TAKEAWAY_HEIGHT
+  )
+
+
 def power_simulator_chart(
     simulator: report_data.PowerSimulator,
     *,
@@ -2297,14 +2446,16 @@ def power_simulator_chart(
 
   Returns:
     A `VConcatChart` with bound spend, target-iCPA, sidedness, and alpha
-    controls, optional cell selector pills, KPI scorecard, and bell-curve and
-    iCPA-power panels.
+    controls, optional cell selector pills, KPI scorecard, bell-curve and
+    iCPA-power panels, and live guardrail takeaway.
   """
   # The finer of the plan and the slider step, so small iCPAs never round to
-  # $0.00 and match the slider; plans of $0.50 and up keep 2 decimals.
+  # $0.00 and match the slider; plans of $0.50 and up keep 2 decimals. The
+  # scorecard, takeaway, and slider readout all share it.
   digits = report_text.icpd_digits(
       min(simulator.planning_cpic, simulator.cpic_slider.step), min_digits=2
   )
+  cpic_fmt = f',.{digits}f'
 
   pills_chart: alt.LayerChart | None = None
   cand_cells_map: dict[str, list[str]] | None = None
@@ -2330,6 +2481,9 @@ def power_simulator_chart(
   bell = _simulator_bell_panel(simulator, cells_base)
   icpa = _simulator_icpa_panel(
       simulator, cells_base, currency_symbol=currency_symbol
+  )
+  takeaway = _simulator_takeaway(
+      simulator, cells_base, cpic_fmt=cpic_fmt, currency_symbol=currency_symbol
   )
 
   spend_param = alt.param(
@@ -2383,6 +2537,7 @@ def power_simulator_chart(
       alt.vconcat(
           top_panel,
           alt.hconcat(bell, icpa, spacing=_SIM_PANEL_SPACING),
+          takeaway,
           spacing=_SIM_VCONCAT_SPACING,
       )
       .add_params(

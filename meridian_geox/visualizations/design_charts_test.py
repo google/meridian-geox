@@ -1653,9 +1653,9 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         {'x': 'independent', 'y': 'independent', 'color': 'independent'},
     )
 
-    # Top-level vconcat: scorecard, hconcat(bell, icpa).
-    self.assertLen(spec['vconcat'], 2)
-    scorecard, panels = spec['vconcat']
+    # Top-level vconcat: scorecard, hconcat(bell, icpa), takeaway.
+    self.assertLen(spec['vconcat'], 3)
+    scorecard, panels, takeaway = spec['vconcat']
     self.assertEqual(scorecard['width'], 940)
     self.assertEqual(scorecard['height'], 64)
     bell, icpa = panels['hconcat']
@@ -1685,6 +1685,8 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         icpa['layer'][0]['encoding']['y']['scale'], {'domain': [0, 1]}
     )
     self.assertEqual(icpa['layer'][3]['mark']['text'], 'Planning iCPA')
+    self.assertEqual(takeaway['width'], 940)
+    self.assertEqual(takeaway['height'], 59)
 
     calcs = _collect_calcs(spec)
     self.assertEqual(calcs['effective_spend'], {'sim_spend'})
@@ -1788,6 +1790,57 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertIn('" of treatment BAU"', spend80_sub)
     self.assertIn('"MDE "', spend80_sub)
     self.assertTrue(spend80_sub.endswith(": '')"))
+    # Substituted ternary in line1b must be parenthesized so `+` cannot bind
+    # tighter than `? :` in Vega expressions.
+    line1b = next(iter(calcs['line1b']))
+    self.assertStartsWith(
+        line1b, '"the chance of a conclusive result is " + (('
+    )
+    self.assertIn(')) + "; an 80% chance needs "', line1b)
+    (line2,) = calcs['line2']
+    self.assertIn('your $1.00 plan', line2)
+    # Guardrail cutoffs for planning iCPA 1.00 and starting spend 12,000, in
+    # the order the takeaway checks them, each followed by its own message
+    # before the next cutoff; the aligned message is the final fallback.
+    branches = [
+        ('sim_cpic < 0.4999999995 ?', 'Unrealistic iCPA'),
+        ('sim_cpic < 0.94999999905 ?', ') is below your $1.00 plan'),
+        ('sim_cpic > 2.000000002 ?', 'very conservative'),
+        ('datum.effective_spend > 24000.000024 ?', 'can deliver this volume'),
+        ('datum.effective_spend < 5999.999994 ?', 'reaches enough power'),
+        ('sim_cpic > 1.05000000105', 'conservative assumption'),
+    ]
+    starts = []
+    start = 0
+    for cutoff, _ in branches:
+      start = line2.index(cutoff, start)
+      starts.append(start)
+    starts.append(line2.index('aligns with your planning iCPA ($1.00)'))
+    for (_, message), start, next_start in zip(branches, starts, starts[1:]):
+      self.assertLess(line2.index(message, start), next_start, message)
+    # Currency mode drops the `% of BAU` clause from the first line.
+    (line1,) = calcs['line1']
+    self.assertStartsWith(line1, '"\\u2192 With " + ("$" + format(datum.spend')
+    self.assertIn('("campaign spend")', line1)
+    self.assertNotIn('of BAU', line1)
+    # Red below 0.5x the plan, orange for the other warnings, grey otherwise.
+    (line2_color,) = calcs['line2_color']
+    self.assertStartsWith(
+        line2_color, f'sim_cpic < 0.4999999995 ? "{charts.RED}" : (('
+    )
+    self.assertIn(
+        'sim_cpic < 0.94999999905 || sim_cpic > 2.000000002'
+        ' || datum.effective_spend > 24000.000024'
+        ' || datum.effective_spend < 5999.999994',
+        line2_color,
+    )
+    self.assertTrue(
+        line2_color.endswith(f'"{charts.ORANGE}" : "{charts.GREY_700}")')
+    )
+    self.assertEqual(
+        takeaway['layer'][2]['encoding']['color'],
+        {'field': 'line2_color', 'scale': None, 'type': 'nominal'},
+    )
 
   def test_multicell_bau_pct_adds_cell_pills_and_caps_go_dark(self):
     sim = self._make_simulator(
@@ -1833,7 +1886,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     )
     self.assertTrue(all('design_id' not in r for r in pill_rows))
 
-    # Non-user iCPA uses the "Design iCPA" label.
+    # Non-user iCPA uses "Design iCPA" label and heavy-up diminishing returns.
     icpa = spec['vconcat'][1]['hconcat'][1]
     self.assertEqual(icpa['layer'][3]['mark']['text'], 'Design iCPA')
 
@@ -1843,6 +1896,25 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         ' : sim_spend',
         calcs['effective_spend'],
     )
+    self.assertIn('changed spend', next(iter(calcs['line1'])))
+    self.assertIn('% of BAU)', next(iter(calcs['line1'])))
+    self.assertIn(
+        "format(datum.effective_spend, '.1~f')", next(iter(calcs['line1']))
+    )
+    self.assertIn('diminishing returns', next(iter(calcs['line2'])))
+    self.assertIn('the \\u20ac6.50 design iCPA', next(iter(calcs['line2'])))
+    # Spend checks compare against the starting spend capped per cell, like
+    # effective_spend, so a go-dark cell isn't stuck below 0.5x a heavy-up.
+    capped_start = (
+        '(isValid(datum.max_bau_pct) ? min(100.0, datum.max_bau_pct) : 100.0)'
+    )
+    for expr in (next(iter(calcs['line2'])), next(iter(calcs['line2_color']))):
+      self.assertIn(
+          f'datum.effective_spend > 2.000000002 * {capped_start}', expr
+      )
+      self.assertIn(
+          f'datum.effective_spend < 0.4999999995 * {capped_start}', expr
+      )
 
   def test_mixed_single_and_multicell_candidates_scope_pills_and_fallback(self):
     slider = report_data.SliderRange(
@@ -1915,6 +1987,8 @@ class PowerSimulatorChartTest(parameterized.TestCase):
             for rows in spec['datasets'].values()
         )
     )
+    calcs = _collect_calcs(spec)
+    self.assertIn('{USD}1.00', next(iter(calcs['line2'])))
 
   def test_single_cell_candidates_on_different_cells_have_no_pills(self):
     cells = (
@@ -1980,6 +2054,29 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         self.assertNotIn('"" +', expr)
 
   @parameterized.named_parameters(
+      ('no_fields', 'Plain text', {}, '"Plain text"'),
+      ('empty_template', '', {'x': 'datum.x'}, "''"),
+      ('unused_field', 'Only text', {'x': 'datum.x'}, '"Only text"'),
+      (
+          'unknown_token_stays_literal',
+          'A {y} B',
+          {'x': 'datum.x'},
+          '"A {y} B"',
+      ),
+      (
+          'parenthesized_ternary',
+          'Is {v}!',
+          {'v': "a ? 'x' : 'y'"},
+          '"Is " + (a ? \'x\' : \'y\') + "!"',
+      ),
+      ('field_only', '{v}', {'v': 'datum.v'}, '(datum.v)'),
+  )
+  def test_vega_format(
+      self, template: str, exprs: dict[str, str], expected: str
+  ):
+    self.assertEqual(design_charts._vega_format(template, **exprs), expected)
+
+  @parameterized.named_parameters(
       (
           'empty_currency_standard_cpic',
           '',
@@ -2039,6 +2136,12 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     hover_labels = _collect_calcs(spec)['cpic_label']
     self.assertLen(hover_labels, 2)
     self.assertTrue(all(want_hover_fmt in label for label in hover_labels))
+    # The takeaway shows the live iCPA at the slider step's precision too, so
+    # it never reads the same as the plan it is compared with.
+    sim_cpic_text = f'format(sim_cpic, "{want_hover_fmt}")'
+    takeaway_calcs = _collect_calcs(spec)
+    self.assertIn(sim_cpic_text, next(iter(takeaway_calcs['line1'])))
+    self.assertIn(sim_cpic_text, next(iter(takeaway_calcs['line2'])))
     # Missing treatment_conversions serializes cleanly as null (no NaN) and
     # guards the lift division.
     calcs = _collect_calcs(spec)
