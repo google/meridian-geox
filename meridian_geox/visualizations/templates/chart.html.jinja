@@ -17,7 +17,7 @@ limitations under the License.
 {# The page script embeds the chart (see summary.html.jinja), so it can share
    data across charts and follow the candidate selection. #}
 {% from "macros.html.jinja" import guide_inline, scope, takeaway_footer %}
-<chart {{ scope(report_view, candidate) }} class="geox-chart-frame{% if css_class %} {{ css_class }}{% endif %}">
+<chart {{ scope(report_view, candidate, hidden_for) }} class="geox-chart-frame{% if css_class %} {{ css_class }}{% endif %}">
   {% include "findings.html.jinja" %}
   <div class="geox-chart-content">
     <chart-embed id="{{ id }}"></chart-embed>

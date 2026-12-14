@@ -24,7 +24,7 @@ limitations under the License.
 {# Custom blocks may render this template without the takeaway fields. #}
 {% set candidate_descriptions = candidate_descriptions if candidate_descriptions is defined else none %}
 {% set reading_guide = reading_guide if reading_guide is defined else none %}
-<chart-table {% if id %}id="{{ id }}" {% endif %}{{ scope(report_view, candidate) }}>
+<chart-table {% if id %}id="{{ id }}" {% endif %}{{ scope(report_view, candidate, hidden_for) }}>
   {% include "findings.html.jinja" %}
   {% if title %}
     <div class="chart-table-title">{{ title }}</div>

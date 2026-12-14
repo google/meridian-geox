@@ -15,7 +15,7 @@ limitations under the License.
 #}
 
 {% from "macros.html.jinja" import scope, doc_link %}
-<div {{ scope(report_view, candidate) }}>
+<div {{ scope(report_view, candidate, hidden_for) }}>
   <div class="geox-callout geox-tone-{{ tone }}" role="note">
     {% if title %}<div class="geox-callout-title">{{ title }}</div>{% endif %}
     <div>{{ text }}{% for label, url in links %}{% if loop.first %} {% else %} · {% endif %}{{ doc_link(label, url) }}{% endfor %}</div>

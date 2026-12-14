@@ -135,7 +135,12 @@ class DesignSummarizerTest(absltest.TestCase):
     # No calendar without a start date, nor map without a map config.
     self.assertCountEqual(
         _extract_chart_specs(html),
-        ['exec-sensitivity-1', 'exec-sensitivity-2', 'tradeoff-chart'],
+        [
+            'exec-sensitivity-1',
+            'exec-sensitivity-2',
+            'tradeoff-chart',
+            'power-simulator',
+        ],
     )
 
   def test_summarize_default_goals_and_unscored_leading_design(self):

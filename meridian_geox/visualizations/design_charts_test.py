@@ -2077,6 +2077,148 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertEqual(design_charts._vega_format(template, **exprs), expected)
 
   @parameterized.named_parameters(
+      ('whole_step', 120.0, 0),
+      ('half_step', 0.5, 1),
+      ('quarter_step', 0.25, 2),
+      ('tiny_step_caps_at_four', 0.00002, 4),
+  )
+  def test_currency_spend_readout_decimals_follow_step(
+      self, step: float, want_decimals: int
+  ):
+    sim = dataclasses.replace(
+        self._make_simulator(),
+        spend_slider=report_data.SliderRange(
+            minimum=step, maximum=step * 300, step=step, initial=step * 100
+        ),
+    )
+    spec = _finite_spec(design_charts.power_simulator_chart(sim))
+    controls = spec['usermeta']['geoxControls']
+    self.assertEqual(controls['sim_spend']['decimals'], want_decimals)
+
+  def test_bau_pct_readout_shows_a_fractional_plans_decimal(self):
+    sim = dataclasses.replace(
+        self._make_simulator(
+            spend_mode='bau_pct',
+            shared_type=api.ExperimentType.HEAVY_UP,
+            has_heavy_up=True,
+        ),
+        spend_slider=report_data.SliderRange(
+            minimum=5.0, maximum=300.0, step=0.1, initial=35.5
+        ),
+    )
+    spec = _finite_spec(design_charts.power_simulator_chart(sim))
+    spend = spec['usermeta']['geoxControls']['sim_spend']
+    self.assertEqual((spend['decimals'], spend['suffix']), (1, '%'))
+
+  def test_bau_pct_readout_keeps_a_fractional_plan_on_a_coarse_step(self):
+    # Wide % of BAU ranges use whole-number steps on a 1-decimal grid.
+    sim = dataclasses.replace(
+        self._make_simulator(
+            spend_mode='bau_pct',
+            shared_type=api.ExperimentType.HEAVY_UP,
+            has_heavy_up=True,
+        ),
+        spend_slider=report_data.SliderRange(
+            minimum=6.5, maximum=542.5, step=2.0, initial=180.5
+        ),
+    )
+    spec = _finite_spec(design_charts.power_simulator_chart(sim))
+    spend = spec['usermeta']['geoxControls']['sim_spend']
+    self.assertEqual(spend['decimals'], 1)
+
+  def test_bau_pct_readout_gets_per_cell_caps(self):
+    sim = self._make_simulator(
+        spend_mode='bau_pct',
+        planning_cpic=6.5,
+        cpic_is_user_goal=False,
+        has_heavy_up=True,
+        shared_type=None,
+        multi_cell=True,
+    )
+    spend = _finite_spec(design_charts.power_simulator_chart(sim))[
+        'usermeta'
+    ]['geoxControls']['sim_spend']
+    want_caps: dict[str, dict[str, float]] = {}
+    for cell in sim.cells:
+      if cell.max_bau_pct is not None:
+        want_caps.setdefault(cell.design_id, {})[cell.cell] = cell.max_bau_pct
+    self.assertNotEmpty(want_caps)
+    self.assertEqual(spend['caps'], want_caps)
+    want_cells: dict[str, list[str]] = {}
+    for cell in sim.cells:
+      want_cells.setdefault(cell.design_id, []).append(cell.cell)
+    self.assertEqual(spend['cells'], want_cells)
+    self.assertEqual(spend['capLabel'], '{value} → {cap} max')
+
+  def test_uncapped_bau_pct_readout_has_no_caps(self):
+    sim = self._make_simulator(
+        spend_mode='bau_pct',
+        shared_type=api.ExperimentType.HEAVY_UP,
+        has_heavy_up=True,
+    )
+    spend = _finite_spec(design_charts.power_simulator_chart(sim))[
+        'usermeta'
+    ]['geoxControls']['sim_spend']
+    self.assertNotIn('caps', spend)
+
+  @parameterized.named_parameters(
+      ('currency', 'currency', True, '$', '', 12_000.0, 'Planning iCPA'),
+      ('bau_pct', 'bau_pct', False, '', '%', 100.0, 'Design iCPA'),
+  )
+  def test_control_formats_in_usermeta(
+      self,
+      spend_mode: report_data.SimulatorSpendMode,
+      cpic_is_user_goal: bool,
+      want_prefix: str,
+      want_suffix: str,
+      want_plan: float,
+      want_cpic_label: str,
+  ):
+    sim = self._make_simulator(
+        spend_mode=spend_mode,
+        planning_cpic=0.005,
+        cpic_is_user_goal=cpic_is_user_goal,
+        shared_type=(
+            api.ExperimentType.HOLDBACK
+            if spend_mode == 'currency'
+            else api.ExperimentType.GO_DARK
+        ),
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='$')
+    )
+    if spend_mode == 'bau_pct':
+      # The fixture's go-dark cells cap at 100% under a 300% slider maximum;
+      # test_bau_pct_readout_gets_per_cell_caps covers these keys.
+      spend = spec['usermeta']['geoxControls']['sim_spend']
+      self.assertEqual(
+          spend.pop('caps'), {'d1': {'cell_1': 100.0}, 'd2': {'cell_1': 100.0}}
+      )
+      del spend['cells'], spend['capLabel']
+    self.assertEqual(
+        spec['usermeta']['geoxControls'],
+        {
+            'sim_spend': {
+                'prefix': want_prefix,
+                'suffix': want_suffix,
+                'decimals': 0,
+                'plan': want_plan,
+                'planLabel': 'Planned spend',
+                'resetLabel': 'Reset',
+            },
+            'sim_cpic': {
+                'prefix': '$',
+                'suffix': '',
+                # The readout follows the 0.0001 slider step.
+                'decimals': 4,
+                'plan': 0.005,
+                'planLabel': want_cpic_label,
+                'resetLabel': 'Reset',
+            },
+        },
+    )
+
+  @parameterized.named_parameters(
       (
           'empty_currency_standard_cpic',
           '',

@@ -16,7 +16,7 @@ limitations under the License.
 
 {% from "macros.html.jinja" import scope, render_button %}
 {% set icons = {'pass': '✓', 'warn': '⚠', 'fail': '✗', 'info': 'ℹ'} %}
-<div {{ scope(report_view, candidate) }}>
+<div {{ scope(report_view, candidate, hidden_for) }}>
   {% if title|default %}<h3>{{ title }}</h3>{% endif %}
   {% if checks|default %}
   <ul class="geox-checks">

@@ -15,7 +15,7 @@ limitations under the License.
 #}
 
 {% from "macros.html.jinja" import scope %}
-<div {{ scope(report_view, candidate) }}>
+<div {{ scope(report_view, candidate, hidden_for) }}>
   {% set errors = errors|default(none) %}
   {% set warnings = warnings|default(none) %}
   {% set infos = infos|default(none) %}

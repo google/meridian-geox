@@ -19,7 +19,7 @@ limitations under the License.
 {%- set exec_cols = executive_columns|default(none) -%}
 {%- set has_full = full_cols is positive_int -%}
 {%- set has_exec = exec_cols is positive_int -%}
-<stats-section {{ scope(report_view, candidate) }}{% if has_full or has_exec %} class="geox-stats-grid{% if has_full %} geox-cols-full{% endif %}{% if has_exec %} geox-cols-exec{% endif %}" style="{% if has_full %}--geox-cols-full: {{ '%d'|format(full_cols) }};{% endif %}{% if has_exec %}--geox-cols-exec: {{ '%d'|format(exec_cols) }};{% endif %}"{% endif %}>
+<stats-section {{ scope(report_view, candidate, hidden_for) }}{% if has_full or has_exec %} class="geox-stats-grid{% if has_full %} geox-cols-full{% endif %}{% if has_exec %} geox-cols-exec{% endif %}" style="{% if has_full %}--geox-cols-full: {{ '%d'|format(full_cols) }};{% endif %}{% if has_exec %}--geox-cols-exec: {{ '%d'|format(exec_cols) }};{% endif %}"{% endif %}>
   {% for item in stats %} {# Each `item` is pre-rendered Markup, so autoescape keeps it. #}
     {{ item }}
   {% endfor %}

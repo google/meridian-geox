@@ -176,10 +176,13 @@ class _Scoped:
       (Full report only), or 'executive_only' (Executive view only).
     candidate: Design ID the spec belongs to, or None if it is shared by all
       candidates.
+    hidden_for: Design IDs whose selection hides the spec, e.g. candidates a
+      shared chart can't show.
   """
 
   report_view: ReportView = 'all_views'
   candidate: str | None = None
+  hidden_for: Sequence[str] = ()
 
 
 @dataclasses.dataclass(frozen=True)
@@ -772,9 +775,11 @@ class CustomBlockSpec(_Scoped):
   params: Mapping[str, Any] = dataclasses.field(default_factory=dict)
 
   def __post_init__(self):
-    # render() passes `report_view` and `candidate` as keyword arguments next
-    # to the params, so a param with either name would collide.
-    reserved = sorted({'report_view', 'candidate'} & set(self.params))
+    # render() passes the scoping fields as keyword arguments next to the
+    # params, so a param with any of those names would collide.
+    reserved = sorted(
+        {'report_view', 'candidate', 'hidden_for'} & set(self.params)
+    )
     if reserved:
       raise ValueError(f'CustomBlockSpec params use reserved keys: {reserved}.')
 
@@ -919,6 +924,7 @@ def _create_spec_html(
             **spec.params,
             report_view=spec.report_view,
             candidate=spec.candidate,
+            hidden_for=spec.hidden_for,
         )
     )
   template = template_env.get_template(_TEMPLATES[type(spec)])

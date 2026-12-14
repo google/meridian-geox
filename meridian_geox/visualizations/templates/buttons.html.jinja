@@ -16,7 +16,7 @@ limitations under the License.
 
 {% from "macros.html.jinja" import scope, render_button %}
 {% if buttons %}
-<div {{ scope(report_view, candidate) }}>
+<div {{ scope(report_view, candidate, hidden_for) }}>
   <div class="geox-buttons">
     {% for button in buttons %}
     {{ render_button(button) }}

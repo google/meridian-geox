@@ -1882,10 +1882,15 @@ class CandidateComparisonCardTest(parameterized.TestCase):
             ['candidate-table', 'tradeoff-chart'],
             ['largest-geos'],
             ['pretest-fit', 'aa-drift'],
+            'SectionSpec',
+            'power-simulator',
+            'CalloutSpec',
         ],
     )
 
-  def test_single_candidate_skips_the_comparison(self):
+  def test_single_candidate_skips_the_comparison_but_keeps_the_simulator(
+      self,
+  ):
     design_set = report_test_utils.make_design_set(n_candidates=1)
     card_spec, blocks = _comparison_card(
         design_set,
@@ -1893,9 +1898,17 @@ class CandidateComparisonCardTest(parameterized.TestCase):
         map_blocks=[formatter.TextSpec('Map'), formatter.TextSpec('Legend')],
     )
     self.assertIsNone(card_spec.cue)
-    # The map row and the pretest-series note stay; table and chart go.
+    # The map row and the pretest-series note stay, followed by the power
+    # simulator; the ranked table and tradeoff chart go.
     self.assertEqual(
-        _layout(blocks), [[['TextSpec', 'TextSpec']], 'TextSpec']
+        _layout(blocks),
+        [
+            [['TextSpec', 'TextSpec']],
+            'TextSpec',
+            'SectionSpec',
+            'power-simulator',
+            'CalloutSpec',
+        ],
     )
 
   def test_design_icpa_alone_is_not_named_as_a_goal(self):
@@ -2340,7 +2353,7 @@ class CandidateComparisonCardTest(parameterized.TestCase):
     )
     _, blocks = _comparison_card(no_config, report_data.DesignGoals())
     # The pretest fit stays; the AA drift needs the config's AA window.
-    self.assertEqual(_layout(blocks)[-1], ['pretest-fit'])
+    self.assertEqual(_layout(blocks)[-4], ['pretest-fit'])
 
   def test_candidates_without_series_say_why_their_charts_are_empty(self):
     plain = report_test_utils.make_design_set(
@@ -2371,10 +2384,17 @@ class CandidateComparisonCardTest(parameterized.TestCase):
     design_set = report_test_utils.make_design_set(n_candidates=2)
     _, blocks = _comparison_card(design_set, _default_goals(design_set))
     self.assertEqual(
-        _layout(blocks), [['candidate-table', 'tradeoff-chart'], 'TextSpec']
+        _layout(blocks),
+        [
+            ['candidate-table', 'tradeoff-chart'],
+            'TextSpec',
+            'SectionSpec',
+            'power-simulator',
+            'CalloutSpec',
+        ],
     )
     self.assertEqual(
-        blocks[-1],
+        blocks[1],
         formatter.TextSpec(report_text.NO_PRETEST_SERIES_NOTE, detail=True),
     )
 
@@ -2398,6 +2418,197 @@ class CandidateComparisonCardTest(parameterized.TestCase):
           summaries=[],
           names={},
       )
+
+
+def _simulator_blocks(
+    blocks: Sequence[formatter.Spec],
+) -> tuple[formatter.SectionSpec, formatter.ChartSpec, formatter.CalloutSpec]:
+  """The heading, chart, and tip of the power simulator among `blocks`."""
+  (start,) = [
+      k
+      for k, block in enumerate(blocks)
+      if isinstance(block, formatter.SectionSpec)
+      and block.title == report_text.SIMULATOR_TITLE
+  ]
+  heading = blocks[start]
+  (chart,) = [
+      block
+      for block in blocks[start:]
+      if isinstance(block, formatter.ChartSpec)
+      and block.id == 'power-simulator'
+  ]
+  (tip,) = [
+      block
+      for block in blocks[start:]
+      if isinstance(block, formatter.CalloutSpec)
+      and block.title == report_text.SIMULATOR_TIP_TITLE
+  ]
+  assert isinstance(heading, formatter.SectionSpec)
+  assert isinstance(chart, formatter.ChartSpec)
+  return heading, chart, tip
+
+
+class PowerSimulatorBlocksTest(absltest.TestCase):
+
+  def test_holdback_renders_heading_simulator_and_tip_in_order(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+    goals = _default_goals(design_set)
+    card = _comparison_card(design_set, goals)
+    blocks = _simulator_blocks(card[1])
+    heading, chart_spec, tip = blocks
+    for block in blocks:
+      self.assertEqual(block.report_view, 'full_only')
+    self.assertEqual(chart_spec.id, 'power-simulator')
+    self.assertEqual(chart_spec.css_class, 'geox-simulator')
+    self.assertEqual(chart_spec.reading_guide, report_text.SIMULATOR_GUIDE)
+    self.assertEqual(tip.tone, 'warning')
+    self.assertEqual(
+        tip.text, report_text.simulator_icpa_tip(has_heavy_up=False)
+    )
+    self.assertEqual(
+        [url for _, url in tip.links],
+        [
+            'https://developers.google.com/meridian/geox/troubleshooting',
+            (
+                'https://developers.google.com/meridian/geox/glossary'
+                '#cost_per_incremental_conversion_cpic'
+            ),
+        ],
+    )
+
+    summaries = report_data.design_summaries(design_set, goals)
+    html = _render_card(card, default_candidate=summaries[0].design_id)
+    # Heading renders above the simulator so `.vega-bindings` (CSS order: -1)
+    # sits below the heading and above the scorecard/charts.
+    heading_pos = html.index(
+        '<h3>What if the spend or target iCPA changes?</h3>'
+    )
+    chart_pos = html.index(
+        '<chart data-report-view="full_only"'
+        ' class="geox-chart-frame geox-simulator">'
+    )
+    tip_pos = html.index('geox-callout geox-tone-warning')
+    self.assertLess(heading_pos, chart_pos)
+    self.assertLess(chart_pos, tip_pos)
+    self.assertIn(heading.title, html)
+    self.assertIn('Setting the target iCPA.', html)
+    self.assertIn('How to choose it', html)
+    self.assertIn('Glossary: iCPA', html)
+
+    specs = _extract_chart_specs(html)
+    self.assertIn('power-simulator', specs)
+    param_names = {p['name'] for p in specs['power-simulator']['params']}
+    self.assertEqual(
+        param_names,
+        {
+            'sim_spend',
+            'sim_cpic',
+            'sim_sided',
+            'sim_alpha',
+            'geox_selected_design',
+        },
+    )
+
+  def test_multicell_heavy_up_includes_diminishing_returns_and_cell_pills(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2,
+        types=[api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+        include_metrics=True,
+    )
+    goals = report_data.DesignGoals(target_cpic=6.5)
+    _, blocks = design_cards.candidate_comparison_card(
+        design_set,
+        goals=goals,
+        summaries=report_data.design_summaries(design_set, goals),
+        names={},
+        currency_symbol='€',
+    )
+    _, chart_spec, tip = _simulator_blocks(blocks)
+    self.assertEqual(
+        tip.text, report_text.simulator_icpa_tip(has_heavy_up=True)
+    )
+    spec = json.loads(chart_spec.chart_json)
+    params = {p['name']: p for p in spec['params']}
+    self.assertIn('sim_cell', params)
+    self.assertEqual(
+        params['sim_spend']['bind']['name'],
+        'Spend changed (% of treatment-geo BAU): ',
+    )
+
+  def test_pure_go_dark_omits_diminishing_returns(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[api.ExperimentType.GO_DARK],
+        target_budget=None,
+        include_metrics=True,
+    )
+    goals = report_data.DesignGoals()
+    _, blocks = design_cards.candidate_comparison_card(
+        design_set,
+        goals=goals,
+        summaries=report_data.design_summaries(design_set, goals),
+        names={},
+    )
+    _, chart_spec, tip = _simulator_blocks(blocks)
+    self.assertEqual(
+        tip.text, report_text.simulator_icpa_tip(has_heavy_up=False)
+    )
+    spec = json.loads(chart_spec.chart_json)
+    params = {p['name']: p for p in spec['params']}
+    self.assertEqual(
+        params['sim_spend']['bind']['name'],
+        'Spend paused (% of treatment-geo BAU): ',
+    )
+    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target iCPA: ')
+
+  def test_skipped_candidate_gets_a_scoped_unavailable_note(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    first = list(design_set.designs)[0]
+    metrics = cast(pd.DataFrame, design_set.design_metrics).copy()
+    metrics.loc[metrics['design_id'] == first, 'mde_abs'] = 0.0
+    design_set = dataclasses.replace(design_set, design_metrics=metrics)
+    goals = _default_goals(design_set)
+    # Keep the skipped candidate first, as if it had ranked best.
+    summaries = sorted(
+        report_data.design_summaries(design_set, goals),
+        key=lambda summary: summary.design_id != first,
+    )
+    _, blocks = design_cards.candidate_comparison_card(
+        design_set, goals=goals, summaries=summaries, names={}
+    )
+    notes = [
+        block
+        for block in blocks
+        if isinstance(block, formatter.CalloutSpec)
+        and block.text == report_text.SIMULATOR_UNAVAILABLE_NOTE
+    ]
+    # Only the skipped candidate gets the note, shown while it is selected,
+    # right under the heading and above the (empty) chart.
+    self.assertLen(notes, 1)
+    heading, chart, _ = _simulator_blocks(blocks)
+    note_at = blocks.index(notes[0])
+    self.assertEqual(blocks.index(heading) + 1, note_at)
+    self.assertLess(note_at, blocks.index(chart))
+    self.assertEqual(notes[0].candidate, first)
+    self.assertEqual(notes[0].report_view, 'full_only')
+    # The chart and tip hide while the skipped candidate is selected, so it
+    # never shows controls over an empty chart.
+    _, chart, tip = _simulator_blocks(blocks)
+    self.assertEqual(chart.hidden_for, (first,))
+    self.assertEqual(tip.hidden_for, (first,))
+
+  def test_unavailable_simulator_is_left_out(self):
+    design_set = report_test_utils.with_metric(
+        report_test_utils.make_design_set(n_candidates=1),
+        'cell_1',
+        'mde_abs',
+        0.0,
+    )
+    _, blocks = _comparison_card(design_set, report_data.DesignGoals())
+    self.assertNotIn('power-simulator', _layout(blocks))
+    self.assertNotIn('SectionSpec', _layout(blocks))
 
 
 if __name__ == '__main__':

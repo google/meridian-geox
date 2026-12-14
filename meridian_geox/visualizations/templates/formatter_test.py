@@ -891,7 +891,42 @@ class CreateSummaryHtmlTest(absltest.TestCase):
     self.assertIn('/^https:\\/\\//.test(url)', html)
     self.assertIn("SELECTION_SIGNAL = 'geox_selected_design'", html)
     self.assertIn('.vega-bindings', html)
+    self.assertIn('(spec.usermeta || {}).geoxControls', html)
+    self.assertIn("output.className = 'geox-control-value'", html)
+    # The label points at the slider only; outputs and buttons go beside it.
+    self.assertIn('label.htmlFor = input.id', html)
+    self.assertIn('output.htmlFor = input.id', html)
+    self.assertIn("'geox-control-' + chartId + '-' + input.name", html)
+    self.assertIn('bind.appendChild(output)', html)
+    self.assertIn('input.focus({preventScroll: true})', html)
+    # A styling failure keeps Vega's controls and the chart.
+    self.assertRegex(html, r'try \{\s*styleControls\(bindings, ')
+    self.assertRegex(
+        html, r'geoxControls \|\| \{\}, id\);\s*\} catch \(e\) \{\}'
+    )
+    # Capped cells show the cap in the spend readout and follow the active
+    # candidate and cell.
+    self.assertIn("view.signal('sim_cell')", html)
+    self.assertIn("[SELECTION_SIGNAL, 'sim_cell']", html)
+    # Shared blocks listed in data-hidden-for hide while one is selected.
+    self.assertIn("querySelectorAll('[data-hidden-for]')", html)
     self.assertNotIn('innerHTML', html)
+
+  def test_hidden_for_renders_an_escaped_json_attribute(self):
+    html = _render([
+        _chart_spec(hidden_for=('d1', "d'2")),
+        formatter.CalloutSpec(text='Tip', hidden_for=('d1',)),
+        formatter.TextSpec(text='Shared'),
+    ])
+    self.assertIn("""data-hidden-for='["d1", "d\\u00272"]'""", html)
+    self.assertIn("""data-hidden-for='["d1"]'""", html)
+    self.assertEqual(html.count('data-hidden-for='), 2)
+
+  def test_custom_block_reserves_hidden_for(self):
+    with self.assertRaisesRegex(ValueError, 'hidden_for'):
+      formatter.CustomBlockSpec(
+          template='x.html.jinja', params={'hidden_for': 1}
+      )
 
   def test_table_reading_guide(self):
     html = _render([

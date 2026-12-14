@@ -3519,6 +3519,16 @@ SIMULATOR_TEST_OPTIONS = (
     ('TWO_SIDED', '2-sided'),
 )
 SIMULATOR_ALPHA_CONTROL_LABEL = 'Alpha (confidence): '
+SIMULATOR_PLANNED_SPEND_LABEL = 'Planned spend'
+SIMULATOR_RESET_LABEL = 'Reset'
+# Spend readout when the active cell caps the slider value, e.g. a
+# go-dark cell at 100% of BAU: '200% → 100% max'.
+SIMULATOR_CAPPED_READOUT = '{value} → {cap} max'
+SIMULATOR_UNAVAILABLE_NOTE = (
+    "The simulator can't show this candidate because its MDE could not be"
+    ' evaluated for every cell. Select another candidate to try other spends'
+    ' and target iCPAs.'
+)
 
 SIMULATOR_KPI_TITLES = (
     'CONCLUSIVE-RESULT CHANCE',

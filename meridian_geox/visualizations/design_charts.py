@@ -2432,6 +2432,84 @@ def _simulator_takeaway(
   )
 
 
+def _grid_decimals(*values: float) -> int:
+  """Decimals, up to 4, that show every one of `values` exactly."""
+  decimals = 0
+  for value in values:
+    if float(value).is_integer():
+      continue
+    fraction = f'{value:.8f}'.rstrip('0').partition('.')[2]
+    # Values too small to show in 8 decimals also get 4.
+    decimals = max(decimals, min(4, len(fraction)) if fraction else 4)
+  return decimals
+
+
+def _simulator_control_formats(
+    simulator: report_data.PowerSimulator,
+    *,
+    cpic_digits: int,
+    currency_symbol: str,
+) -> dict[str, dict[str, object]]:
+  """Display formats of the spend and iCPA sliders, keyed by param name.
+
+  The report script reads them from the chart's `usermeta` to show each
+  slider's live value, range, and plan marker in the report's style.
+
+  Args:
+    simulator: Simulator inputs and slider ranges.
+    cpic_digits: Decimal digits of the live target-iCPA readout.
+    currency_symbol: Currency prefix of spends and iCPAs.
+
+  Returns:
+    `{'sim_spend': {...}, 'sim_cpic': {...}}` with each slider's prefix,
+    suffix, decimals, plan value, and labels; in `% of BAU` mode, the spend
+    entry also has per-cell caps when any cell is capped.
+  """
+  bau_pct = simulator.spend_mode == 'bau_pct'
+  spend_slider = simulator.spend_slider
+  spend: dict[str, object] = {
+      'prefix': '' if bau_pct else currency_symbol,
+      'suffix': '%' if bau_pct else '',
+      # Every grid value is the minimum plus whole steps, so the step, the
+      # minimum, and the plan set the decimals (e.g. a 180.5% plan on a
+      # 2-point step still reads 180.5%, like the takeaway).
+      'decimals': _grid_decimals(
+          spend_slider.step, spend_slider.minimum, spend_slider.initial
+      ),
+      'plan': spend_slider.initial,
+      'planLabel': report_text.SIMULATOR_PLANNED_SPEND_LABEL,
+      'resetLabel': report_text.SIMULATOR_RESET_LABEL,
+  }
+  if bau_pct:
+    # Cells capped below the slider's maximum (go-dark cells at 100% of BAU),
+    # so the readout can show the cap the charts apply to the active cell.
+    caps: dict[str, dict[str, float]] = {}
+    for cell in simulator.cells:
+      if cell.max_bau_pct is not None and (
+          cell.max_bau_pct < spend_slider.maximum
+      ):
+        caps.setdefault(cell.design_id, {})[cell.cell] = cell.max_bau_pct
+    if caps:
+      spend['caps'] = caps
+      # The chart falls back to a candidate's first cell when the picked
+      # cell isn't one of its own; the readout does the same.
+      spend['cells'] = _candidate_cells_map(simulator)
+      spend['capLabel'] = report_text.SIMULATOR_CAPPED_READOUT
+  return {
+      'sim_spend': spend,
+      'sim_cpic': {
+          'prefix': currency_symbol,
+          'suffix': '',
+          'decimals': cpic_digits,
+          'plan': simulator.planning_cpic,
+          'planLabel': report_text.simulator_cpic_rule_label(
+              cpic_is_user_goal=simulator.cpic_is_user_goal
+          ),
+          'resetLabel': report_text.SIMULATOR_RESET_LABEL,
+      },
+  }
+
+
 def power_simulator_chart(
     simulator: report_data.PowerSimulator,
     *,
@@ -2544,4 +2622,13 @@ def power_simulator_chart(
           spend_param, cpic_param, sided_param, alpha_param, design_param
       )
       .resolve_scale(x='independent', y='independent', color='independent')
+      .properties(
+          usermeta={
+              'geoxControls': _simulator_control_formats(
+                  simulator,
+                  cpic_digits=digits,
+                  currency_symbol=currency_symbol,
+              )
+          }
+      )
   )

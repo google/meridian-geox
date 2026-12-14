@@ -2062,6 +2062,86 @@ def _pretest_check_blocks(
   ]
 
 
+def _power_simulator_blocks(
+    design_set: api.DesignSet,
+    *,
+    goals: report_data.DesignGoals,
+    summaries: Sequence[report_data.CandidateSummary],
+    currency_symbol: str,
+) -> tuple[formatter.Spec, ...]:
+  """Builds the `What if the spend or target iCPA changes?` blocks.
+
+  Args:
+    design_set: Output of `run_design`.
+    goals: The goals that `summaries` were ranked against.
+    summaries: Ranked candidates from `report_data.design_summaries`.
+    currency_symbol: Currency prefix of spends and iCPAs.
+
+  Returns:
+    The `full_only` heading, a note for each candidate the simulator skips
+    (shown only while that candidate is selected, since its chart is empty),
+    the simulator chart, and the target-iCPA tip; or `()` when no candidate
+    has usable simulator inputs. The heading comes first so the simulator
+    controls sit under it.
+  """
+  simulator = report_data.power_simulator(design_set, summaries, goals)
+  if simulator is None:
+    return ()
+  chart = design_charts.power_simulator_chart(
+      simulator, currency_symbol=currency_symbol
+  )
+  simulated = {cell.design_id for cell in simulator.cells}
+  skipped = tuple(
+      summary.design_id
+      for summary in summaries
+      if summary.design_id not in simulated
+  )
+  skipped_notes = tuple(
+      formatter.CalloutSpec(
+          text=report_text.SIMULATOR_UNAVAILABLE_NOTE,
+          tone='info',
+          candidate=design_id,
+          report_view='full_only',
+      )
+      for design_id in skipped
+  )
+  return (
+      formatter.SectionSpec(
+          title=report_text.SIMULATOR_TITLE, report_view='full_only'
+      ),
+      # A skipped candidate shows only its note; the chart and tip hide
+      # while it is selected.
+      *skipped_notes,
+      formatter.ChartSpec(
+          id='power-simulator',
+          chart_json=charts.to_json(chart),
+          reading_guide=report_text.SIMULATOR_GUIDE,
+          css_class='geox-simulator',
+          report_view='full_only',
+          hidden_for=skipped,
+      ),
+      formatter.CalloutSpec(
+          title=report_text.SIMULATOR_TIP_TITLE,
+          text=report_text.simulator_icpa_tip(
+              has_heavy_up=simulator.has_heavy_up
+          ),
+          tone='warning',
+          links=(
+              (
+                  report_text.SIMULATOR_CHOOSE_LINK_LABEL,
+                  report_text.DOCS_TROUBLESHOOTING,
+              ),
+              (
+                  report_text.SIMULATOR_GLOSSARY_LINK_LABEL,
+                  report_text.DOCS_GLOSSARY_CPIC,
+              ),
+          ),
+          report_view='full_only',
+          hidden_for=skipped,
+      ),
+  )
+
+
 def candidate_comparison_card(
     design_set: api.DesignSet,
     *,
@@ -2071,11 +2151,13 @@ def candidate_comparison_card(
     map_blocks: Sequence[formatter.Spec] = (),
     currency_symbol: str = '',
 ) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
-  """Builds Card 3a (`Compare candidate designs`) of the design report.
+  """Builds Card 3 (`Compare candidate designs`) of the design report.
 
   Every block follows the candidate selected in the ranked table or the
   tradeoff chart. A single candidate has nothing to compare, so its card has
-  no cue, ranked table, or tradeoff chart.
+  no cue, ranked table, or tradeoff chart. The power simulator (Card 3b)
+  ends the card so users can test what-if spend and iCPA values for the
+  selected candidate after reviewing it.
 
   Args:
     design_set: Output of `run_design`.
@@ -2123,6 +2205,13 @@ def candidate_comparison_card(
       comparison,
       formatter.RowSpec(geo_blocks) if any(geo_blocks) else None,
       *_pretest_check_blocks(designs, metrics),
+      # The what-if simulator (Card 3b) closes the card.
+      *_power_simulator_blocks(
+          design_set,
+          goals=goals,
+          summaries=summaries,
+          currency_symbol=currency_symbol,
+      ),
   ]
   return (
       formatter.CardSpec(

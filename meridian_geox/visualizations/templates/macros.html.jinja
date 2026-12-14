@@ -15,8 +15,9 @@ limitations under the License.
 #}
 
 {# Shared macros for the GeoX templates. #}
-{% macro scope(report_view, candidate=None) -%}
-data-report-view="{{ report_view }}"{% if candidate %} data-candidate="{{ candidate }}"{% endif %}
+{# `hidden_for` is JSON in a single-quoted attribute; tojson escapes `'`. #}
+{% macro scope(report_view, candidate=None, hidden_for=()) -%}
+data-report-view="{{ report_view }}"{% if candidate %} data-candidate="{{ candidate }}"{% endif %}{% if hidden_for %} data-hidden-for='{{ hidden_for|list|tojson }}'{% endif %}
 {%- endmacro %}
 {# "How to read": a popover in the Full report (see summary.html.jinja). #}
 {% macro guide_tip(owner_id, reading_guide) -%}
