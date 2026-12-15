@@ -1437,6 +1437,7 @@ class RegionsSplitCardTest(parameterized.TestCase):
 
 
 _ICPD = report_text.AnalysisText().words.icpd_metric
+_ICPD_NO_ICPA = report_text.AnalysisText().words.icpd_metric_no_icpa
 _GO_DARK_HEAVY_UP = {
     'cell_1': api.ExperimentType.GO_DARK,
     'cell_2': api.ExperimentType.HEAVY_UP,
@@ -1538,7 +1539,8 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
   def test_executive_icpd_edge_cases(self):
     result = _analysis_result(self.design)
     text, _ = self._executive(report_test_utils.with_degenerate_icpd(result))
-    self.assertIn(f'{_ICPD} — not estimable 0.500', text)
+    self.assertIn(f'{_ICPD_NO_ICPA} — not estimable 0.500', text)
+    self.assertNotIn('iCPA = 1 / iCPD', text)
     icpd = api.Estimate(0.5, 0.3, math.inf, 0.1, 0.01)  # One-sided test.
     text, _ = self._executive(dataclasses.replace(result, results={
         c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
@@ -1555,6 +1557,13 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ' significant decrease of ~1.0k conversions', text
     )
     self.assertIn('NEEDS REVIEW A statistically significant decrease', text)
+    # A significant decrease has negative usable iCPD; show non-estimable iCPA.
+    self.assertIn('Cost per extra conversion — needs a significant lift', text)
+    self.assertIn('iCPA = campaign spend ÷ extra conversions.', text)
+    self.assertIn(
+        f'{report_text.AnalysisText().words.efficiency_metric} — not estimable',
+        text,
+    )
 
   def test_executive_too_early(self):
     text, _ = self._executive(
@@ -1593,6 +1602,100 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         'No spend data was passed',
     ):
       self.assertIn(expected, text)
+
+  def test_executive_no_lift_negative_icpd(self):
+    neg_result = _analysis_result(
+        self.design, lift=-100, half_width=400, icpd=-1.14
+    )
+    readouts = report_data.cell_readouts(neg_result)
+    self.assertIsNone(readouts[0].efficiency)
+    text_helper = report_text.AnalysisText(currency_symbol='$')
+    _, blocks = analysis_cards.executive_summary_card(
+        neg_result, readouts, text=text_helper
+    )
+    stats = _stats(blocks)
+    self.assertLen(stats, 5)
+    self.assertEqual(
+        (stats[3].title, stats[3].stat, stats[3].detail),
+        ('Cost per extra conversion', '—', 'needs a significant lift'),
+    )
+    rendered, html = self._executive(neg_result)
+    self.assertIn('Cost per extra conversion — needs a significant lift',
+                  rendered)
+    self.assertIn('iCPA = campaign spend ÷ extra conversions.', rendered)
+    self.assertEqual(html.count('<stats-section'), 2)
+    (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+    self.assertEqual(
+        list(table.row_values[0][:2]),
+        [text_helper.words.efficiency_metric, '— not estimable'],
+    )
+    (buttons,) = [b for b in blocks if isinstance(b, formatter.ButtonsSpec)]
+    csv_metrics = [
+        row['metric']
+        for row in csv.DictReader(buttons.buttons[0].payload.splitlines())
+    ]
+    self.assertNotIn('icpa', csv_metrics)
+    self.assertIn('icpd', csv_metrics)
+
+  def test_executive_significant_lift_negative_icpd(self):
+    # A lift while spend fell: iCPD < 0, so the iCPA is not estimable.
+    result = _analysis_result(self.design, icpd=-0.5)
+    (readout,) = readouts = report_data.cell_readouts(result)
+    self.assertTrue(readout.significant)
+    self.assertIsNone(readout.efficiency)
+    _, blocks = analysis_cards.executive_summary_card(
+        result, readouts, text=report_text.AnalysisText(currency_symbol='$')
+    )
+    stats = _stats(blocks)
+    self.assertEqual(stats[0].stat, 'YES')
+    self.assertEqual(
+        (stats[3].title, stats[3].stat, stats[3].detail),
+        ('Cost per extra conversion', '—', 'needs a positive iCPD'),
+    )
+    rendered, _ = self._executive(result)
+    self.assertIn('iCPA = campaign spend ÷ extra conversions.', rendered)
+    self.assertNotIn('needs a significant lift', rendered)
+    (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+    self.assertEqual(
+        list(table.row_values[0][:2]),
+        [report_text.AnalysisText().words.efficiency_metric, '— not estimable'],
+    )
+
+  def test_icpd_row_names_icpa_formula_only_next_to_an_icpa(self):
+    for result, expected in (
+        # Significant lift, positive iCPD: the iCPA is estimated.
+        (_analysis_result(self.design), _ICPD),
+        # No significant lift, positive iCPD: the iCPA is not estimable.
+        (_analysis_result(self.design, lift=100, half_width=400),
+         _ICPD_NO_ICPA),
+        # No significant lift, negative iCPD.
+        (_analysis_result(self.design, lift=-100, half_width=400, icpd=-1.14),
+         _ICPD_NO_ICPA),
+        # Significant lift, negative iCPD.
+        (_analysis_result(self.design, icpd=-0.5), _ICPD_NO_ICPA),
+    ):
+      _, blocks = analysis_cards.executive_summary_card(
+          result,
+          report_data.cell_readouts(result),
+          text=report_text.AnalysisText(currency_symbol='$'),
+      )
+      (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+      names = [str(row[0]) for row in table.row_values]
+      self.assertIn(expected, names)
+      self.assertEqual(sum(n.startswith('iCPD (') for n in names), 1)
+
+  def test_executive_no_icpa_without_usable_icpd(self):
+    text_helper = report_text.AnalysisText(currency_symbol='$')
+    for omitted in (
+        _analysis_result(self.design, lift=-100, half_width=400, icpd=None),
+        report_test_utils.with_degenerate_icpd(
+            _analysis_result(self.design, lift=-100, half_width=400)
+        ),
+    ):
+      omitted_text, _ = self._executive(omitted)
+      self.assertNotIn('Cost per extra conversion', omitted_text)
+      self.assertNotIn('iCPA = campaign spend', omitted_text)
+      self.assertNotIn(text_helper.words.efficiency_metric, omitted_text)
 
   def test_executive_multicell(self):
     geos = report_test_utils.locations(10)

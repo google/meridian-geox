@@ -1376,6 +1376,8 @@ INCOMPLETE_NOTE = (
 )
 IMPLIED_SPEND_DETAIL = 'implied by the estimates, no interval'
 EFFICIENCY_NOT_ESTIMABLE = 'needs a significant lift'
+# A significant lift with a negative iCPD has no meaningful iCPA.
+EFFICIENCY_NEEDS_POSITIVE_ICPD = 'needs a positive iCPD'
 ESTIMATES_TOGGLE = 'Show confidence intervals and p-values'
 ESTIMATES_NOTE = 'Key metrics first.'
 EXECUTION_TITLE = 'Observed spend during the test'
@@ -1432,6 +1434,8 @@ class _ValueText:
     efficiency_tile: Title of the efficiency tile.
     formula: Efficiency definition; '{spend}' takes the spend term.
     icpd_metric: Name of the iCPD row of the estimates table.
+    icpd_metric_no_icpa: Name of the iCPD row when the iCPA is not
+      estimable, without the 'iCPA = 1 / iCPD' hint.
     how: 'How many' or 'How much', for the effect totals chart title.
     totals_verb: Verb for the observed total, e.g. 'converted'.
   """
@@ -1442,6 +1446,7 @@ class _ValueText:
   efficiency_tile: str
   formula: str
   icpd_metric: str
+  icpd_metric_no_icpa: str
   how: str
   totals_verb: str
 
@@ -1456,6 +1461,7 @@ _VALUE_TEXT: Mapping[bool, _ValueText] = types.MappingProxyType({
         icpd_metric=(
             'iCPD (incremental conversions per unit of spend; iCPA = 1 / iCPD)'
         ),
+        icpd_metric_no_icpa='iCPD (incremental conversions per unit of spend)',
         how='How many',
         totals_verb='converted',
     ),
@@ -1465,6 +1471,7 @@ _VALUE_TEXT: Mapping[bool, _ValueText] = types.MappingProxyType({
         efficiency_tile='Return per unit of spend',
         formula='iROAS = incremental conversion value ÷ {spend}.',
         icpd_metric=_IROAS_METRIC,
+        icpd_metric_no_icpa=_IROAS_METRIC,
         how='How much',
         totals_verb='generated',
     ),

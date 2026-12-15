@@ -558,6 +558,11 @@ def _cell_result(r: report_data.CellReadout) -> report_text.CellResult:
   )
 
 
+def _shows_efficiency(r: report_data.CellReadout) -> bool:
+  """Whether Card 1 shows the efficiency tile, estimates row, and formula."""
+  return r.efficiency is not None or report_data.icpd_usable(r.metrics.icpd)
+
+
 def _tiles(
     r: report_data.CellReadout,
     text: report_text.AnalysisText,
@@ -614,10 +619,14 @@ def _tiles(
         detail=text.target_phrase(point) or text.words.label,
         detail_tone=_GOAL_TONE[text.meets_target(point)],
     ))
-  elif r.efficiency is not None:
+  elif _shows_efficiency(r):
     tiles.append(formatter.StatsSpec(
         prefix + text.words.efficiency_tile, '—',
-        detail=report_text.EFFICIENCY_NOT_ESTIMABLE,
+        detail=(
+            report_text.EFFICIENCY_NEEDS_POSITIVE_ICPD
+            if r.significant
+            else report_text.EFFICIENCY_NOT_ESTIMABLE
+        ),
     ))
   if r.spend is not None:
     terms = report_text.spend_terms(r.check.experiment_type)
@@ -659,7 +668,7 @@ def _estimate_rows(
     p_value = f'{metrics.lift.p_value:.3f}'
     # In value mode the iROAS (= iCPD) row stays first, even when it is not
     # estimable.
-    if r.efficiency is not None or (
+    if _shows_efficiency(r) or (
         text.response_is_value and metrics.icpd is not None
     ):
       shown = '— not estimable'
@@ -679,7 +688,11 @@ def _estimate_rows(
       shown = '— not estimable'
       if report_data.icpd_usable(icpd):
         shown = interval([_icpd_text(v) for v in (point, *sorted((low, high)))])
-      add(r, text.words.icpd_metric, shown, f'{icpd.p_value:.3f}')
+      # 'iCPA = 1 / iCPD' only helps next to an estimated iCPA.
+      name = text.words.icpd_metric_no_icpa
+      if r.efficiency is not None and r.significant:
+        name = text.words.icpd_metric
+      add(r, name, shown, f'{icpd.p_value:.3f}')
     if r.spend is not None:
       terms = report_text.spend_terms(r.check.experiment_type)
       add(r, terms.label, text.short(abs(r.spend)))
@@ -847,7 +860,7 @@ def executive_summary_card(
         tone='info',
     ))
   # The callout title carries the bold 'iCPA' (style.css shows it inline).
-  if any(r.efficiency is not None for r in readouts):
+  if any(_shows_efficiency(r) for r in readouts):
     label, _, formula = text.formula(
         None if multi else readouts[0].check.experiment_type
     ).partition(' ')
