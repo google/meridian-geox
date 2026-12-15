@@ -312,11 +312,24 @@ def efficiency_pair_digits(
   return value_digits, target_digits
 
 
+# Feasibility band thresholds and float tolerance, shared with design_charts.
+CHANCE_HIGH = 0.8
+CHANCE_MEDIUM = 0.5
+CHANCE_TOL = 1e-9
+CHANCE_HIGH_CUT = CHANCE_HIGH - CHANCE_TOL
+CHANCE_MEDIUM_CUT = CHANCE_MEDIUM - CHANCE_TOL
+# One unit of the 2nd decimal of a percent (0.01 percentage points).
+_CHANCE_CLAMP_STEP = 1e-4
+
+
 def chance_text(chance: Optional[float]) -> str:
   """Chance as a percent ('64%') that never rounds onto the 50% or 80% band.
 
-  Adds digits while the rounded value would reach a band threshold the chance
-  is below (0.796 -> '79.6%'), like `threshold_number`.
+  Values within `CHANCE_TOL` of a band threshold format at the threshold
+  ('80%' / '50%'), matching `chance_tier`. Values strictly below the cutoff add
+  up to two decimal digits while rounding would reach the band (0.796 ->
+  '79.6%') and clamp to 0.01 percentage points below it ('79.99%' / '49.99%')
+  when two decimals would still round onto the threshold.
 
   Args:
     chance: Probability in [0, 1], or None/NaN if unknown.
@@ -326,14 +339,24 @@ def chance_text(chance: Optional[float]) -> str:
   """
   if chance is None or not math.isfinite(chance):
     return _non_finite(chance)
-  digits = 0
-  for threshold in (0.5, 0.8):
-    while (
-        digits < 2 and chance < threshold
-        and float(f'{chance * 100:.{digits}f}') >= threshold * 100
-    ):
-      digits += 1
-  return format_percent(chance, digits)
+  for threshold, cutoff in (
+      (CHANCE_MEDIUM, CHANCE_MEDIUM_CUT),
+      (CHANCE_HIGH, CHANCE_HIGH_CUT),
+  ):
+    if cutoff <= chance < threshold:
+      return format_percent(threshold, 0)
+    if chance < cutoff:
+      digits = 0
+      while (
+          digits < 2
+          and float(f'{chance * 100:.{digits}f}') >= threshold * 100
+      ):
+        digits += 1
+      if digits == 2 and float(f'{chance * 100:.2f}') >= threshold * 100:
+        return format_percent(threshold - _CHANCE_CLAMP_STEP, 2)
+      if digits > 0:
+        return format_percent(chance, digits)
+  return format_percent(chance, 0)
 
 
 def fit_detail(r2: float, minimum: float) -> str:
@@ -827,13 +850,20 @@ def spend_definition(
   return spend_terms(experiment_type).label, _SPEND_DEFINITIONS[experiment_type]
 
 
-def chance_tier(chance: float) -> str:
-  """Returns `'high'`, `'medium'`, or `'low'` for a probability in `[0, 1]`."""
+def chance_tier(chance: float) -> Literal['high', 'medium', 'low']:
+  """Returns `'high'`, `'medium'`, or `'low'` for a probability in `[0, 1]`.
+
+  Values within `CHANCE_TOL` below 0.8 or 0.5 count as that band, matching
+  `chance_text` and the Power Simulator.
+
+  Args:
+    chance: Finite detection probability in `[0, 1]`.
+  """
   if not math.isfinite(chance):
     raise ValueError(f'chance must be finite, got {chance}.')
-  if chance >= 0.8:
+  if chance >= CHANCE_HIGH_CUT:
     return 'high'
-  if chance >= 0.5:
+  if chance >= CHANCE_MEDIUM_CUT:
     return 'medium'
   return 'low'
 
@@ -1069,7 +1099,11 @@ def launch_plan_steps(
     timing += ', then return all regions to business-as-usual for the cooldown'
   steps.append(timing + '.')
 
-  if chance is not None and chance < 0.8:
+  if (
+      chance is not None
+      and math.isfinite(chance)
+      and chance_tier(chance) != 'high'
+  ):
     steps.append(
         'To increase the chance of a clear readout before launch, consider a'
         ' larger spend change, a longer test window, or relaxing your'

@@ -119,8 +119,16 @@ class HelperTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('below_high', 0.796, '79.6%'),
+      ('below_high_two_digits', 0.7999, '79.99%'),
+      ('below_high_clamped', 0.79996, '79.99%'),
+      ('below_high_beyond_tol', 0.8 - 1e-8, '79.99%'),
+      ('below_high_within_tol', 0.8 - 2e-16, '80%'),
       ('below_medium', 0.496, '49.6%'),
+      ('below_medium_clamped', 0.49996, '49.99%'),
+      ('below_medium_within_tol', 0.5 - 2e-16, '50%'),
       ('nan', float('nan'), 'n/a'),
+      ('inf', float('inf'), '∞'),
+      ('neg_inf', float('-inf'), '-∞'),
       ('high', 0.8, '80%'),
       ('medium', 0.5, '50%'),
       ('normal', 0.64, '64%'),
@@ -950,12 +958,60 @@ class DesignCardCopyTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('high', 0.8, 'high'),
+      ('high_within_tol', 0.8 - 2e-16, 'high'),
+      ('high_at_tol', 0.8 - 1e-9, 'high'),
+      ('below_high_clamped', 0.79996, 'medium'),
       ('just_below_high', 0.7999, 'medium'),
       ('medium_lower_bound', 0.5, 'medium'),
+      ('medium_within_tol', 0.5 - 2e-16, 'medium'),
+      ('medium_at_tol', 0.5 - 1e-9, 'medium'),
+      ('below_medium_clamped', 0.49996, 'low'),
       ('just_below_medium', 0.4999, 'low'),
   )
   def test_chance_tier(self, chance, expected):
     self.assertEqual(report_text.chance_tier(chance), expected)
+
+  def test_chance_cell_and_launch_plan_band_consistency(self):
+    expected_cells = (
+        (0.4999, 'Low · 49.99%'),
+        (0.49996, 'Low · 49.99%'),
+        (0.5 - 2e-16, 'Medium · 50%'),
+        (0.5, 'Medium · 50%'),
+        (0.7999, 'Medium · 79.99%'),
+        (0.79996, 'Medium · 79.99%'),
+        (0.8 - 2e-16, 'High · 80%'),
+        (0.8, 'High · 80%'),
+    )
+    for chance, expected in expected_cells:
+      cell = report_text.chance_cell(chance)
+      self.assertEqual(cell, expected)
+      self.assertNotIn('Medium · 80.00%', cell)
+      self.assertNotIn('Low · 50.00%', cell)
+
+    actions = [('Treatment', api.ExperimentType.HOLDBACK, 6, 12_000.0, None)]
+    within_tol_steps = report_text.launch_plan_steps(
+        cell_actions=actions, n_control=14, duration_days=30,
+        chance=0.8 - 2e-16, currency_symbol='$',
+    )
+    self.assertFalse(
+        any('relaxing your statistical thresholds' in s
+            for s in within_tol_steps)
+    )
+    below_tol_steps = report_text.launch_plan_steps(
+        cell_actions=actions, n_control=14, duration_days=30,
+        chance=0.79996, currency_symbol='$',
+    )
+    self.assertTrue(
+        any('relaxing your statistical thresholds' in s
+            for s in below_tol_steps)
+    )
+    nan_steps = report_text.launch_plan_steps(
+        cell_actions=actions, n_control=14, duration_days=30,
+        chance=float('nan'), currency_symbol='$',
+    )
+    self.assertFalse(
+        any('relaxing your statistical thresholds' in s for s in nan_steps)
+    )
 
   @parameterized.named_parameters(
       ('nan', float('nan')),

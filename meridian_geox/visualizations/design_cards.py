@@ -207,13 +207,14 @@ def _candidate_banner(
       report_text.goals_sentence(show_goals, missed, n_feasible, n_candidates)
   )
   headline = summary.name
-  if metrics.chance is not None:
-    headline += report_text.CHANCE_TITLE.format(
-        report_text.chance_tier(metrics.chance)
-    )
-  warn = (not summary.feasible) or (
-      metrics.chance is not None and metrics.chance < 0.8
+  tier = (
+      report_text.chance_tier(metrics.chance)
+      if metrics.chance is not None
+      else None
   )
+  if tier is not None:
+    headline += report_text.CHANCE_TITLE.format(tier)
+  warn = (not summary.feasible) or (tier is not None and tier != 'high')
   return formatter.CustomBlockSpec(
       template='option_banner.html.jinja',
       params={

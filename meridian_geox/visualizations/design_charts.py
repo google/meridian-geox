@@ -139,9 +139,10 @@ _SIM_BELL_Z_LIMIT = 3.6
 _SIM_ICPA_GRID_STEPS = 57
 # Bell-panel labels past this share of the x-axis flip to right-aligned.
 _SIM_LABEL_FLIP_SHARE = 0.85
+# Relative tolerance of the iCPA comparisons, not of the chance bands.
 _SIM_REL_TOL = 1e-9
+# Power of the MDE and of the planning point, not the High band cutoff.
 _SIM_HIGH_POWER = 0.8
-_SIM_MEDIUM_POWER = 0.5
 # Worst case is the lower end of a 90% confidence interval.
 _SIM_CI_LEVEL = 0.9
 _SIM_Z_POWER_80 = statistics.NormalDist().inv_cdf(_SIM_HIGH_POWER)
@@ -149,8 +150,8 @@ _SIM_Z_CI90_ONE_SIDED = statistics.NormalDist().inv_cdf(_SIM_CI_LEVEL)
 _SIM_Z_CI90_TWO_SIDED = statistics.NormalDist().inv_cdf(
     (1.0 + _SIM_CI_LEVEL) / 2.0
 )
-_SIM_HIGH_CUT = _SIM_HIGH_POWER - _SIM_REL_TOL
-_SIM_MEDIUM_CUT = _SIM_MEDIUM_POWER - _SIM_REL_TOL
+_SIM_HIGH_CUT = report_text.CHANCE_HIGH_CUT
+_SIM_MEDIUM_CUT = report_text.CHANCE_MEDIUM_CUT
 _SIM_PICKED_CELL = (
     '(isValid(sim_cell.cell) ?'
     ' (isArray(sim_cell.cell) ? sim_cell.cell[0] : sim_cell.cell) : null)'

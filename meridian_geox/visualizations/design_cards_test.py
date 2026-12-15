@@ -21,6 +21,7 @@ import html as html_lib
 import json
 import math
 from typing import Any, cast
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -207,6 +208,56 @@ class DesignCardsTest(absltest.TestCase):
     medium_tiles = self._stats_tiles(medium_blocks)
     self.assertEqual(medium_tiles['Feasibility'].tone, 'neutral')
     self.assertIsNone(medium_tiles['Minimum detectable effect'].detail_tone)
+
+  def test_chance_boundary_tolerance_and_clamping_across_cards(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1, target_budget=None, cpics={'cell_1': 1.0}
+    )
+    summary = report_data.design_summaries(design_set)[0]
+    cell = summary.cells['cell_1']
+    # Half the design-power iCPA, so the goal stays feasible.
+    goals = report_data.DesignGoals(
+        target_cpic=abs(cell.budget) / cell.mde_abs / 2
+    )
+
+    def cards(chance: float):
+      # Pin the chance so the test does not depend on the power model.
+      with mock.patch.object(
+          report_data, 'conclusive_chance', return_value=chance
+      ):
+        _, card1_blocks = design_cards.recommended_design_card(
+            design_set, goals=goals, currency_symbol='$'
+        )
+        _, card5_blocks = design_cards.candidate_details_card(
+            design_set, goals=goals, currency_symbol='$'
+        )
+      (cands_table,) = [
+          b for b in card5_blocks
+          if isinstance(b, formatter.TableSpec) and b.id == 'candidates-table'
+      ]
+      return card1_blocks, cands_table.row_values[0][1]
+
+    # Within tolerance below the band: 'High · 80%'.
+    card1_blocks, badge = cards(0.8 - 2e-16)
+    banner = cast(formatter.CustomBlockSpec, card1_blocks[0])
+    self.assertFalse(banner.params['warn'])
+    self.assertIn('high chance', banner.params['name'])
+    tiles = self._stats_tiles(card1_blocks)
+    self.assertEqual(tiles['Feasibility'].stat, 'High chance')
+    self.assertEqual(tiles['Feasibility'].tone, 'success')
+    self.assertIn('80% chance', tiles['Feasibility'].detail or '')
+    self.assertEqual(badge, formatter.Badge('High · 80%', tone='success'))
+
+    # Strictly below tolerance but rounding to 80.00% clamps to 79.99%.
+    below_blocks, below_badge = cards(0.79996)
+    below_banner = cast(formatter.CustomBlockSpec, below_blocks[0])
+    self.assertTrue(below_banner.params['warn'])
+    self.assertIn('medium chance', below_banner.params['name'])
+    below_tiles = self._stats_tiles(below_blocks)
+    self.assertEqual(below_tiles['Feasibility'].stat, 'Medium chance')
+    self.assertIn('79.99% chance', below_tiles['Feasibility'].detail or '')
+    self.assertNotIn('80.00%', below_tiles['Feasibility'].detail or '')
+    self.assertEqual(cast(formatter.Badge, below_badge).text, 'Medium · 79.99%')
 
   def test_missing_cpic_and_oversized_ramp_fallbacks(self):
     design_set = report_test_utils.make_design_set(n_candidates=2)
