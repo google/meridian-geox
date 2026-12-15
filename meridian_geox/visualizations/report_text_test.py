@@ -1581,12 +1581,14 @@ class AnalysisTextTest(parameterized.TestCase):
   @parameterized.named_parameters(
       ('holdback_daily', report_text.AnalysisText(), _HOLDBACK,
        917_553.0, 883_600.0, 37,
-       ('37 analysed days', '+3.8%', 'expected without the change',
-        '+33,953 conversions')),
+       ('37 analysed days',
+        'treatment geos converted +3.8% versus the counterfactual',
+        'expected without the change', '+33,953 conversions')),
       ('go_dark_daily', report_text.AnalysisText(), _GO_DARK,
        85_660.0, 256_474.0, 30,
-       ('30 analysed days', '-66.6%', 'expected had ads kept running',
-        '+170,814 conversions')),
+       ('30 analysed days',
+        'treatment geos converted -66.6% versus the counterfactual',
+        'expected had ads kept running', '+170,814 conversions')),
       ('zero_counterfactual', report_text.AnalysisText(), _HOLDBACK,
        100.0, 0.0, 10,
        ('observed conversions were 100 versus counterfactual 0',
@@ -1594,14 +1596,23 @@ class AnalysisTextTest(parameterized.TestCase):
       ('value_mode',
        report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
        _HOLDBACK, 1_500.0, 1_000.0, 30,
-       ('+50.0%', '+$500 conversion value')),
+       ('treatment-geo conversion value was +50.0% versus the counterfactual',
+        '+$500 conversion value')),
+      ('value_mode_go_dark',
+       report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+       _GO_DARK, 750.0, 1_000.0, 30,
+       ('treatment-geo conversion value was -25.0% versus the counterfactual',
+        'expected had ads kept running', '+$250 conversion value')),
       ('value_mode_zero_counterfactual',
        report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
        _HOLDBACK, 100.0, 0.0, 10,
        ('observed conversion value was $100 versus counterfactual $0',
         '+$100 conversion value')),
       ('weekly', report_text.AnalysisText(period_unit='week'), _HOLDBACK,
-       1_100.0, 1_000.0, 4, ('4 analysed weeks', '+10.0%', '+100 conversions')),
+       1_100.0, 1_000.0, 4,
+       ('4 analysed weeks',
+        'treatment geos converted +10.0% versus the counterfactual',
+        '+100 conversions')),
       ('singular_day', report_text.AnalysisText(), _HOLDBACK,
        110.0, 100.0, 1, ('1 analysed day',)),
   )
@@ -1619,6 +1630,10 @@ class AnalysisTextTest(parameterized.TestCase):
     )
     for snippet in present:
       self.assertIn(snippet, takeaway)
+    if text.response_is_value:
+      self.assertNotIn('converted', takeaway)
+    else:
+      self.assertNotIn('conversion value', takeaway)
 
   @parameterized.named_parameters(
       ('daily_with_above_zero', report_text.AnalysisText(), 918.0, 37, 28,

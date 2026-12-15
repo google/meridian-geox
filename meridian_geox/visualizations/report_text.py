@@ -1682,9 +1682,14 @@ class AnalysisText:
         and counterfactual > 0
     ):
       rel_diff = (observed - counterfactual) / counterfactual
+      rel = format_percent(rel_diff, 1, signed=True)
+      clause = (
+          f'treatment-geo {self.kpi} was {rel}'
+          if self.response_is_value
+          else f'treatment geos converted {rel}'
+      )
       return (
-          f'Over the {observed_periods} analysed {units}, treatment geos'
-          f' converted {format_percent(rel_diff, 1, signed=True)} versus the'
+          f'Over the {observed_periods} analysed {units}, {clause} versus the'
           f' counterfactual ({expected}): the effect is {self.lift(effect)}'
           f' {self.kpi}.'
       )
