@@ -35,9 +35,17 @@ from meridian_geox.visualizations import report_text
 import pandas as pd
 
 _SELECTED = f'datum.design_id == {charts.DESIGN_SELECTION}'
-# `charts.DATE_X`: Vega-Lite picks the tick format, so years show at year
-# boundaries.
-_DATE_X = {'field': 'date', 'type': 'temporal', 'title': None}
+# `charts.DATE_X`: 'Apr 3' ticks at least a day apart; Jan 1 shows the year.
+_DATE_X = {
+    'field': 'date',
+    'type': 'temporal',
+    'title': None,
+    'axis': {
+        'labelExpr': charts.DATE_LABEL_EXPR,
+        'labelOverlap': True,
+        'tickMinStep': 86_400_000,
+    },
+}
 
 
 _finite_spec = report_test_utils.finite_spec
@@ -537,7 +545,7 @@ class DataQualityChartsTest(parameterized.TestCase):
     self.assertEqual(
         conversions_panel['layer'][0]['mark']['point'], 'transparent'
     )
-    self.assertNotIn('axis', conversions_panel['layer'][0]['encoding']['x'])
+    self.assertEqual(conversions_panel['layer'][0]['encoding']['x'], _DATE_X)
     self.assertEqual(conversions_panel['height'], 110)
 
   def test_pretest_totals_chart_without_spend(self):

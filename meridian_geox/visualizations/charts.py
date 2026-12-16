@@ -78,7 +78,22 @@ DESIGN_SELECTION = 'geox_selected_design'
 
 DEFAULT_WIDTH = 520
 DEFAULT_HEIGHT = 260
-DATE_X = alt.X('date:T', title=None)
+# Date ticks read 'Apr 3' instead of Vega-Lite's default mix of 'Thu 02',
+# 'Apr 05' and 'April'; a tick on Jan 1 shows the year so windows that cross
+# a year stay readable. Ticks stay at least a day apart so short windows do not
+# repeat a label for sub-daily ticks.
+DATE_LABEL_EXPR = (
+    "timeFormat(datum.value, '%m-%d') === '01-01'"
+    " ? timeFormat(datum.value, '%Y') : timeFormat(datum.value, '%b %-d')"
+)
+_DAY_MS = 86_400_000
+DATE_X = alt.X(
+    'date:T',
+    title=None,
+    axis=alt.Axis(
+        labelExpr=DATE_LABEL_EXPR, labelOverlap=True, tickMinStep=_DAY_MS
+    ),
+)
 DATE_TOOLTIP = alt.Tooltip('date:T')
 
 

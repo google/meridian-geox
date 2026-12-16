@@ -148,6 +148,26 @@ class ChartsTest(parameterized.TestCase):
         },
     )
 
+  def test_date_axis_labels_month_and_day(self):
+    chart = (
+        alt.Chart(pd.DataFrame({'date': ['2020-04-02'], 'y': [1]}))
+        .mark_line()
+        .encode(x=charts.DATE_X, y='y:Q')
+    )
+    axis = json.loads(chart.to_json())['encoding']['x']['axis']
+    self.assertEqual(
+        axis,
+        {
+            'labelExpr': charts.DATE_LABEL_EXPR,
+            'labelOverlap': True,
+            'tickMinStep': 86_400_000,
+        },
+    )
+    # 'Apr 3' (no weekday, no leading zero); the year on Jan 1.
+    self.assertIn("'%b %-d'", charts.DATE_LABEL_EXPR)
+    self.assertIn("'01-01' ? timeFormat(datum.value, '%Y')",
+                  charts.DATE_LABEL_EXPR)
+
   def test_design_selection_param_name(self):
     spec = _chart().add_params(charts.design_selection_param('abc')).to_dict()
     self.assertEqual(
