@@ -83,14 +83,14 @@ Meridian MMM modeling (priors, ModelSpec)    | `meridian-doc-consultant`
 
 *   From the candidate list, select the **Top N (e.g., 3) most promising pages**
     to read.
-*   Fetch the **Markdown version** of each page by appending `.md.txt` to its
+*   Fetch the **Markdown version** of each page by appending `.md` to its
     URL. For example, the page
     `https://developers.google.com/meridian/geox/design-methodology` is
     available as plain Markdown at
-    `https://developers.google.com/meridian/geox/design-methodology.md.txt`. Use
-    your URL-fetching tool, or `curl -sL <url>.md.txt` if you only have a shell.
-    The regular HTML page is mostly site layout, so prefer the `.md.txt`
-    version. If the `.md.txt` URL returns an error, fetch the regular page
+    `https://developers.google.com/meridian/geox/design-methodology.md`. Use
+    your URL-fetching tool, or `curl -sL <url>.md` if you only have a shell.
+    The regular HTML page is mostly site layout, so prefer the `.md`
+    version. If the `.md` URL returns an error, fetch the regular page
     instead.
 *   For large pages, search the fetched text for specific keywords to locate the
     relevant section instead of reading everything.

@@ -3,11 +3,11 @@
 This document maps Meridian GeoX concepts and topics to their corresponding
 pages on `https://developers.google.com/meridian/geox/`. Use this map to find
 the relevant page to consult when answering user questions. To read a page,
-fetch its Markdown version by appending `.md.txt` to the URL listed below.
+fetch its Markdown version by appending `.md` to the URL listed below.
 
 Freshness: summaries checked against the GeoX docs on 2026-10-09
-(`meridian-geox` 1.0.1); `.md.txt` availability, the placeholder page, and the
-notebook page checked on 2026-11-25.
+(`meridian-geox` 1.0.1); `.md` availability, the placeholder page, and the
+notebook page checked on 2026-12-12.
 
 The code names in each entry are the classes, functions, and parameters that the
 page documents. Use them as keywords for direct term search.
@@ -19,8 +19,7 @@ page documents. Use them as keywords for direct term search.
     *   `https://developers.google.com/meridian/geox/intro-to-geox` (What GeoX
         is, its core benefits, and an overview of the design, implement,
         analyze, and calibrate journey. Answers questions like "What is GeoX?"
-        and "What's the workflow?" No `.md.txt` version is published for this
-        page; fetch the regular page.)
+        and "What's the workflow?")
     *   `https://developers.google.com/meridian/geox/install-geox`
         (Prerequisites, installing `meridian-geox` from PyPI, and installing it
         alongside Meridian with `google-meridian[meridian-geox]`. Answers
@@ -106,8 +105,7 @@ page documents. Use them as keywords for direct term search.
         (The timeline (7-14 weeks), KPI and geo-unit choice, positive and
         presence targeting, targeting per experiment type, isolation, and
         multi-cell targeting. Answers questions like "How do I launch?", "Which
-        targeting settings do I use?", and "Can I swap a geo?" No `.md.txt`
-        version is published for this page; fetch the regular page.)
+        targeting settings do I use?", and "Can I swap a geo?")
 
 *   **Analysis & Inference:**
 
