@@ -1853,8 +1853,8 @@ class AnalysisText:
       conclusive_since: Start of the trailing run where the band stayed on the
         `direction` side of zero. Defaults to `final_date`.
       include_year: Whether dates show the year (windows crossing a new year).
-      is_interim: Whether the test is still running, so a band that includes
-        zero may still clear it.
+      is_interim: Whether the test is still running, so the result remains
+        preliminary and a band including zero may still clear it.
     """
     end = short_date(final_date, include_year=include_year)
     if direction in (1, -1):
@@ -1862,11 +1862,14 @@ class AnalysisText:
           final_date if conclusive_since is None else conclusive_since,
           include_year=include_year,
       )
-      side, verdict = (
-          ('above', 'conclusive')
-          if direction == 1
-          else ('below', 'conclusively negative')
-      )
+      side = 'above' if direction == 1 else 'below'
+      if is_interim:
+        trend = 'positive' if direction == 1 else 'negative'
+        return (
+            f'The band has stayed {side} zero since {since}: {trend} so far,'
+            ' though preliminary until the planned test window completes.'
+        )
+      verdict = 'conclusive' if direction == 1 else 'conclusively negative'
       return (
           f'The band has stayed {side} zero since {since}: the cumulative'
           f' effect is {verdict}.'

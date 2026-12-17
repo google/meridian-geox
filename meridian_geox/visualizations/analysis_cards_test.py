@@ -593,6 +593,38 @@ class AnalysisCardsTest(absltest.TestCase):
         html,
     )
 
+  def test_cumulative_interim_positive_stays_preliminary(self):
+    interim = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=14, lift=3_000.0, half_width=400.0
+    )
+    html = self._render_cumulative_card(interim)
+    self.assertEqual(
+        _extract_chart_specs(html)['cumulative-lift-cell_1']['title']['text'],
+        'Is the result conclusive yet?',
+    )
+    self.assertIn(
+        'The band has stayed above zero since Mar 31: positive so far, though'
+        ' preliminary until the planned test window completes.',
+        html,
+    )
+    self.assertNotIn('effect is conclusive', html)
+
+  def test_cumulative_interim_negative_stays_preliminary(self):
+    interim = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=14, lift=-3_000.0, half_width=400.0
+    )
+    html = self._render_cumulative_card(interim)
+    self.assertEqual(
+        _extract_chart_specs(html)['cumulative-lift-cell_1']['title']['text'],
+        'Is the result conclusive yet?',
+    )
+    self.assertIn(
+        'The band has stayed below zero since Mar 31: negative so far, though'
+        ' preliminary until the planned test window completes.',
+        html,
+    )
+    self.assertNotIn('conclusively negative', html)
+
   def test_cumulative_completed_inconclusive(self):
     completed = report_test_utils.make_analysis_result(
         self.single_design, observed_days=30, lift=200.0, half_width=400.0

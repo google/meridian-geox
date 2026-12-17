@@ -2056,6 +2056,32 @@ class AnalysisTextTest(parameterized.TestCase):
           ),
       ),
       (
+          'positive_interim',
+          report_text.AnalysisText(),
+          dict(
+              direction=1,
+              conclusive_since=datetime.date(2020, 4, 1),
+              is_interim=True,
+          ),
+          (
+              'The band has stayed above zero since Apr 1: positive so far,'
+              ' though preliminary until the planned test window completes.'
+          ),
+      ),
+      (
+          'negative_interim',
+          report_text.AnalysisText(),
+          dict(
+              direction=-1,
+              conclusive_since=datetime.date(2020, 4, 15),
+              is_interim=True,
+          ),
+          (
+              'The band has stayed below zero since Apr 15: negative so far,'
+              ' though preliminary until the planned test window completes.'
+          ),
+      ),
+      (
           'inconclusive_interim',
           report_text.AnalysisText(),
           dict(direction=0, is_interim=True),
