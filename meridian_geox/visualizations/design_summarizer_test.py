@@ -94,6 +94,13 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn('Option 1 (Recommended)', html)
     self.assertIn('data-report-view="full_only"', html)
     self.assertIn('data-report-view="executive_only"', html)
+    # The ramp-up and cooldown reach the launch plan and the analysis dates.
+    self.assertIn(
+        'including a 5-day ramp-up to Sun, Apr 5, 2020), followed by a 7-day'
+        ' cooldown to Thu, May 7, 2020.',
+        html,
+    )
+    self.assertIn('analysis_end_date=&#39;2020-05-07&#39;', html)
 
     specs = _extract_chart_specs(html)
     self.assertIn('calendar-chart', specs)
@@ -447,6 +454,39 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertNotIn('28-day test', html)
     self.assertNotIn('over 28 days', html)
     self.assertNotIn('2020-05-03', html)
+
+  def test_summarize_non_us_map_uses_mercator_over_world_countries(self):
+    design_set = report_test_utils.make_design_set(n_candidates=2)
+    geos = report_test_utils.locations(12)
+    map_config, geo_metadata = maps.map_config_from_table(
+        report_test_utils.boundary_table(geos), region_name='Canada'
+    )
+
+    html = design_summarizer.DesignSummarizer(
+        geo_metadata=geo_metadata, map_config=map_config
+    ).summarize(design_set)
+
+    self.assertIn('<span>Region:</span> Canada (12 geos)', html)
+    specs = _extract_chart_specs(html)
+    for chart_id in ('exec-geo-map', 'comparison-map'):
+      self.assertEqual('mercator', specs[chart_id]['projection']['type'])
+      self.assertEqual(
+          maps.WORLD_COUNTRIES_URL, specs[chart_id]['layer'][0]['data']['url']
+      )
+
+  def test_summarize_without_optional_inputs_names_no_region_or_currency(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=2, target_budget=12_000.0
+    )
+
+    html = design_summarizer.DesignSummarizer().summarize(
+        design_set, target_budget=12_000.0, target_cpic=1.0
+    )
+
+    self.assertNotIn('<span>Region:</span>', html)
+    self.assertIn('<span>Goals:</span> budget ≤ 12.0k, target CpIC 1.00', html)
+    cards = html[html.index('<card') : html.rindex('</card>')]
+    self.assertNotIn('$', cards)
 
 
 if __name__ == '__main__':
