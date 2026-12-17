@@ -896,7 +896,9 @@ def _geo_week_heatmaps(
   conversions = report_data.weekly_geo_conversions(design, quality)
   if conversions.empty or len(conversions.columns) < _MIN_HEATMAP_WEEKS:
     return None
-  anomalies = report_data.geo_week_anomalies(conversions)
+  anomalies = report_data.geo_week_anomalies(
+      conversions, report_data.marked_weeks(design, quality)
+  )
   geos = report_data.heatmap_geos(anomalies)
   gap_geos = report_data.zero_week_geos(conversions)
   excluded = {str(geo) for geo in design.excluded_geos}

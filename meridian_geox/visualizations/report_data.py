@@ -3335,10 +3335,8 @@ def weekly_geo_conversions(
   if frame.empty:
     return pd.DataFrame()
   dates = pd.to_datetime(frame[api.DATE])
-  if is_weekly_design(design):
-    weeks = dates
-  else:
-    weeks = dates.dt.to_period('W-SUN').dt.start_time
+  weeks = _week_labels(dates, weekly=is_weekly_design(design))
+  if not is_weekly_design(design):
     # Drop truncated boundary weeks; interior missing-day weeks stay in.
     min_date = dates.min().normalize()
     max_date = dates.max().normalize()
@@ -3356,7 +3354,36 @@ def weekly_geo_conversions(
   )
 
 
-def geo_week_anomalies(conversions: pd.DataFrame) -> pd.DataFrame:
+def _week_labels(dates: pd.Series, *, weekly: bool) -> pd.Series:
+  """Week of each date: the date itself in weekly data, else its Monday."""
+  if weekly:
+    return dates
+  return dates.dt.to_period('W-SUN').dt.start_time
+
+
+def marked_weeks(
+    design: api.Design, quality: PretestQuality
+) -> frozenset[pd.Timestamp]:
+  """Weeks with a date that the pretest totals chart marks.
+
+  Args:
+    design: The design; its time granularity tells how dates map to weeks.
+    quality: Findings of `pretest_quality` for the same design.
+
+  Returns:
+    Weeks, labelled as in `weekly_geo_conversions`, with a date that the data
+    quality checks flagged or that the design constraints exclude.
+  """
+  dates = pd.Series(
+      pd.to_datetime([*quality.flagged_dates, *quality.user_excluded_dates]),
+      dtype='datetime64[ns]',
+  )
+  return frozenset(_week_labels(dates, weekly=is_weekly_design(design)))
+
+
+def geo_week_anomalies(
+    conversions: pd.DataFrame, marked: Collection[pd.Timestamp] = ()
+) -> pd.DataFrame:
   """Robust z-scores of each geo-week against what its geo and week predict.
 
   The expected conversions of a geo-week come from a median-ratio baseline
@@ -3368,15 +3395,23 @@ def geo_week_anomalies(conversions: pd.DataFrame) -> pd.DataFrame:
   scores 0 in every week, even in a week that deviates: more than half of its
   weeks have the same residual, which noisy data rarely does.
 
+  Marked weeks keep their expected conversions but are left out of each geo's
+  median and MAD and score 0. Their dates are already flagged or excluded, and
+  a spike that every geo shares there would otherwise flag most geos: residuals
+  scale with the week when noise grows with the level.
+
   Args:
     conversions: Conversions per geo and week, from `weekly_geo_conversions`.
+    marked: Weeks to leave unscored, from `marked_weeks`.
 
   Returns:
-    A frame with `location`, `week`, `conversions`, `expected` and `z`
-    columns, one row per geo-week.
+    A frame with `location`, `week`, `conversions`, `expected`, `z` and
+    `marked` columns, one row per geo-week.
   """
   values = conversions.to_numpy(dtype=float)
   n_geos, n_weeks = values.shape
+  is_marked = np.asarray(conversions.columns.isin(list(marked)), dtype=bool)
+  scored = ~is_marked
   expected = np.zeros_like(values)
   z = np.zeros_like(values)
   if n_geos > 0 and n_weeks > 0:
@@ -3394,18 +3429,24 @@ def geo_week_anomalies(conversions: pd.DataFrame) -> pd.DataFrame:
             keepdims=True,
         )
         expected = geo_levels * week_factors[None, :]
+  if n_geos > 0 and np.any(scored):
     residuals = values - expected
-    centred = residuals - np.median(residuals, axis=1, keepdims=True)
-    scale = _MAD_TO_STD * np.median(np.abs(centred), axis=1, keepdims=True)
+    centred = residuals - np.median(
+        residuals[:, scored], axis=1, keepdims=True
+    )
+    scale = _MAD_TO_STD * np.median(
+        np.abs(centred[:, scored]), axis=1, keepdims=True
+    )
     # Deviations at floating-point noise level count as none.
     min_scale = _REL_TOL * np.maximum(values.mean(axis=1, keepdims=True), 1.0)
-    np.divide(centred, scale, out=z, where=scale > min_scale)
+    np.divide(centred, scale, out=z, where=(scale > min_scale) & scored)
   return pd.DataFrame({
       api.LOCATION: np.repeat(conversions.index.to_numpy(), n_weeks),
       'week': np.tile(conversions.columns.to_numpy(), n_geos),
       api.CONVERSIONS: values.ravel(),
       'expected': expected.ravel(),
       'z': z.ravel(),
+      'marked': np.tile(is_marked, n_geos),
   })
 
 

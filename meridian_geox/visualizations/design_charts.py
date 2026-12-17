@@ -586,6 +586,9 @@ def unusual_weeks_heatmap(
 ) -> alt.Chart:
   """Plots the robust z-score of every geo-week, red above and blue below.
 
+  Marked weeks, which `report_data.geo_week_anomalies` leaves unscored, are
+  grey.
+
   Args:
     anomalies: Geo-week frame from `report_data.geo_week_anomalies`.
     geos: Geos to show, in display order (`report_data.heatmap_geos`).
@@ -602,14 +605,18 @@ def unusual_weeks_heatmap(
       .encode(
           x=x,
           y=y,
-          color=alt.Color(
-              'z:Q',
-              title='Unusualness (z)',
-              scale=alt.Scale(
-                  scheme='redblue',
-                  reverse=True,
-                  domain=[-report_data.STRONG_Z, report_data.STRONG_Z],
-                  clamp=True,
+          color=alt.condition(
+              'datum.marked',
+              alt.value(charts.GREY_300),
+              alt.Color(
+                  'z:Q',
+                  title='Unusualness (z)',
+                  scale=alt.Scale(
+                      scheme='redblue',
+                      reverse=True,
+                      domain=[-report_data.STRONG_Z, report_data.STRONG_Z],
+                      clamp=True,
+                  ),
               ),
           ),
           tooltip=[

@@ -2361,6 +2361,37 @@ class PretestQualityTest(parameterized.TestCase):
     )
     self.assertEqual(conversions.loc['1'].tolist(), [5.0, 0.0])
 
+  def test_marked_weeks(self):
+    # Daily data: the Mondays of the spike date (Wed Feb 5) that the checks
+    # flagged and of the date (Thu Feb 20) that the user excluded.
+    self.assertEqual(
+        report_data.marked_weeks(self.design, self.quality),
+        {pd.Timestamp('2020-02-03'), pd.Timestamp('2020-02-17')},
+    )
+    # Weekly data: the dates themselves, as `weekly_geo_conversions` labels
+    # its weeks.
+    weekly_design = report_test_utils.make_design(
+        ['1', '2'],
+        {'cell_1': ['1']},
+        time_granularity=api.TimeGranularity.WEEKLY,
+    )
+    quality = dataclasses.replace(
+        self.quality,
+        flagged_dates=(pd.Timestamp('2020-01-15'),),
+        user_excluded_dates=(),
+    )
+    self.assertEqual(
+        report_data.marked_weeks(weekly_design, quality),
+        {pd.Timestamp('2020-01-15')},
+    )
+    self.assertEqual(
+        report_data.marked_weeks(
+            weekly_design,
+            dataclasses.replace(quality, flagged_dates=()),
+        ),
+        frozenset(),
+    )
+
   def test_geo_week_anomalies_without_deviation_score_zero(self):
     shares = (0.1, 0.2, 0.3, 0.4)
     conversions = pd.DataFrame(
@@ -2372,7 +2403,7 @@ class PretestQualityTest(parameterized.TestCase):
 
     self.assertEqual(
         list(anomalies.columns),
-        ['location', 'week', 'conversions', 'expected', 'z'],
+        ['location', 'week', 'conversions', 'expected', 'z', 'marked'],
     )
     self.assertLen(anomalies, 12)
     np.testing.assert_allclose(
@@ -2417,6 +2448,57 @@ class PretestQualityTest(parameterized.TestCase):
     # Healthy geos 'a' and 'b' remain exact with z = 0.
     healthy = anomalies[anomalies['location'] != 'c']
     np.testing.assert_array_equal(healthy['z'], 0.0)
+    np.testing.assert_array_equal(anomalies['marked'], False)
+
+  def test_geo_week_anomalies_leave_marked_weeks_unscored(self):
+    # 11 geos cycling through 98..102 over 10 weeks, with a 4x spike in week 3
+    # in every geo, as on an outlier date. Its residuals grow 4x and would
+    # reach |z| > 6.
+    values = np.array(
+        [[100.0 + (i + w) % 5 - 2 for w in range(10)] for i in range(11)]
+    )
+    values[:, 3] *= 4.0
+    weeks = pd.date_range('2020-01-06', periods=10, freq='7D')
+    conversions = pd.DataFrame(
+        values, index=[f'g{i}' for i in range(11)], columns=weeks
+    )
+    unmarked = report_data.geo_week_anomalies(conversions)
+    anomalies = report_data.geo_week_anomalies(conversions, {weeks[3]})
+
+    by_cell = anomalies.set_index(['location', 'week'])
+    spike = by_cell.xs(weeks[3], level='week')
+    # The spike week keeps its expectations but scores 0.
+    np.testing.assert_allclose(
+        spike['expected'], spike['conversions'], rtol=0.03
+    )
+    np.testing.assert_array_equal(spike['z'], 0.0)
+    np.testing.assert_array_equal(spike['marked'], True)
+    self.assertFalse(by_cell.drop(index=weeks[3], level='week')['marked'].any())
+    self.assertGreater(unmarked['z'].abs().max(), 6.0)
+    self.assertLessEqual(anomalies['z'].abs().max(), report_data.STRONG_Z)
+    self.assertEqual(report_data.unusual_week_geos(anomalies), ())
+    # Every week marked: the expectations stay, and nothing is scored.
+    all_marked = report_data.geo_week_anomalies(conversions, weeks)
+    np.testing.assert_allclose(all_marked['expected'], unmarked['expected'])
+    np.testing.assert_array_equal(all_marked['z'], 0.0)
+
+  def test_geo_week_anomalies_do_not_flag_a_shared_dip(self):
+    # A week at a quarter of the usual level in every geo, with the same
+    # additive noise, as in a holiday or a partial tracking outage. The week
+    # factor absorbs the dip, so the week's residuals stay as small as usual.
+    values = np.array(
+        [[100.0 + (i + w) % 5 - 2 for w in range(10)] for i in range(11)]
+    )
+    values[:, 3] -= 75.0
+    conversions = pd.DataFrame(
+        values,
+        index=[f'g{i}' for i in range(11)],
+        columns=pd.date_range('2020-01-06', periods=10, freq='7D'),
+    )
+    anomalies = report_data.geo_week_anomalies(conversions)
+
+    self.assertLessEqual(anomalies['z'].abs().max(), report_data.STRONG_Z)
+    self.assertEqual(report_data.unusual_week_geos(anomalies), ())
 
   @parameterized.named_parameters(
       dict(testcase_name='spike', factor=3.0, expected_sign=1.0),

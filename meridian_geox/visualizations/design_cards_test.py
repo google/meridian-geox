@@ -1618,11 +1618,12 @@ class DataQualityCardTest(parameterized.TestCase):
         report_text.tracking_gaps_takeaway(
             [f'Geo {_EMPTY}', f'Geo {_FLAGGED}', f'Geo {_GAP}'], n_excluded=1
         ),
-        # The noise of the seeded fixture makes more geos unusual; the
-        # takeaway names the three with the most unusual weeks.
+        # The spike that every geo shares on the excluded date is not scored.
+        # Besides the gap week, the noise of the seeded fixture makes a week
+        # of three other geos unusual; the takeaway names the first three.
         (
             '4 geo-weeks deviate strongly (|z| > 3), most often in Geo'
-            f' 200602, Geo {_GAP}, Geo 200803.'
+            f' 200501, Geo 200602, Geo {_GAP}.'
         ),
     ):
       self.assertIn(expected, page)

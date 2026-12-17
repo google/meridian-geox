@@ -418,7 +418,8 @@ class DataQualityChartsTest(parameterized.TestCase):
         region_name='United States',
     )
     cls.anomalies = report_data.geo_week_anomalies(
-        report_data.weekly_geo_conversions(cls.design, cls.quality)
+        report_data.weekly_geo_conversions(cls.design, cls.quality),
+        report_data.marked_weeks(cls.design, cls.quality),
     )
 
   @parameterized.named_parameters(
@@ -609,6 +610,14 @@ class DataQualityChartsTest(parameterized.TestCase):
             'clamp': True,
         },
     )
+    # Marked weeks, which are not scored, are grey.
+    self.assertEqual(
+        unusual['encoding']['color']['condition'],
+        {'test': 'datum.marked', 'value': charts.GREY_300},
+    )
+    marked_rows = [row for row in _rows(unusual, 'marked') if row['marked']]
+    self.assertNotEmpty(marked_rows)
+    self.assertEqual({row['z'] for row in marked_rows}, {0.0})
 
   @parameterized.named_parameters(
       (

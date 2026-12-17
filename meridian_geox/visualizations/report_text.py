@@ -3268,7 +3268,9 @@ UNUSUAL_WEEKS_GUIDE = (
     "Each cell compares a geo's weekly conversions with what its typical level"
     " and the weekly pattern across geos predict, in units of the geo's usual"
     ' deviation (a robust z-score). Dark red or blue cells (|z| > 3) are'
-    ' unusual weeks worth checking or excluding.'
+    ' unusual weeks worth checking or excluding. Grey weeks contain a date'
+    ' that the data quality checks flagged or that you excluded, so they are'
+    ' not scored.'
 )
 
 
