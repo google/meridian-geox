@@ -1547,6 +1547,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
       planning_cpic: float = 1.0,
       cpic_is_user_goal: bool = True,
       has_heavy_up: bool = False,
+      has_go_dark: bool | None = None,
       shared_type: api.ExperimentType | None = api.ExperimentType.HOLDBACK,
       multi_cell: bool = False,
       treatment_conversions: float | None = 500_000.0,
@@ -1625,6 +1626,11 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         initial_alpha=initial_alpha,
         alpha_options=alpha_options,
         has_heavy_up=has_heavy_up,
+        has_go_dark=(
+            multi_cell or shared_type == api.ExperimentType.GO_DARK
+            if has_go_dark is None
+            else has_go_dark
+        ),
         shared_experiment_type=shared_type,
         bell_x_domain=(-14_000.0, 35_000.0),
     )
@@ -1900,6 +1906,31 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         {'field': 'line2_color', 'scale': None, 'type': 'nominal'},
     )
 
+  def test_currency_mode_with_go_dark_cell_says_spend_changed(self):
+    sim = self._make_simulator(shared_type=None, multi_cell=True)
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='€')
+    )
+    self.assertEqual(
+        _params(spec)['sim_spend']['bind']['name'], 'Spend changed (€): '
+    )
+    self.assertIn('changed spend', next(iter(_collect_calcs(spec)['line1'])))
+
+  def test_currency_mode_without_go_dark_says_incremental_spend(self):
+    # Multi-cell holdback + heavy-up: no cell pauses spend.
+    sim = self._make_simulator(
+        shared_type=None, multi_cell=True, has_go_dark=False
+    )
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(sim, currency_symbol='€')
+    )
+    self.assertEqual(
+        _params(spec)['sim_spend']['bind']['name'], 'Incremental spend (€): '
+    )
+    self.assertIn(
+        'incremental spend', next(iter(_collect_calcs(spec)['line1']))
+    )
+
   def test_multicell_bau_pct_adds_cell_pills_and_caps_go_dark(self):
     sim = self._make_simulator(
         spend_mode='bau_pct',
@@ -2022,6 +2053,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         initial_alpha=0.1,
         alpha_options=(0.05, 0.1, 0.2),
         has_heavy_up=True,
+        has_go_dark=False,
         shared_experiment_type=None,
         bell_x_domain=(-14_000.0, 35_000.0),
     )

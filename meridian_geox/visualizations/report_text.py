@@ -79,12 +79,24 @@ _MULTI_CELL_TERMS = SpendTerms(
     label='Incremental spend',
     treatment_action='spend changed',
 )
+# Go-dark cells remove spend rather than add it.
+_GO_DARK_MIX_TERMS = dataclasses.replace(
+    _MULTI_CELL_TERMS, label='Spend changed'
+)
 
 
-def spend_terms(experiment_type: Optional[api.ExperimentType]) -> SpendTerms:
-  """Returns spend vocabulary; `None` means a multi-cell experiment."""
+def spend_terms(
+    experiment_type: Optional[api.ExperimentType], *, has_go_dark: bool = False
+) -> SpendTerms:
+  """Returns spend vocabulary; `None` means a multi-cell experiment.
+
+  Args:
+    experiment_type: Experiment type shared by all cells, or `None`.
+    has_go_dark: Whether any cell is go-dark; used only when `experiment_type`
+      is `None`.
+  """
   if experiment_type is None:
-    return _MULTI_CELL_TERMS
+    return _GO_DARK_MIX_TERMS if has_go_dark else _MULTI_CELL_TERMS
   return _SPEND_TERMS[experiment_type]
 
 
@@ -513,7 +525,7 @@ class DesignText:
     if len(changes) > 1:
       parts = []
       for label, et, amount, planned in changes:
-        sign = '-' if amount < 0 or et == api.ExperimentType.GO_DARK else '+'
+        sign = '−' if amount < 0 or et == api.ExperimentType.GO_DARK else '+'
         pct = change_percent(planned, signed=True)
         pct = f' ({pct})' if pct else ''
         spend = self.short(abs(amount))
@@ -595,7 +607,7 @@ class DesignText:
         if not math.isfinite(amount):
           parts.append(self.short(amount))
           continue
-        sign = '-' if amount < 0 or et == api.ExperimentType.GO_DARK else '+'
+        sign = '−' if amount < 0 or et == api.ExperimentType.GO_DARK else '+'
         money = self.short(abs(amount))
         pct = change_percent(planned, signed=True)
         pct_text = f' ({pct})' if pct else ''
@@ -817,10 +829,17 @@ def _plural(count: int, singular: str) -> str:
 
 
 def spend_definition(
-    experiment_type: Optional[api.ExperimentType],
+    experiment_type: Optional[api.ExperimentType], *, has_go_dark: bool = False
 ) -> tuple[str, str]:
-  """Returns `(title, explanation)` defining spend for an experiment type."""
-  return spend_terms(experiment_type).label, _SPEND_DEFINITIONS[experiment_type]
+  """Returns `(title, explanation)` defining spend for an experiment type.
+
+  Args:
+    experiment_type: Experiment type shared by all cells, or `None`.
+    has_go_dark: Whether any cell is go-dark; used only when `experiment_type`
+      is `None`.
+  """
+  label = spend_terms(experiment_type, has_go_dark=has_go_dark).label
+  return label, _SPEND_DEFINITIONS[experiment_type]
 
 
 def chance_tier(chance: float) -> Literal['high', 'medium', 'low']:
@@ -3551,6 +3570,7 @@ def simulator_spend_control_label(
     *,
     spend_mode: Literal['currency', 'bau_pct'],
     currency_symbol: str = '',
+    has_go_dark: bool = False,
 ) -> str:
   """Returns the range-slider label for the simulator's spend control."""
   _validate_spend_mode(spend_mode)
@@ -3562,7 +3582,7 @@ def simulator_spend_control_label(
     else:
       subject = 'Spend changed'
     return f'{subject} (% of treatment-geo BAU): '
-  label = spend_terms(experiment_type).label
+  label = spend_terms(experiment_type, has_go_dark=has_go_dark).label
   unit = f' ({currency_symbol})' if currency_symbol else ''
   return f'{label}{unit}: '
 
@@ -3571,6 +3591,7 @@ def simulator_spend_phrase(
     experiment_type: api.ExperimentType | None,
     *,
     spend_mode: Literal['currency', 'bau_pct'],
+    has_go_dark: bool = False,
 ) -> str:
   """Returns the lowercase spend noun used in the simulator takeaway."""
   _validate_spend_mode(spend_mode)
@@ -3580,7 +3601,10 @@ def simulator_spend_phrase(
     if experiment_type == api.ExperimentType.HEAVY_UP:
       return 'extra spend'
     return 'changed spend'
-  return spend_terms(experiment_type).label.lower()
+  if experiment_type is None and has_go_dark:
+    # Reads after "of", as in bau_pct mode: "€152.7k of changed spend".
+    return 'changed spend'
+  return spend_terms(experiment_type, has_go_dark=has_go_dark).label.lower()
 
 
 def simulator_cpic_axis_title(currency_symbol: str = '') -> str:

@@ -181,6 +181,14 @@ class SpendTermsTest(parameterized.TestCase):
   def test_labels(self, experiment_type, label):
     self.assertEqual(report_text.spend_terms(experiment_type).label, label)
 
+  @parameterized.parameters(
+      (None, 'Spend changed'),
+      (api.ExperimentType.GO_DARK, 'Paused spend'),
+  )
+  def test_labels_with_go_dark_cell(self, experiment_type, label):
+    terms = report_text.spend_terms(experiment_type, has_go_dark=True)
+    self.assertEqual(terms.label, label)
+
 
 class FormatTest(absltest.TestCase):
 
@@ -864,7 +872,7 @@ class DesignTextTest(parameterized.TestCase):
     )
     self.assertEqual(
         multi.formula,
-        'Treatment 1: -$4.0k (-100%) · Treatment 2: +$3.0k (+50%)',
+        'Treatment 1: −$4.0k (-100%) · Treatment 2: +$3.0k (+50%)',
     )
 
   @parameterized.named_parameters(
@@ -1112,6 +1120,11 @@ class DesignCardCopyTest(parameterized.TestCase):
     title, body = report_text.spend_definition(exp_type)
     self.assertEqual(title, expected_title)
     self.assertStartsWith(body, expected_prefix)
+
+  def test_spend_definition_multi_cell_with_go_dark(self):
+    title, body = report_text.spend_definition(None, has_go_dark=True)
+    self.assertEqual(title, 'Spend changed')
+    self.assertStartsWith(body, 'Multi-cell:')
 
   def test_method_summary(self):
     self.assertEqual(
@@ -1432,14 +1445,14 @@ class DesignCardCopyTest(parameterized.TestCase):
             ],
             total_spend=149_500.0,
         ),
-        '-€74.8k (-100%) · +€74.7k (+100%)',
+        '−€74.8k (-100%) · +€74.7k (+100%)',
     )
     self.assertEqual(
         text.candidate_spend_cell(
             [('Treatment', api.ExperimentType.GO_DARK, 10_000.0, -1.0)],
             total_spend=10_000.0,
         ),
-        '-€10.0k (-100%)',
+        '−€10.0k (-100%)',
     )
     self.assertEqual(
         text.candidate_spend_cell(
@@ -3481,6 +3494,20 @@ class PowerSimulatorTextTest(parameterized.TestCase):
             experiment_type, spend_mode=spend_mode
         ),
         expected_phrase,
+    )
+
+  def test_spend_control_label_and_phrase_holdback_and_go_dark(self):
+    self.assertEqual(
+        report_text.simulator_spend_control_label(
+            None, spend_mode='currency', currency_symbol='€', has_go_dark=True
+        ),
+        'Spend changed (€): ',
+    )
+    self.assertEqual(
+        report_text.simulator_spend_phrase(
+            None, spend_mode='currency', has_go_dark=True
+        ),
+        'changed spend',
     )
 
   def test_invalid_spend_mode_raises(self):

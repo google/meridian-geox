@@ -4772,6 +4772,7 @@ def _simulator_kwargs(**overrides: Any) -> dict[str, Any]:
       initial_alpha=0.1,
       alpha_options=(0.05, 0.1, 0.2),
       has_heavy_up=False,
+      has_go_dark=False,
       shared_experiment_type=_HOLDBACK,
       bell_x_domain=(-350.0, 1_000.0),
   )
@@ -4909,6 +4910,7 @@ class PowerSimulatorTest(parameterized.TestCase):
               spend_mode='bau_pct',
               cells=(_simulator_cell(bau_spend=None),),
               shared_experiment_type=_GO_DARK,
+              has_go_dark=True,
           ),
           'requires bau_spend',
       ),
@@ -4982,6 +4984,16 @@ class PowerSimulatorTest(parameterized.TestCase):
           'go_dark_with_has_heavy_up',
           dict(shared_experiment_type=_GO_DARK, has_heavy_up=True),
           'contradicts',
+      ),
+      (
+          'go_dark_without_has_go_dark',
+          dict(shared_experiment_type=_GO_DARK),
+          'has_go_dark=False contradicts',
+      ),
+      (
+          'holdback_with_has_go_dark',
+          dict(has_go_dark=True),
+          'has_go_dark=True contradicts',
       ),
   )
   def test_power_simulator_invalid_raises(
@@ -5248,6 +5260,7 @@ class PowerSimulatorTest(parameterized.TestCase):
         ),
     )
     self.assertTrue(sim.has_heavy_up)
+    self.assertTrue(sim.has_go_dark)
     self.assertIsNone(sim.shared_experiment_type)
     self.assertEqual(sim.cells[0].max_bau_pct, 100.0)
     self.assertIsNone(sim.cells[1].max_bau_pct)

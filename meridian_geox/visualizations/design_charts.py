@@ -2338,7 +2338,9 @@ def _simulator_takeaway(
 ) -> alt.LayerChart:
   """Builds the live summary lines and guardrail check below the charts."""
   spend_phrase = report_text.simulator_spend_phrase(
-      simulator.shared_experiment_type, spend_mode=simulator.spend_mode
+      simulator.shared_experiment_type,
+      spend_mode=simulator.spend_mode,
+      has_go_dark=simulator.has_go_dark,
   )
   cpic_expr = _vega_money('sim_cpic', cpic_fmt, currency_symbol)
   spend_expr = _vega_money('datum.spend', ',.0f', currency_symbol)
@@ -2591,6 +2593,7 @@ def power_simulator_chart(
               simulator.shared_experiment_type,
               spend_mode=simulator.spend_mode,
               currency_symbol=currency_symbol,
+              has_go_dark=simulator.has_go_dark,
           ),
       ),
   )

@@ -1347,6 +1347,8 @@ class PowerSimulator:
       alpha radio control (always includes `initial_alpha`).
     has_heavy_up: Whether any simulated cell is a `HEAVY_UP` cell (adds
       diminishing-returns guidance).
+    has_go_dark: Whether any simulated cell is a `GO_DARK` cell (names the
+      spend of mixed cells "spend changed").
     shared_experiment_type: Experiment type shared by all simulated cells, or
       `None` when types differ across cells.
     bell_x_domain: `(x_min, x_max)` domain of the incremental-conversions axis
@@ -1365,6 +1367,7 @@ class PowerSimulator:
   initial_alpha: float
   alpha_options: tuple[float, ...]
   has_heavy_up: bool
+  has_go_dark: bool
   shared_experiment_type: api.ExperimentType | None
   bell_x_domain: tuple[float, float]
 
@@ -1455,13 +1458,21 @@ class PowerSimulator:
           'shared_experiment_type must be an ExperimentType or None, got'
           f' {self.shared_experiment_type!r}.'
       )
-    # `shared_experiment_type` is the type of every cell and `has_heavy_up`
-    # whether any cell is heavy-up, so the two must agree.
+    # `shared_experiment_type` is the type of every cell, and `has_heavy_up`
+    # and `has_go_dark` say whether any cell is heavy-up or go-dark, so they
+    # must agree.
     if self.shared_experiment_type is not None and self.has_heavy_up != (
         self.shared_experiment_type == api.ExperimentType.HEAVY_UP
     ):
       raise ValueError(
           f'has_heavy_up={self.has_heavy_up} contradicts'
+          f' shared_experiment_type={self.shared_experiment_type.name}.'
+      )
+    if self.shared_experiment_type is not None and self.has_go_dark != (
+        self.shared_experiment_type == api.ExperimentType.GO_DARK
+    ):
+      raise ValueError(
+          f'has_go_dark={self.has_go_dark} contradicts'
           f' shared_experiment_type={self.shared_experiment_type.name}.'
       )
     if (
@@ -1892,6 +1903,7 @@ def power_simulator(
       has_heavy_up=any(
           r.experiment_type == api.ExperimentType.HEAVY_UP for r in raw_cells
       ),
+      has_go_dark=api.ExperimentType.GO_DARK in cell_types,
       shared_experiment_type=shared_type,
       bell_x_domain=(x_min, x_max),
   )

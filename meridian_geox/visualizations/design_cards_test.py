@@ -350,6 +350,42 @@ class DesignCardsTest(parameterized.TestCase):
             design_set, goals=goals, ramp_days=ramp, cooldown_days=cooldown
         )
 
+  @parameterized.named_parameters(
+      (
+          'go_dark_and_heavy_up',
+          [api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+          'Spend changed',
+      ),
+      (
+          'all_go_dark',
+          [api.ExperimentType.GO_DARK, api.ExperimentType.GO_DARK],
+          'Spend changed',
+      ),
+      (
+          'all_heavy_up',
+          [api.ExperimentType.HEAVY_UP, api.ExperimentType.HEAVY_UP],
+          'Incremental spend',
+      ),
+      (
+          'holdback_and_heavy_up',
+          [api.ExperimentType.HOLDBACK, api.ExperimentType.HEAVY_UP],
+          'Incremental spend',
+      ),
+      (
+          'holdback_and_go_dark',
+          [api.ExperimentType.HOLDBACK, api.ExperimentType.GO_DARK],
+          'Spend changed',
+      ),
+  )
+  def test_multicell_spend_tile_title(self, types, title):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1, types=types, target_budget=None
+    )
+    _, blocks = design_cards.recommended_design_card(
+        design_set, goals=report_data.DesignGoals()
+    )
+    self.assertIn(title, self._stats_tiles(blocks))
+
   def test_multicell_weekly_one_sided_and_non_finite_diagnostics(self):
     design_set = report_test_utils.make_design_set(
         n_candidates=1,
@@ -390,7 +426,7 @@ class DesignCardsTest(parameterized.TestCase):
     for expected in (
         'one-sided',
         '4-week test window',
-        'Incremental spend',
+        'Spend changed',
         'Treatment 1:',
         'Treatment 2:',
         'Set goals to rank candidates against them.',
@@ -726,7 +762,7 @@ class DesignCardsTest(parameterized.TestCase):
         )
     )
     html = _render_card(card, default_candidate=first_id)
-    self.assertIn('Incremental spend', html)
+    self.assertIn('Spend changed', html)
     self.assertIn(
         'Then run analyze() with an AnalysisConfig using this design,'
         ' analysis_start_date, and analysis_end_date.',
@@ -1190,7 +1226,7 @@ class DesignCardsTest(parameterized.TestCase):
         for b in col_blocks
         if isinstance(b, formatter.TableSpec) and b.id == 'candidates-table'
     )
-    self.assertIn('Incremental spend', col_table.column_headers)
+    self.assertIn('Spend changed', col_table.column_headers)
     col_buttons = cast(
         tuple[tuple[formatter.Button, ...], ...], col_table.row_buttons
     )
@@ -1239,7 +1275,7 @@ class DesignCardsTest(parameterized.TestCase):
       )
       self.assertEqual(
           minimal.column_headers,
-          ('Option', 'MDE', 'Incremental spend', 'Treatment geos'),
+          ('Option', 'MDE', 'Spend changed', 'Treatment geos'),
       )
       self.assertIsNone(minimal.row_tones)
       self.assertNotIn('Chance:', minimal.description or '')
@@ -2359,20 +2395,26 @@ class CandidateComparisonCardTest(parameterized.TestCase):
               n_candidates=2, types=[api.ExperimentType.GO_DARK]
           ),
           api.ExperimentType.GO_DARK,
+          True,
       ),
       (
           'multi_cell',
           lambda: report_test_utils.make_design_set(n_candidates=2, cells=2),
           None,
+          False,
       ),
       # Different single-cell types share no spend definition either.
-      ('mixed_single_cell_types', _mixed_single_cell_set, None),
+      ('mixed_single_cell_types', _mixed_single_cell_set, None, True),
   )
-  def test_spend_follows_the_experiment_type(self, make_set, shared_type):
+  def test_spend_follows_the_experiment_type(
+      self, make_set, shared_type, has_go_dark
+  ):
     design_set = make_set()
     _, blocks = _comparison_card(design_set, _default_goals(design_set))
     specs = _specs_by_id(blocks)
-    spend_label, spend_help = report_text.spend_definition(shared_type)
+    spend_label, spend_help = report_text.spend_definition(
+        shared_type, has_go_dark=has_go_dark
+    )
     self.assertIn(spend_label, specs['candidate-table'].column_headers)
     self.assertEqual(
         specs['tradeoff-chart'].reading_guide,

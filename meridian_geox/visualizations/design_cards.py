@@ -109,6 +109,12 @@ def _single_cell_type(
   return next(iter(summary.cells.values())).experiment_type
 
 
+def _has_go_dark(summaries: Iterable[report_data.CandidateSummary]) -> bool:
+  """Whether any cell of the candidates is go-dark."""
+  cells = itertools.chain.from_iterable(s.cells.values() for s in summaries)
+  return any(c.experiment_type == api.ExperimentType.GO_DARK for c in cells)
+
+
 @dataclasses.dataclass(frozen=True)
 class _Candidate:
   """Precomputed per-candidate inputs shared across design card builders."""
@@ -498,7 +504,7 @@ def _prepare_candidates(
     design = design_set.designs[summary.design_id]
     config = design.design_config
     spend_label, spend_help = report_text.spend_definition(
-        _single_cell_type(summary)
+        _single_cell_type(summary), has_go_dark=_has_go_dark([summary])
     )
     candidates.append(
         _Candidate(
@@ -1477,11 +1483,12 @@ def candidate_details_card(
   has_chance = any(c.metrics.chance is not None for c in candidates)
   has_goals = any(goal_statuses)
   spend_labels = {c.spend_label for c in candidates}
-  spend_header = (
-      next(iter(spend_labels))
-      if len(spend_labels) == 1
-      else report_text.spend_terms(None).label
-  )
+  if len(spend_labels) == 1:
+    spend_header = next(iter(spend_labels))
+  else:
+    spend_header = report_text.spend_terms(
+        None, has_go_dark=_has_go_dark(c.summary for c in candidates)
+    ).label
 
   headers: list[str] = ['Option']
   if has_chance:
@@ -2197,7 +2204,7 @@ def candidate_comparison_card(
   metrics = report_data.candidate_metrics(design_set, summaries, goals)
   designs = {s.design_id: design_set.designs[s.design_id] for s in summaries}
   spend_label, spend_help = report_text.spend_definition(
-      _shared_experiment_type(summaries)
+      _shared_experiment_type(summaries), has_go_dark=_has_go_dark(summaries)
   )
   # A single candidate has nothing to compare or select, so its card skips
   # the ranked table and the tradeoff chart.

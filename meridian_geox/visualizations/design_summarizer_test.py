@@ -138,7 +138,7 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn(
         '<span>Types:</span> Treatment 1 go dark, Treatment 2 heavy-up', html
     )
-    self.assertIn('Incremental spend', html)
+    self.assertIn('Spend changed', html)
     self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target CpIC €6.50', html)
     # No calendar without a start date, nor map without a map config.
     self.assertCountEqual(
