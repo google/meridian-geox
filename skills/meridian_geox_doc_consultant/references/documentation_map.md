@@ -6,7 +6,8 @@ the relevant page to consult when answering user questions. To read a page,
 fetch its Markdown version by appending `.md` to the URL listed below.
 
 Freshness: summaries checked against the GeoX docs on 2026-10-09
-(`meridian-geox` 1.0.1); `.md` availability, the placeholder page, and the
+(`meridian-geox` 1.0.1) and updated for weekly ingestion
+(`meridian-geox` > 1.0.1); `.md` availability, the placeholder page, and the
 notebook page checked on 2026-12-12.
 
 The code names in each entry are the classes, functions, and parameters that the
@@ -47,18 +48,23 @@ page documents. Use them as keywords for direct term search.
 *   **Data Preparation & Validation:**
 
     *   `https://developers.google.com/meridian/geox/prepare-your-pretest-data`
-        (The daily data format with `date`, `location`, and `conversions`
-        columns, plus `spend` or one spend column per cell (`spend_cell_1`,
-        `spend_cell_2`, ...); spend requirements per experiment type; the
-        minimum pretest length (3 times the test duration); and best practices:
-        no metrics with negative values, no weekly data, and one primary KPI
-        (check secondary KPIs post-test with `analyze`). Answers questions like
-        "What data do I need?" and questions about refunds, weekly data, and
-        secondary KPIs.)
+        (The daily (default) or native weekly data format
+        (`time_granularity=TimeGranularity.WEEKLY`, `meridian-geox` > 1.0.1)
+        with `date` (same-weekday week-start for weekly), `location`, and
+        `conversions` columns, plus `spend` or one spend column per cell
+        (`spend_cell_1`, `spend_cell_2`, ...); spend requirements per
+        experiment type; the minimum pretest length (3N periods: days or
+        weeks, with whole-week `experiment_duration` >= 2 weeks); and best
+        practices: no metrics with negative values, don't disaggregate weekly
+        rows, and one primary KPI (check secondary KPIs post-test with
+        `analyze`). Answers questions like "What data do I need?" and
+        questions about refunds, weekly data, and secondary KPIs.)
     *   `https://developers.google.com/meridian/geox/data-validation-and-quality-checks`
         (Validation checks, which raise a `ValueError`, vs. quality checks,
         which log warnings and return a `QualityCheckResult`, at both the design
-        and analysis stages, including the allowed values of
+        and analysis stages, including `DesignConfig.time_granularity`
+        (`TimeGranularity.DAILY` or `TimeGranularity.WEEKLY`, inherited at
+        analysis), whole-period `experiment_duration`, and the allowed values of
         `max_conversions_percent` and `cost_per_incremental_conversion`;
         automatic geo and date exclusions controlled by `QualityCheckConfig`
         (`exclude_geos_no_response`, `exclude_outlier_dates`). Answers questions
@@ -78,7 +84,8 @@ page documents. Use them as keywords for direct term search.
         are candidates ranked?" and "Why stratified sampling?")
     *   `https://developers.google.com/meridian/geox/config-your-preferred-design`
         (Walkthrough of `run_design` with `DesignConfig` (e.g.,
-        `experiment_duration`, `experiment_types`,
+        `experiment_duration`, `time_granularity` with `TimeGranularity.DAILY`
+        or `TimeGranularity.WEEKLY`, `experiment_types`,
         `cost_per_incremental_conversion`), `Constraints` (e.g.,
         `excluded_geos`, `excluded_dates`, `budget_constraint`,
         `max_conversions_percent`), and `Budget`; evaluating viability,
@@ -116,10 +123,12 @@ page documents. Use them as keywords for direct term search.
     *   `https://developers.google.com/meridian/geox/prepare-your-analysis-data`
         (Loading the saved design (`Design.load_from_json`), setting
         `AnalysisConfig` (`design`, `analysis_start_date`, `analysis_end_date`),
-        preparing data that covers both the pretest and test periods, and
-        running `analyze`. Answers questions like "How do I run the analysis?"
-        and questions about the analysis window, including a cooldown period
-        (extend `analysis_end_date`).)
+        preparing daily or weekly data that covers both the pretest and test
+        periods, and running `analyze`, which inherits `time_granularity`
+        (`TimeGranularity`) from the design (week-start dates for weekly).
+        Answers questions like "How do I run the analysis?" and questions about
+        the analysis window, including a cooldown period (extend
+        `analysis_end_date`).)
     *   `https://developers.google.com/meridian/geox/counterfactual-modeling`
         (The average treatment effect on the treated (ATT) and the
         business-as-usual counterfactual framing. Answers questions like "What
@@ -145,7 +154,8 @@ page documents. Use them as keywords for direct term search.
 *   **API Reference:**
 
     *   `https://developers.google.com/meridian/geox/api-reference` (Every
-        public class and function, with fields and defaults: `DesignConfig`,
+        public class and function, with fields and defaults: `DesignConfig`
+        (including `time_granularity`), `TimeGranularity` (`DAILY`, `WEEKLY`),
         `Constraints`, `Budget`, `DesignSet`, `Design`, `PerCellDesign`,
         `QualityCheckConfig`, `AnalysisConfig`, `AnalysisResult`, and
         `AnalysisMetrics`, including advanced settings such as `n_candidates`,
