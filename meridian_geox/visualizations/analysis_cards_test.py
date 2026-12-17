@@ -689,6 +689,30 @@ class AnalysisCardsTest(absltest.TestCase):
     self.assertLen(blocks, 1)
     self.assertEqual(self._half_chart_id(blocks[0]), 'cumulative-lift-cell_1')
 
+  def test_cumulative_unusable_icpd_omits_efficiency_chart(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=3_000.0, icpd=2.0
+    )
+    zero = api.Estimate(0.0, -1.0, 1.0, 0.5, 0.5)
+    zero_icpd = dataclasses.replace(
+        result,
+        results={
+            'cell_1': dataclasses.replace(result.results['cell_1'], icpd=zero)
+        },
+    )
+    # As in Card 1's "not estimable" iCPD row: an interval flipped across zero
+    # (spend barely changed) or a zero iCPD has no efficiency to track.
+    for name, unusable in (
+        ('degenerate', report_test_utils.with_degenerate_icpd(result)),
+        ('zero', zero_icpd),
+    ):
+      with self.subTest(name):
+        _, blocks = self._cumulative_card(unusable, target_cpic=1.0)
+        self.assertLen(blocks, 1)
+        self.assertEqual(
+            self._half_chart_id(blocks[0]), 'cumulative-lift-cell_1'
+        )
+
   def test_cumulative_without_lift_falls_back_to_efficiency_or_none(self):
     result = report_test_utils.make_analysis_result(
         self.single_design, observed_days=30, lift=3_000.0, icpd=2.0

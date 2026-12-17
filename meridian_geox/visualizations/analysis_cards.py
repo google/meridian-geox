@@ -273,6 +273,10 @@ def _cumulative_cell_specs(
       report_view=report_view,
   )
 
+  # As in Card 1's estimates and Card 2: no efficiency chart when the iCPD is
+  # not estimable (e.g. flipped across zero when incremental spend is ~0).
+  if not report_data.icpd_usable(metrics.icpd):
+    return [lift_spec] if lift_spec is not None else []
   eff_summary = report_data.cumulative_efficiency_summary(
       metrics, window, target_cpic=target_cpic
   )
@@ -317,7 +321,8 @@ def cumulative_effect_card(
 
   Each treatment cell gets a side-by-side row of cumulative incremental
   conversions (or value) and cumulative iCPD; the efficiency chart is omitted
-  when the cell has no usable spend. A cell left with one chart gets
+  when the cell has no usable spend or its iCPD is not estimable
+  (`report_data.icpd_usable`). A cell left with one chart gets
   `.geox-half-chart`, except that when no cell has an efficiency chart,
   multi-cell lift charts pack two per row instead.
 
