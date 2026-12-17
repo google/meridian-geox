@@ -23,6 +23,8 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-17
+
 * Add interactive two-page HTML experiment design reports with ranked
   candidate comparisons, interactive geo assignment maps supporting optional
   polygon boundaries, launch schedule timelines, goal feasibility checks,
@@ -66,6 +68,7 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 * Initial release
 
-[Unreleased]: https://github.com/google/meridian-geox/compare/v1.0.1...HEAD
+[Unreleased]: https://github.com/google/meridian-geox/compare/v1.1.0...HEAD
+[1.1.0]: https://github.com/google/meridian-geox/releases/tag/v1.1.0
 [1.0.1]: https://github.com/google/meridian-geox/releases/tag/v1.0.1
 [1.0.0]: https://github.com/google/meridian-geox/releases/tag/v1.0.0
