@@ -2030,13 +2030,17 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     for expected in (
         'Detailed results',
         'How the observed and counterfactual totals give the effect',
+        'shaded on the illustrative charts',
+        'Illustrative curve',
         'Observed in treatment geos − ',
         'Counterfactual (expected) = 1.0k Incremental · 90% CI [600, 1.4k]',
-        ('Most likely 0.500 (90% CI 0.300 to 0.700), below your 1.000'
+        ('Point estimate: 0.500 (90% CI 0.300 to 0.700), below your 1.000'
          ' target.'),
         'green dashed: your target iCPD (1 ÷ target CpIC).',
     ):
       self.assertIn(expected, text)
+    self.assertNotIn('likely values', text.lower())
+    self.assertNotIn('Most likely', text)
     self.assertIn('class="geox-equation"', html)
     # A significant lift: the iCPD chart only, spanning the card.
     self.assertEqual(
@@ -2054,7 +2058,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     text, html = self._details(result)
     self.assertIn('so no effect can be confirmed.', text)
     # As on Card 1, no target verdict or line without a significant lift.
-    self.assertIn('Most likely 0.500 (90% CI -1.500 to 2.500).', text)
+    self.assertIn('Point estimate: 0.500 (90% CI -1.500 to 2.500).', text)
     self.assertEqual(self._target_rules(html), {})
     titles = self._chart_titles(html)
     # As in v3: the lift and the iCPD.
@@ -2066,14 +2070,14 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     value_text, value_html = self._details(
         result, response_is_value=True, target_cpic=0.5
     )
-    self.assertIn('Most likely 0.50 (90% CI -1.50 to 2.50).', value_text)
+    self.assertIn('Point estimate: 0.50 (90% CI -1.50 to 2.50).', value_text)
     self.assertEqual(self._target_rules(value_html), {})
 
   def test_detailed_results_variants(self):
     result = _analysis_result(self.design)
     # No target: no target sentence.
     text, _ = self._details(result, target_cpic=None)
-    self.assertNotIn('target', text.split('Most likely 0.500')[1][:80])
+    self.assertNotIn('target', text.split('Point estimate: 0.500')[1][:80])
     # Count mode with target_cpic=2.0: the target iCPD is 0.5.
     _, html = self._details(result, target_cpic=2.0)
     self.assertEqual(self._target_rules(html), {'icpd-cell_1': 0.5})
@@ -2084,7 +2088,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     )
     self.assertEqual(self._target_rules(html), {'icpd-cell_1': 2.0})
     self.assertIn(
-        'Most likely 0.50 (90% CI 0.30 to 0.70), below your 2.00 target.',
+        'Point estimate: 0.50 (90% CI 0.30 to 0.70), below your 2.00 target.',
         text,
     )
     # A significant lift without a usable iCPD falls back to the lift chart,
@@ -2119,7 +2123,8 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
     }))
     self.assertIn(
-        'Most likely 0.500 (90% CI 0.300 to ∞), below your 1.000 target.', text
+        'Point estimate: 0.500 (90% CI 0.300 to ∞), below your 1.000 target.',
+        text,
     )
 
   def test_detailed_results_defaults(self):
@@ -2170,7 +2175,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ['How large is the lift, and how sure are we?',
          'How many conversions did each unit of spend buy?'],
     )
-    self.assertIn('Most likely -0.500 (90% CI -0.550 to -0.450).', text)
+    self.assertIn('Point estimate: -0.500 (90% CI -0.550 to -0.450).', text)
     # An estimate outside its interval: flagged on its chart too.
     result = _analysis_result(self.design)
     lift = api.Estimate(3_000, 100, 1_700, 1.0, 0.01)
@@ -2181,8 +2186,9 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     })
     text, html = self._details(outside)
     self.assertIn(
-        'Most likely +10.0%, outside its 90% CI (+0.3% to +5.7%), so review'
-        ' it first.', text,
+        'Point estimate: +10.0%, outside its 90% CI (+0.3% to +5.7%), so'
+        ' review it first.',
+        text,
     )
     # The totals no longer add up to the estimate: no equation strip.
     self.assertNotIn('class="geox-equation"', html)

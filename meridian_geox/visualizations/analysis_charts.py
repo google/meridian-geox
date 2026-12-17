@@ -960,8 +960,8 @@ def effect_totals_chart(
   return alt.hconcat(left, right, spacing=40)
 
 
-# Likelihood chart colours, curve samples, reach in standard deviations on each
-# side of the point, and chart size.
+# Illustrative chart colours, curve samples, reach in standard deviations on
+# each side of the point, and chart size.
 _DENSITY_FILL = '#D7AEFB'
 _DENSITY_LINE = '#8430CE'
 _DENSITY_SAMPLES = 91
@@ -977,14 +977,20 @@ def density_chart(
     value_format: str,
     target: float | None = None,
 ) -> alt.LayerChart | None:
-  """Plots the likely values of an estimate, with its CI shaded.
+  """Plots an illustrative curve around an estimate, with its CI shaded.
 
-  GeoX CIs are often skewed, so the spread is a split normal: each side's
-  standard deviation matches that side of the reported CI at `level`, which
-  keeps the peak at the point estimate and the shaded share at `level`. A
-  one-sided CI uses the one-sided critical value. The reported standard
-  deviation is the fallback for an unbounded side or a bound on the wrong
-  side of the point.
+  This curve is for illustration purposes only to visually contextualize the
+  reported point estimate and confidence interval, not to represent an exact
+  probability or likelihood distribution. The GeoX library does not use a
+  split-normal distribution anywhere; confidence intervals are derived without
+  a normality assumption.
+
+  Because GeoX CIs can be skewed, the visual shape uses a split-normal curve
+  whose left and right standard deviations match each side of the reported CI
+  at `level`, keeping the peak at the point estimate and the shaded region
+  aligned with the reported CI bounds. A one-sided CI uses the one-sided
+  critical value. The reported standard deviation is the fallback for an
+  unbounded side or a bound on the wrong side of the point.
 
   Args:
     estimate: The estimate (for example iCPD or the relative lift).

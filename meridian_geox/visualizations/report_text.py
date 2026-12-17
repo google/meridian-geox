@@ -1359,8 +1359,9 @@ EXECUTIVE_SUMMARY_TITLE = 'Executive summary'
 DETAILS_TITLE = 'Detailed results'
 DETAILS_INTRO = (
     'How the observed and counterfactual totals give the effect, and how'
-    ' certain each estimate is ({:.0%} CIs in brackets and in the charts). The'
-    ' headline numbers and their intervals are in the Executive summary.'
+    ' certain each estimate is ({:.0%} CIs in brackets and shaded on the'
+    ' illustrative charts). The headline numbers and their intervals are in'
+    ' the Executive summary.'
 )
 
 
@@ -1454,7 +1455,7 @@ def _expected(experiment_type: api.ExperimentType | None) -> str:
   return 'expected without the change'
 
 
-# The Detailed results likelihood charts: incremental conversions (or value)
+# The Detailed results illustrative charts: incremental conversions (or value)
 # per unit of spend, and relative lift.
 DensityKind = Literal['icpd', 'lift']
 _DENSITY_KINDS = typing.get_args(DensityKind)
@@ -2509,7 +2510,19 @@ class AnalysisText:
     )
 
   def density_title(self, kind: DensityKind, label: str | None = None) -> str:
-    """Question title of a Detailed results chart (`label`: multi-cell)."""
+    """Question title of a Detailed results illustrative chart.
+
+    The plotted split-normal curve is for illustration purposes only; GeoX does
+    not use a split-normal distribution and derives CIs without a normality
+    assumption.
+
+    Args:
+      kind: Which illustrative chart to title.
+      label: Optional cell label appended for multi-cell reports.
+
+    Returns:
+      The chart heading.
+    """
     _check_density_kind(kind)
     if kind == 'lift':
       title = 'How large is the lift, and how sure are we?'
@@ -2520,14 +2533,28 @@ class AnalysisText:
     return f'{title} — {label}' if label else title
 
   def density_x_title(self, kind: DensityKind) -> str:
-    """X-axis title of a Detailed results chart."""
+    """X-axis title of a Detailed results illustrative chart.
+
+    The plotted split-normal curve is for illustration purposes only; GeoX does
+    not use a split-normal distribution and derives CIs without a normality
+    assumption.
+
+    Args:
+      kind: Which illustrative chart to label.
+
+    Returns:
+      The x-axis title.
+    """
     _check_density_kind(kind)
     if kind == 'lift':
       return 'Lift (% of counterfactual)'
     return f'Incremental {self.kpi} {self.per_spend_unit} (iCPD)'
 
   def density_guide(self, kind: DensityKind, level: float) -> str:
-    """'How to read' text of a Detailed results chart.
+    """'How to read' text of a Detailed results illustrative chart.
+
+    The curve is for illustration purposes only; GeoX does not use a
+    split-normal distribution and derives CIs without a normality assumption.
 
     Args:
       kind: The chart.
@@ -2540,13 +2567,15 @@ class AnalysisText:
     ci = f'{level:.0%} CI'
     if kind == 'lift':
       return (
-          'Curve: the likely values of the percentage lift (incremental'
-          f' {self.kpi} as a share of the counterfactual); shaded: its {ci};'
-          ' solid line: the point estimate; grey dashed: zero.'
+          'Illustrative curve around the percentage lift (incremental'
+          f' {self.kpi} as a share of the counterfactual), for visual context'
+          f' only and not an exact distribution; shaded: its {ci}; solid line:'
+          ' the point estimate; grey dashed: zero.'
       )
     guide = (
-        f'Curve: the likely values of iCPD; shaded: its {ci}; solid line:'
-        ' the point estimate; grey dashed: zero'
+        'Illustrative curve around iCPD, for visual context only and not an'
+        f' exact distribution; shaded: its {ci}; solid line: the point'
+        ' estimate; grey dashed: zero'
     )
     if self.target_cpic is None:
       return guide + '.'
@@ -2558,7 +2587,10 @@ class AnalysisText:
       estimate: tuple[float, float, float],
       level: float,
   ) -> str:
-    """Takeaway of a Detailed results chart.
+    """Takeaway of a Detailed results illustrative chart.
+
+    The plotted curve is for illustration purposes only; GeoX does not use a
+    split-normal distribution and derives CIs without a normality assumption.
 
     Args:
       kind: The chart.
@@ -2566,7 +2598,7 @@ class AnalysisText:
       level: Confidence level.
 
     Returns:
-      For example 'Most likely 2.50 (90% CI 2.10 to 2.90), at or above your
+      For example 'Point estimate: 2.50 (90% CI 2.10 to 2.90), at or above your
       2.00 target even in the worst case.'.
     """
     _check_density_kind(kind)
@@ -2584,7 +2616,7 @@ class AnalysisText:
         return format_number(value, digits)
 
       return (
-          f'Most likely {fmt(point)}, outside its {ci} ({fmt(lower)} to'
+          f'Point estimate: {fmt(point)}, outside its {ci} ({fmt(lower)} to'
           f' {fmt(upper)}), so review it first.'
       )
     if kind == 'lift':
@@ -2592,7 +2624,7 @@ class AnalysisText:
       if lower <= 0 <= upper:
         ending = '; the interval includes zero, so no effect can be confirmed.'
       pct = [format_percent(v, 1, signed=True) for v in (point, lower, upper)]
-      return f'Most likely {pct[0]} ({ci} {pct[1]} to {pct[2]}){ending}'
+      return f'Point estimate: {pct[0]} ({ci} {pct[1]} to {pct[2]}){ending}'
     # Like the efficiency tile, so small iCPDs do not round to zero.
     digits = icpd_digits(point, min_digits=self.icpd_min_digits)
     low, mid, high = (format_number(v, digits) for v in (lower, point, upper))
@@ -2616,7 +2648,7 @@ class AnalysisText:
         )
       else:
         versus = f', below your {goal} target'
-    return f'Most likely {mid} ({ci} {low} to {high}){versus}.'
+    return f'Point estimate: {mid} ({ci} {low} to {high}){versus}.'
 
   def equation(
       self,

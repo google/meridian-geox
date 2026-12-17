@@ -923,7 +923,23 @@ def _density_spec(
     level: float,
     label: str | None,
 ) -> formatter.ChartSpec | None:
-  """One likelihood chart (iCPD or lift) as a `ChartSpec`."""
+  """One illustrative chart (iCPD or lift) as a `ChartSpec`.
+
+  The plotted split-normal curve is for illustration purposes only; GeoX does
+  not use a split-normal distribution and derives CIs without a normality
+  assumption.
+
+  Args:
+    chart_id: HTML element identifier for the rendered chart.
+    text: Analysis wording and formatting helper.
+    kind: Which illustrative chart to build (`'icpd'` or `'lift'`).
+    estimate: Reported point estimate and confidence interval to illustrate.
+    level: Confidence level of the reported CI.
+    label: Optional cell label for multi-cell reports.
+
+  Returns:
+    A `ChartSpec` for the chart, or `None` when the estimate cannot be plotted.
+  """
   point, low, high = (
       estimate.point_estimate, estimate.lower_bound, estimate.upper_bound
   )

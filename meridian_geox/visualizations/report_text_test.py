@@ -663,10 +663,10 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertEqual(
         [text.density_takeaway('icpd', estimate, 0.9) for estimate in (
             (1.2, 0.8, 1.5), (0.9996, 0.9, 1.2))],
-        [('Most likely 1.200 (90% CI 0.800 to 1.500), at or above your 1.000'
-          ' target, but its interval reaches below it.'),
+        [('Point estimate: 1.200 (90% CI 0.800 to 1.500), at or above your'
+          ' 1.000 target, but its interval reaches below it.'),
          # Near the target, as on the iCPD tile.
-         ('Most likely 0.9996 (90% CI 0.900 to 1.200), below your 1.000'
+         ('Point estimate: 0.9996 (90% CI 0.900 to 1.200), below your 1.000'
           ' target.')],
     )
     # A small upper bound keeps its own digits, so the CI never inverts.
@@ -676,15 +676,16 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
          for is_value, cpic, estimate in (
              (False, 100.0, (0.0004, 0.0002, 0.0006)),
              (True, 1.0, (0.004, 0.002, 0.006)))],
-        [('Most likely 0.0004 (90% CI 0.0002 to 0.0006), below your 0.010'
+        [('Point estimate: 0.0004 (90% CI 0.0002 to 0.0006), below your 0.010'
           ' target.'),
-         'Most likely 0.004 (90% CI 0.002 to 0.006), below your 1.00 target.'],
+         ('Point estimate: 0.004 (90% CI 0.002 to 0.006), below your 1.00'
+          ' target.')],
     )
     self.assertEqual(
         report_text.AnalysisText(
             True, '$', target_cpic=0.3
         ).density_takeaway('icpd', (3.334, 3.333, 3.50), 0.9),
-        'Most likely 3.3340 (90% CI 3.3330 to 3.5000), at or above your'
+        'Point estimate: 3.3340 (90% CI 3.3330 to 3.5000), at or above your'
         ' 3.3333 target, but its interval reaches below it.',
     )
     self.assertEqual(
@@ -695,26 +696,26 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     )
     self.assertEqual(
         text.density_takeaway('icpd', (2.7729, 1.0203, 3.0498), 0.9),
-        'Most likely 2.773 (90% CI 1.020 to 3.050), at or above your 1.000'
+        'Point estimate: 2.773 (90% CI 1.020 to 3.050), at or above your 1.000'
         ' target even in the worst case.',
     )
     # One-sided: '∞', not 'inf'.
     self.assertEqual(
         text.density_takeaway('icpd', (0.5, 0.3, math.inf), 0.9),
-        'Most likely 0.500 (90% CI 0.300 to ∞), below your 1.000 target.',
+        'Point estimate: 0.500 (90% CI 0.300 to ∞), below your 1.000 target.',
     )
     self.assertEqual(
         text.density_takeaway('lift', (0.0008, -0.0228, 0.0046), 0.9),
-        'Most likely +0.1% (90% CI -2.3% to +0.5%); the interval includes'
+        'Point estimate: +0.1% (90% CI -2.3% to +0.5%); the interval includes'
         ' zero, so no effect can be confirmed.',
     )
     self.assertEqual(
         text.density_takeaway('lift', (0.03, 0.02, 0.04), 0.9),
-        'Most likely +3.0% (90% CI +2.0% to +4.0%).',
+        'Point estimate: +3.0% (90% CI +2.0% to +4.0%).',
     )
     self.assertEqual(
         text.density_takeaway('icpd', (5.0, 0.3, 0.7), 0.9),
-        'Most likely 5.000, outside its 90% CI (0.300 to 0.700), so review'
+        'Point estimate: 5.000, outside its 90% CI (0.300 to 0.700), so review'
         ' it first.',
     )
     value = report_text.AnalysisText(True, '$', target_cpic=0.5)
@@ -727,16 +728,16 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertEqual(
         [value.density_takeaway('icpd', estimate, 0.9) for estimate in (
             (2.773, 1.02, 3.05), (2.773, 2.1, 3.05), (1.5, 1.02, 3.05))],
-        [('Most likely 2.77 (90% CI 1.02 to 3.05), at or above your 2.00'
+        [('Point estimate: 2.77 (90% CI 1.02 to 3.05), at or above your 2.00'
           ' target, but its interval reaches below it.'),
-         ('Most likely 2.77 (90% CI 2.10 to 3.05), at or above your 2.00'
+         ('Point estimate: 2.77 (90% CI 2.10 to 3.05), at or above your 2.00'
           ' target even in the worst case.'),
-         'Most likely 1.50 (90% CI 1.02 to 3.05), below your 2.00 target.'],
+         'Point estimate: 1.50 (90% CI 1.02 to 3.05), below your 2.00 target.'],
     )
     self.assertEqual(
         report_text.AnalysisText(True).density_takeaway(
             'icpd', (2.773, 1.02, 3.05), 0.9),
-        'Most likely 2.77 (90% CI 1.02 to 3.05).',
+        'Point estimate: 2.77 (90% CI 1.02 to 3.05).',
     )
     # Within report_data's 1e-6 relative tolerance: not flagged.
     self.assertNotIn(
@@ -745,6 +746,10 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertIn(
         'green dashed: your target iCPD (1 ÷ target CpIC).',
         value.density_guide('icpd', 0.9),
+    )
+    self.assertIn(
+        'shaded on the illustrative charts',
+        report_text.DETAILS_INTRO.format(0.9),
     )
     self.assertEqual(
         report_text.AnalysisText().density_x_title('icpd'),
@@ -759,6 +764,9 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.0)
     guide = text.density_guide(kind, 0.9)
     self.assertIn(expected, guide)
+    self.assertIn('Illustrative curve', guide)
+    self.assertIn('not an exact distribution', guide)
+    self.assertNotIn('likely values', guide.lower())
     self.assertIn('shaded: its 90% CI', guide)
     self.assertNotIn('iCPA', guide)
 
