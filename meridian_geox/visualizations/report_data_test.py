@@ -3774,7 +3774,8 @@ class CellReadoutsTest(parameterized.TestCase):
     negative = self._with(icpd=api.Estimate(-0.5, -0.7, -0.3, 0.1, 0.01))
     (readout,) = report_data.cell_readouts(negative)
     self.assertTrue(readout.significant)
-    self.assertIsNone(readout.efficiency)
+    self.assertEqual(readout.efficiency, (-0.5, -0.7, -0.3))
+    self.assertIsNone(readout.efficiency_value)
     infinite = self._with(lift=api.Estimate(math.inf, 600, math.inf, 1, 0.01))
     (readout,) = report_data.cell_readouts(infinite)
     self.assertIsNotNone(readout.efficiency)
@@ -3784,22 +3785,19 @@ class CellReadoutsTest(parameterized.TestCase):
     (readout,) = report_data.cell_readouts(self.result)
     assert readout.efficiency is not None
     point, lower, upper = readout.efficiency
-    self.assertAlmostEqual(point, 2.0)
+    # The iCPD itself, not its reciprocal.
+    self.assertAlmostEqual(point, 0.5)
     self.assertLess(lower, point)
     self.assertGreater(upper, point)
     self.assertEqual(readout.efficiency_value, point)
-    (roas,) = report_data.cell_readouts(self.result, response_is_value=True)
-    assert roas.efficiency is not None
-    self.assertAlmostEqual(roas.efficiency[0], 0.5)
     assert readout.spend is not None
     self.assertAlmostEqual(readout.spend, 2_000.0)
-    # A CI that reaches zero lift gives an unbounded iCPA.
+    # Not significant: no headline iCPD.
     weak = report_test_utils.make_analysis_result(
         self.design, lift=100, half_width=400, icpd=0.5
     )
     (weak_readout,) = report_data.cell_readouts(weak)
-    assert weak_readout.efficiency is not None
-    self.assertTrue(math.isinf(weak_readout.efficiency[2]))
+    self.assertIsNotNone(weak_readout.efficiency)
     self.assertIsNone(weak_readout.efficiency_value)
 
   @parameterized.parameters(
@@ -3827,8 +3825,7 @@ class CellReadoutsTest(parameterized.TestCase):
         for cell, metrics in self.result.results.items()
     })
     (readout,) = report_data.cell_readouts(one_sided)
-    # iCPA = 1 / iCPD: an unbounded iCPD gives an iCPA bound of zero.
-    self.assertEqual(readout.efficiency, (2.0, 0.0, 1 / 0.3))
+    self.assertEqual(readout.efficiency, (0.5, 0.3, math.inf))
     assert readout.spend is not None
     self.assertAlmostEqual(readout.spend, 2_000.0)
 

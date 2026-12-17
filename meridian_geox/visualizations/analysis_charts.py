@@ -719,15 +719,14 @@ def cumulative_icpd_chart(
     response_is_value: bool = False,
     currency_symbol: str = '',
 ) -> alt.LayerChart | None:
-  """Plots running cumulative iCPD (or iROAS) over the analysis window.
+  """Plots running cumulative iCPD over the analysis window.
 
   Args:
     metrics: Per-cell analysis metrics containing `cumulative_icpd`.
     window: Analysis date window for cooldown shading and boundary markers.
-    target_cpic: Optional target iCPA (or `1 / target iROAS` when
-      `response_is_value` is `True`); draws a dashed horizontal reference line
-      at `1 / target_cpic` when set, labeled with the same precision as the
-      efficiency takeaway.
+    target_cpic: Optional target cost per incremental conversion (CpIC);
+      draws a dashed horizontal reference line at `1 / target_cpic` when set,
+      labeled with the same precision as the efficiency takeaway.
     response_is_value: Whether conversions represent monetary value.
     currency_symbol: Currency prefix for y-axis and target label formatting.
 
@@ -752,7 +751,8 @@ def cumulative_icpd_chart(
   target_icpd = summary.target_icpd
   max_abs = float(frame['icpd'].abs().max())
   digits = report_text.icpd_digits(
-      max_abs if target_icpd is None else min(target_icpd, max_abs or np.inf)
+      max_abs if target_icpd is None else min(target_icpd, max_abs or np.inf),
+      min_digits=text.icpd_min_digits,
   )
   target = None
   if target_icpd is not None and target_cpic is not None:
@@ -760,6 +760,7 @@ def cumulative_icpd_chart(
         summary.final_icpd,
         target_icpd,
         meets_target=bool(summary.meets_target),
+        min_digits=text.icpd_min_digits,
     )
     target = (
         target_icpd,
@@ -770,9 +771,7 @@ def cumulative_icpd_chart(
       'icpd',
       window,
       y_title=f'Incremental {text.kpi} {text.per_spend_unit}',
-      tooltip_title=(
-          'Cumulative iROAS' if response_is_value else 'Cumulative iCPD'
-      ),
+      tooltip_title='Cumulative iCPD',
       digits=digits,
       target=target,
   )
@@ -962,13 +961,11 @@ def effect_totals_chart(
 
 
 # Likelihood chart colours, curve samples, reach in standard deviations on each
-# side of the point, share of the CI a reciprocal axis keeps (1 / (2 · upper)
-# to 2 / lower), and chart size.
+# side of the point, and chart size.
 _DENSITY_FILL = '#D7AEFB'
 _DENSITY_LINE = '#8430CE'
 _DENSITY_SAMPLES = 91
 _DENSITY_REACH_SDS = 4
-_RECIPROCAL_AXIS_FACTOR = 2
 _DENSITY_WIDTH, _DENSITY_HEIGHT = 400, 150
 
 
@@ -978,7 +975,6 @@ def density_chart(
     level: float,
     x_title: str,
     value_format: str,
-    reciprocal: bool = False,
     target: float | None = None,
 ) -> alt.LayerChart | None:
   """Plots the likely values of an estimate, with its CI shaded.
@@ -995,8 +991,6 @@ def density_chart(
     level: Confidence level of the reported CI.
     x_title: Axis title.
     value_format: d3 format of the axis and tooltip values.
-    reciprocal: Plot 1 / estimate (for example iCPA from iCPD); only
-      positive estimates are shown.
     target: Optional target in the displayed units, drawn as a green rule.
 
   Returns:
@@ -1031,19 +1025,7 @@ def density_chart(
     return None
   low = point - _DENSITY_REACH_SDS * sd_low
   high = point + _DENSITY_REACH_SDS * sd_high
-  if reciprocal:
-    if point <= 0:
-      return None
-    # Bound the shown axis by the CI, from 1 / (2 · upper) to 2 / lower, so
-    # the interval fills a readable share of it; sample evenly in 1 / value.
-    low = max(low, (lower if lower > 0 else point) / _RECIPROCAL_AXIS_FACTOR)
-    if math.isfinite(upper) and upper > point:
-      high = min(high, _RECIPROCAL_AXIS_FACTOR * upper)
-    if high <= low:
-      return None
-    grid = 1 / np.linspace(1 / high, 1 / low, _DENSITY_SAMPLES)
-  else:
-    grid = np.linspace(low, high, _DENSITY_SAMPLES)
+  grid = np.linspace(low, high, _DENSITY_SAMPLES)
   # The exact CI bounds and point, so the shading ends on the bounds.
   values = sorted({float(v) for v in grid} | {
       v for v in (lower, point, upper) if math.isfinite(v) and low <= v <= high
@@ -1053,24 +1035,16 @@ def density_chart(
   for value in values:
     sd = sd_low if value < point else sd_high
     density = scale * math.exp(-0.5 * ((value - point) / sd) ** 2)
-    if reciprocal:
-      # Change of variables: the density of 1 / X at 1 / v is f(v) v².
-      density *= value * value
     rows.append({
-        'x': 1 / value if reciprocal else value,
+        'x': value,
         'density': density,
         'in_ci': lower <= value <= upper,
     })
-  if reciprocal and math.isinf(upper):
-    # An unbounded iCPD makes 0 the lowest iCPA: the curve reaches it.
-    rows.append({'x': 0.0, 'density': 0.0, 'in_ci': True})
   frame = pd.DataFrame(rows).sort_values('x')
   x_axis = alt.X(
       'x:Q',
       title=x_title,
       axis=alt.Axis(format=value_format, tickCount=5, labelOverlap='greedy'),
-      # Keep a narrow iCPA range (e.g. $99–$101) off a zero-based axis.
-      scale=alt.Scale(zero=False) if reciprocal else alt.Undefined,
   )
   layers: list[alt.Chart] = [
       alt.Chart(frame[frame['in_ci']])
@@ -1084,16 +1058,13 @@ def density_chart(
           tooltip=[alt.Tooltip('x:Q', title=x_title, format=value_format)],
       ),
       charts.rule(
-          pd.DataFrame({'x': [1 / point if reciprocal else point]}),
+          pd.DataFrame({'x': [point]}),
           _DENSITY_LINE,
           x='x:Q',
       ),
+      charts.rule(pd.DataFrame({'x': [0.0]}), charts.GREY_700, [4, 4],
+                  x='x:Q'),
   ]
-  if not reciprocal:
-    layers.append(
-        charts.rule(pd.DataFrame({'x': [0.0]}), charts.GREY_700, [4, 4],
-                    x='x:Q')
-    )
   if target is not None:
     layers.append(
         charts.rule(pd.DataFrame({'x': [target]}), charts.GREEN, [4, 4],

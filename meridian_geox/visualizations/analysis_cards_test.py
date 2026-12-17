@@ -535,7 +535,7 @@ class AnalysisCardsTest(absltest.TestCase):
         'Is efficiency on target?',
     )
     self.assertIn(
-        'Target iCPA $1.00 = 1.000 per $1',
+        'Target CpIC $1.00 = 1.000 per $1',
         json.dumps(specs['cumulative-icpd-cell_1']),
     )
     for snippet in (
@@ -546,7 +546,7 @@ class AnalysisCardsTest(absltest.TestCase):
         ),
         (
             '→ Cumulative iCPD is 2.773 per $1, at or above the 1.000 that your'
-            ' target iCPA implies.'
+            ' target CpIC implies.'
         ),
         'Shaded days after the test are the cooldown',
     ):
@@ -740,7 +740,7 @@ class AnalysisCardsTest(absltest.TestCase):
         ],
     )
     self.assertIn(
-        '→ Cumulative iCPD is 2.000 per $1 (implied iCPA: $0.50).', html
+        '→ Cumulative iCPD is 2.000 per $1.', html
     )
 
   def test_cumulative_multicell_partial_target_override(self):
@@ -761,11 +761,11 @@ class AnalysisCardsTest(absltest.TestCase):
     )
     self.assertIn(
         '→ Cumulative iCPD is 2.000 per $1, below the 2.500 that your target'
-        ' iCPA implies.',
+        ' CpIC implies.',
         html,
     )
     self.assertIn(
-        '→ Cumulative iCPD is 2.000 per $1 (implied iCPA: $0.50).', html
+        '→ Cumulative iCPD is 2.000 per $1.', html
     )
 
   def test_cumulative_holdback_target_overrides(self):
@@ -869,7 +869,7 @@ class AnalysisCardsTest(absltest.TestCase):
         html,
     )
     self.assertIn(
-        '→ Cumulative iCPD is 0.0004 per $1 (implied iCPA: $2,500.00).',
+        '→ Cumulative iCPD is 0.0004 per $1.',
         html,
     )
     self.assertIn(
@@ -897,7 +897,7 @@ class AnalysisCardsTest(absltest.TestCase):
         json.dumps(specs['cumulative-lift-cell_1']),
     )
     icpd_json = json.dumps(specs['cumulative-icpd-cell_1'])
-    self.assertIn('Target iROAS = 4.000', icpd_json)
+    self.assertIn('Target CpIC $0.25 = 4.00 per $1', icpd_json)
     self.assertIn('Incremental conversion value per $1', icpd_json)
     self.assertIn(
         '→ The band has stayed above zero since Dec 15, 2020: the cumulative'
@@ -905,7 +905,8 @@ class AnalysisCardsTest(absltest.TestCase):
         html,
     )
     self.assertIn(
-        '→ Cumulative iROAS is 4.500, at or above your 4.000 target iROAS.',
+        '→ Cumulative iCPD is 4.50 per $1, at or above the 4.00 that your'
+        ' target CpIC implies.',
         html,
     )
 
@@ -914,13 +915,14 @@ class AnalysisCardsTest(absltest.TestCase):
         self.single_design, observed_days=30, lift=3_000.0, icpd=3.2
     )
     self.assertIn(
-        '→ Cumulative iROAS is 3.200, below your 4.000 target iROAS.',
+        '→ Cumulative iCPD is 3.20 per unit spend, below the 4.00 that your'
+        ' target CpIC implies.',
         self._render_cumulative_card(
             result, target_cpic=0.25, response_is_value=True
         ),
     )
     self.assertIn(
-        '→ Cumulative iROAS is 3.200.',
+        '→ Cumulative iCPD is 3.20 per unit spend.',
         self._render_cumulative_card(
             result, target_cpic={}, response_is_value=True
         ),
@@ -1436,8 +1438,7 @@ class RegionsSplitCardTest(parameterized.TestCase):
       )
 
 
-_ICPD = report_text.AnalysisText().words.icpd_metric
-_ICPD_NO_ICPA = report_text.AnalysisText().words.icpd_metric_no_icpa
+_ICPD = report_text.AnalysisText().icpd_metric
 _GO_DARK_HEAVY_UP = {
     'cell_1': api.ExperimentType.GO_DARK,
     'cell_2': api.ExperimentType.HEAVY_UP,
@@ -1478,7 +1479,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     )
     card = analysis_cards.executive_summary_card(
         result,
-        report_data.cell_readouts(result, data, None, response_is_value),
+        report_data.cell_readouts(result, data),
         text=text,
     )
     html = summarizer_base.BaseSummarizer()._render_html(
@@ -1498,19 +1499,19 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ('Test objective: Measure incremental conversions from a 30-day'
          ' holdback test (Mar 31 – Apr 29, 2020 + 7-day cooldown) across 3'
          ' treatment and 7 control regions.'),
-        ('Your Holdback campaign drove ~1.0k incremental conversions, at $2.00'
-         ' incremental CPA'),
-        ('Suggested next step: Incremental CPA ($2.00) is above your $1.00'
-         ' target. Use these findings and confidence intervals to inform'
-         ' future budget decisions and MMM calibration. Learn more'),
+        ('Your Holdback campaign drove ~1.0k incremental conversions, at 0.500'
+         ' conversions per $1'),
+        ('Suggested next step: iCPD (0.500 per $1) is below your target CpIC'
+         ' $1.00 (1.000 per $1). Use these findings and confidence intervals to'
+         ' inform future budget decisions and MMM calibration. Learn more'),
         ('Did it drive extra conversions? YES A statistically significant lift'
          ' in conversions.'),
         'Extra conversions 1.0k 90% CI: 600 – 1.4k over 37 analysed days',
         'Lift 3.3% 90% CI: 2.0% – 4.7% vs. expected without the change',
-        ('Cost per extra conversion $2.00 90% CI: $1.43 – $3.33 above your'
-         ' $1.00 target'),
+        ('Extra conversions per $1 0.500 90% CI: 0.300 – 0.700 below your'
+         ' 1.000 target'),
         'Campaign spend (implied) $2.0k implied by the estimates, no interval',
-        'iCPA = campaign spend ÷ extra conversions.',
+        'iCPD = incremental conversions ÷ campaign spend.',
         ('ℹ Observed spend during the test ℹ Treatment daily spend rose +50%'
          ' vs. pretest while control stayed flat. Observed from input spend'
          ' data; verify against your original test plan.'),
@@ -1519,7 +1520,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         'Key metrics first. Download CSV',
         'Metric Estimate p-value',
         'Lift 3.33% [2.00%, 4.67%] 0.010',
-        f'{_ICPD} 0.5 [0.3, 0.7] 0.010',
+        f'{_ICPD} 0.500 [0.300, 0.700] 0.010',
         ('Includes ~811 extra conversions during the 30-day test (90% CI: 451'
          ' – 1.2k) and ~189 delayed conversions captured in the 7-day'
          ' cooldown'),
@@ -1528,25 +1529,26 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self.assertIn('How many extra conversions did the campaign drive?', html)
     self.assertEqual(html.count('<stats-section'), 2)  # v3: 3 + 2 tiles.
     # style.css colours card 1 by these tones (YES: banner and verdict tile;
-    # the iCPA above the target: its detail line).
+    # the iCPD below the target: its detail line).
     self.assertIn('geox-callout geox-tone-success', html)
     self.assertIn('<stats class="geox-tone-success">', html)
     self.assertIn('<stats-detail class="geox-detail-tone-error">', html)
-    # Bold 'iCPA' (the callout title) and the unverified note as a detail.
-    self.assertIn('<div class="geox-callout-title">iCPA</div>', html)
+    # Bold 'iCPD' (the callout title) and the unverified note as a detail.
+    self.assertIn('<div class="geox-callout-title">iCPD</div>', html)
+    self.assertNotIn('iCPA', text)
     self.assertIn('<p class="geox-detail">Observed from input spend data', html)
 
   def test_executive_icpd_edge_cases(self):
     result = _analysis_result(self.design)
     text, _ = self._executive(report_test_utils.with_degenerate_icpd(result))
-    self.assertIn(f'{_ICPD_NO_ICPA} — not estimable 0.500', text)
-    self.assertNotIn('iCPA = 1 / iCPD', text)
+    self.assertIn(f'{_ICPD} — not estimable 0.500', text)
+    self.assertNotIn('iCPA', text)
     icpd = api.Estimate(0.5, 0.3, math.inf, 0.1, 0.01)  # One-sided test.
     text, _ = self._executive(dataclasses.replace(result, results={
         c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
     }))
-    self.assertIn(f'{_ICPD} 0.5 [0.3, ∞] 0.010', text)
-    self.assertIn('Cost per extra conversion $2.00 90% CI: $0.00 – $3.33', text)
+    self.assertIn(f'{_ICPD} 0.500 [0.300, ∞] 0.010', text)
+    self.assertIn('Extra conversions per $1 0.500 90% CI: at least 0.300', text)
 
   def test_executive_needs_review(self):
     text, _ = self._executive(_analysis_result(
@@ -1557,13 +1559,11 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ' significant decrease of ~1.0k conversions', text
     )
     self.assertIn('NEEDS REVIEW A statistically significant decrease', text)
-    # A significant decrease has negative usable iCPD; show non-estimable iCPA.
-    self.assertIn('Cost per extra conversion — needs a significant lift', text)
-    self.assertIn('iCPA = campaign spend ÷ extra conversions.', text)
-    self.assertIn(
-        f'{report_text.AnalysisText().words.efficiency_metric} — not estimable',
-        text,
-    )
+    # A significant decrease has a negative usable iCPD: the table shows it,
+    # the tile waits for a significant lift.
+    self.assertIn('Extra conversions per $1 — needs a significant lift', text)
+    self.assertIn('iCPD = incremental conversions ÷ campaign spend.', text)
+    self.assertIn(f'{_ICPD} -0.500 [', text)
 
   def test_executive_too_early(self):
     text, _ = self._executive(
@@ -1572,7 +1572,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     for expected in (
         '(Mar 31 – Apr 29, 2020; interim readout, day 14 of 30)',
         ('Too early to call · ~1.0k estimated incremental conversions so far,'
-         ' at $2.00 incremental CPA'),
+         ' at 0.500 conversions per $1'),
         ('Suggested next step: Wait until the planned test end (2020-04-29)'
          ' and re-run analyze() before making budget decisions or calibrating'
          ' your MMM. Results cover 14 of 30 planned test days and may change.'),
@@ -1598,7 +1598,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
          ' treatment regions to detect smaller effects.'),
         'NO No statistically significant effect.',
         '90% CI: -300 – 500 not statistically significant',
-        'Cost per extra conversion — needs a significant lift',
+        'Extra conversions per $1 — needs a significant lift',
         'No spend data was passed',
     ):
       self.assertIn(expected, text)
@@ -1608,7 +1608,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         self.design, lift=-100, half_width=400, icpd=-1.14
     )
     readouts = report_data.cell_readouts(neg_result)
-    self.assertIsNone(readouts[0].efficiency)
+    self.assertIsNotNone(readouts[0].efficiency)
     text_helper = report_text.AnalysisText(currency_symbol='$')
     _, blocks = analysis_cards.executive_summary_card(
         neg_result, readouts, text=text_helper
@@ -1617,75 +1617,66 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self.assertLen(stats, 5)
     self.assertEqual(
         (stats[3].title, stats[3].stat, stats[3].detail),
-        ('Cost per extra conversion', '—', 'needs a significant lift'),
+        ('Extra conversions per $1', '—', 'needs a significant lift'),
     )
     rendered, html = self._executive(neg_result)
-    self.assertIn('Cost per extra conversion — needs a significant lift',
+    self.assertIn('Extra conversions per $1 — needs a significant lift',
                   rendered)
-    self.assertIn('iCPA = campaign spend ÷ extra conversions.', rendered)
+    self.assertIn('iCPD = incremental conversions ÷ campaign spend.', rendered)
     self.assertEqual(html.count('<stats-section'), 2)
     (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
     self.assertEqual(
-        list(table.row_values[0][:2]),
-        [text_helper.words.efficiency_metric, '— not estimable'],
+        list(table.row_values[0][:2]), [_ICPD, '-1.140 [-5.700, 3.420]']
     )
     (buttons,) = [b for b in blocks if isinstance(b, formatter.ButtonsSpec)]
     csv_metrics = [
         row['metric']
         for row in csv.DictReader(buttons.buttons[0].payload.splitlines())
     ]
-    self.assertNotIn('icpa', csv_metrics)
-    self.assertIn('icpd', csv_metrics)
+    self.assertEqual(csv_metrics[:3], ['icpd', 'incremental', 'lift'])
 
   def test_executive_significant_lift_negative_icpd(self):
-    # A lift while spend fell: iCPD < 0, so the iCPA is not estimable.
+    # A lift while spend fell: the tile shows the negative iCPD.
     result = _analysis_result(self.design, icpd=-0.5)
     (readout,) = readouts = report_data.cell_readouts(result)
     self.assertTrue(readout.significant)
-    self.assertIsNone(readout.efficiency)
     _, blocks = analysis_cards.executive_summary_card(
         result, readouts, text=report_text.AnalysisText(currency_symbol='$')
     )
     stats = _stats(blocks)
     self.assertEqual(stats[0].stat, 'YES')
     self.assertEqual(
-        (stats[3].title, stats[3].stat, stats[3].detail),
-        ('Cost per extra conversion', '—', 'needs a positive iCPD'),
+        (stats[3].title, stats[3].stat, stats[3].note, stats[3].detail),
+        ('Extra conversions per $1', '-0.500', '90% CI: -0.900 – -0.100',
+         'iCPD'),
     )
     rendered, _ = self._executive(result)
-    self.assertIn('iCPA = campaign spend ÷ extra conversions.', rendered)
+    self.assertIn('iCPD = incremental conversions ÷ campaign spend.', rendered)
     self.assertNotIn('needs a significant lift', rendered)
     (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
     self.assertEqual(
-        list(table.row_values[0][:2]),
-        [report_text.AnalysisText().words.efficiency_metric, '— not estimable'],
+        list(table.row_values[0][:2]), [_ICPD, '-0.500 [-0.900, -0.100]']
     )
 
-  def test_icpd_row_names_icpa_formula_only_next_to_an_icpa(self):
-    for result, expected in (
-        # Significant lift, positive iCPD: the iCPA is estimated.
-        (_analysis_result(self.design), _ICPD),
-        # No significant lift, positive iCPD: the iCPA is not estimable.
-        (_analysis_result(self.design, lift=100, half_width=400),
-         _ICPD_NO_ICPA),
-        # No significant lift, negative iCPD.
-        (_analysis_result(self.design, lift=-100, half_width=400, icpd=-1.14),
-         _ICPD_NO_ICPA),
-        # Significant lift, negative iCPD.
-        (_analysis_result(self.design, icpd=-0.5), _ICPD_NO_ICPA),
+  def test_one_icpd_row_first_and_no_icpa(self):
+    for result in (
+        _analysis_result(self.design),
+        _analysis_result(self.design, lift=100, half_width=400),
+        _analysis_result(self.design, lift=-100, half_width=400, icpd=-1.14),
+        _analysis_result(self.design, icpd=-0.5),
     ):
       _, blocks = analysis_cards.executive_summary_card(
           result,
           report_data.cell_readouts(result),
-          text=report_text.AnalysisText(currency_symbol='$'),
+          text=report_text.AnalysisText(currency_symbol='$', target_cpic=1.0),
       )
       (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
       names = [str(row[0]) for row in table.row_values]
-      self.assertIn(expected, names)
+      self.assertEqual(names[0], _ICPD)
       self.assertEqual(sum(n.startswith('iCPD (') for n in names), 1)
+      self.assertFalse([n for n in names if 'iCPA' in n])
 
-  def test_executive_no_icpa_without_usable_icpd(self):
-    text_helper = report_text.AnalysisText(currency_symbol='$')
+  def test_executive_no_icpd_tile_without_usable_icpd(self):
     for omitted in (
         _analysis_result(self.design, lift=-100, half_width=400, icpd=None),
         report_test_utils.with_degenerate_icpd(
@@ -1693,9 +1684,37 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ),
     ):
       omitted_text, _ = self._executive(omitted)
-      self.assertNotIn('Cost per extra conversion', omitted_text)
-      self.assertNotIn('iCPA = campaign spend', omitted_text)
-      self.assertNotIn(text_helper.words.efficiency_metric, omitted_text)
+      self.assertNotIn('Extra conversions per $1', omitted_text)
+      self.assertNotIn('iCPD = incremental', omitted_text)
+
+  def test_non_significant_and_negative_icpd_in_both_modes(self):
+    not_significant = _analysis_result(self.design, lift=100, half_width=400)
+    negative = _analysis_result(self.design, icpd=-0.5)
+    for is_value, kpi, expected in (
+        (False, 'conversions',
+         ['0.500 [-1.500, 2.500]', '-0.500', '-0.500 [-0.900, -0.100]']),
+        (True, 'conversion value',
+         ['0.50 [-1.50, 2.50]', '-0.50', '-0.50 [-0.90, -0.10]']),
+    ):
+      text = report_text.AnalysisText(is_value, '$', target_cpic=1.0)
+      tile = f'Extra {kpi} per $1'
+      shown = []
+      for result in (not_significant, negative):
+        _, blocks = analysis_cards.executive_summary_card(
+            result, report_data.cell_readouts(result), text=text
+        )
+        (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
+        self.assertEqual(table.row_values[0][0], text.icpd_metric)
+        (stats,) = [s for s in _stats(blocks) if s.title == tile]
+        shown += [table.row_values[0][1], stats.stat, stats.detail]
+      with self.subTest(is_value=is_value):
+        # Not significant: the table keeps the iCPD, the tile waits for a
+        # significant lift. Negative: both show it, below the target.
+        self.assertEqual(shown, [
+            expected[0], '—', 'needs a significant lift',
+            expected[2], expected[1],
+            f'below your {"1.00" if is_value else "1.000"} target',
+        ])
 
   def test_executive_multicell(self):
     geos = report_test_utils.locations(10)
@@ -1709,8 +1728,8 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     )
     for expected in (
         'from a 30-day 2-cell geo test',
-        ('Treatment 1 ads drove ~1.0k incremental conversions, $2.00 iCPA;'
-         ' Treatment 2 drove ~1.0k incremental conversions, $2.00 iCPA'),
+        ('Treatment 1 ads drove ~1.0k incremental conversions, 0.500 iCPD;'
+         ' Treatment 2 drove ~1.0k incremental conversions, 0.500 iCPD'),
         ('Suggested next step: Compare each cell’s incremental efficiency'
          ' against your targets'),
         'Treatment 1: extra conversions? YES',
@@ -1752,14 +1771,19 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     for expected in (
         'Measure incremental conversion value',
         ('Your Holdback campaign drove ~$1.0k incremental conversion value, at'
-         ' 0.50 incremental ROAS'),
-        'Return per unit of spend 0.50',
-        'iROAS = incremental conversion value ÷ campaign spend.',
+         ' 0.50 conversion value per $1'),
+        ('Extra conversion value per $1 0.50 90% CI: 0.30 – 0.70 below your'
+         ' 1.00 target'),
+        'iCPD = incremental conversion value ÷ campaign spend.',
+        ('iCPD (incremental conversion value per unit of spend) 0.50 [0.30,'
+         ' 0.70] 0.010'),
     ):
       self.assertIn(expected, text)
 
     self.assertIn('Incremental conversion value $1,000 [$600, $1,400]', text)
-    self.assertEqual(text.count('iROAS (incremental'), 1)  # No iCPD row.
+    self.assertEqual(text.count('iCPD (incremental'), 1)
+    self.assertNotIn('iROAS', text)
+    self.assertNotIn('iCPA', text)
     self.assertIn('Conversion value in treatment geos', _)
 
   def test_estimates_table_csv_and_target(self):
@@ -1780,10 +1804,9 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
                      ('full_only', 'full_only'))
     fmt = report_text.format_number
     self.assertEqual([list(row) for row in table.row_values], [
-        [text.words.efficiency_metric, '$2.00 [$1.43, $3.33]', '0.010'],
+        [_ICPD, '0.500 [0.300, 0.700]', '0.010'],
         ['Incremental conversions', '1,000 [600, 1,400]', '0.010'],
         ['Lift', '3.33% [2.00%, 4.67%]', '0.010'],
-        [_ICPD, '0.5 [0.3, 0.7]', '0.010'],
         ['Campaign spend', '$2.0k', '—'],
         ['Observed conversions (treatment geos)', fmt(r.observed_total), '—'],
         ['Counterfactual conversions', fmt(r.counterfactual_total), '—'],
@@ -1802,22 +1825,27 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     )
     self.assertEqual(float(by_metric['estimated_bau_spend']['estimate']), 5e3)
     self.assertEqual(
-        [row['metric'] for row in rows][:4],
-        ['icpa', 'incremental', 'lift', 'icpd'],
+        [row['metric'] for row in rows][:3],
+        ['icpd', 'incremental', 'lift'],
     )
-    # The explicit target: the iCPA is above it (error tone colours the line).
+    self.assertEqual(
+        [float(by_metric['icpd'][k]) for k in ('estimate', 'lower', 'upper')],
+        [0.5, 0.3, 0.7],
+    )
+    # The explicit target: the iCPD is below its 1 / 1.5 target (error tone
+    # colours the line).
     stats = _stats(blocks)
     efficiency = stats[3]
     self.assertEqual(
         (efficiency.detail, efficiency.tone, efficiency.detail_tone),
-        ('above your $1.50 target', 'neutral', 'error'),
+        ('below your 0.667 target', 'neutral', 'error'),
     )
     self.assertEqual(
         (stats[0].stat, stats[0].tone, stats[0].detail_tone),
         ('YES', 'success', 'neutral'),
     )
 
-  def test_value_mode_degenerate_iroas_and_csv(self):
+  def test_value_mode_degenerate_icpd_and_csv(self):
     result = report_test_utils.with_degenerate_icpd(
         _analysis_result(self.design)
     )
@@ -1826,37 +1854,28 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         cell: dataclasses.replace(metrics, lift=lift)
         for cell, metrics in result.results.items()
     })
-    readouts = report_data.cell_readouts(result, response_is_value=True)
+    readouts = report_data.cell_readouts(result)
     _, blocks = analysis_cards.executive_summary_card(
         result, readouts, text=report_text.AnalysisText(True, '$')
     )
     (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
-    # The iROAS row stays first, even when it is not estimable.
+    # The iCPD row stays first, even when it is not estimable.
     self.assertEqual(
         list(table.row_values[0][:2]),
-        [report_text.AnalysisText(True).words.efficiency_metric,
-         '— not estimable'],
+        [report_text.AnalysisText(True).icpd_metric, '— not estimable'],
     )
     self.assertEqual(
-        sum('iROAS' in str(row[0]) for row in table.row_values), 1
+        sum('iCPD' in str(row[0]) for row in table.row_values), 1
     )
     (buttons,) = [b for b in blocks if isinstance(b, formatter.ButtonsSpec)]
     rows = list(csv.DictReader(buttons.buttons[0].payload.splitlines()))
     metrics = [row['metric'] for row in rows]
-    self.assertNotIn('icpd', metrics)
-    self.assertNotIn('icpa', metrics)
+    for metric in ('icpd', 'icpa', 'iroas'):
+      self.assertNotIn(metric, metrics)
     incremental = rows[metrics.index('incremental')]
     # An unbounded side is blank, not a quoted "'-inf".
     self.assertEqual((incremental['lower'], incremental['upper']),
                      ('', '1400'))
-
-  def test_icpd_text(self):
-    self.assertEqual(
-        [analysis_cards._icpd_text(v)
-         for v in (2.7729, 0.04853, 1.234e-5, 1234.0, -1234.0, 999.4,
-                   math.inf, math.nan)],
-        ['2.77', '0.0485', '0.0000123', '1,234', '-1,234', '999', '∞', 'n/a'],
-    )
 
   def test_weekly_tile_detail_and_default_args(self):
     geos = report_test_utils.locations(10)
@@ -1879,7 +1898,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         cell: dataclasses.replace(metrics, lift=lift)
         for cell, metrics in result.results.items()
     })
-    (r,) = report_data.cell_readouts(result, response_is_value=True)
+    (r,) = report_data.cell_readouts(result)
     readouts = [dataclasses.replace(r, observed_total=math.nan)]
     text = report_text.AnalysisText(True, '$')
     _, blocks = analysis_cards.executive_summary_card(
@@ -1937,9 +1956,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         response_is_value, '$', target_cpic=target_cpic
     )
     if readouts is None:
-      readouts = report_data.cell_readouts(
-          result, response_is_value=response_is_value
-      )
+      readouts = report_data.cell_readouts(result)
     card = analysis_cards.detailed_results_card(result, readouts, text=text)
     assert card is not None
     self.assertEqual(card[0].report_view, 'full_only')
@@ -1991,51 +2008,63 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         'How the observed and counterfactual totals give the effect',
         'Observed in treatment geos − ',
         'Counterfactual (expected) = 1.0k Incremental · 90% CI [600, 1.4k]',
-        ('Most likely $2.00 per incremental conversion (90% CI $1.43–$3.33),'
-         ' above your $1.00 target.'),
-        'Most likely 0.500 (90% CI 0.300 to 0.700).',
+        ('Most likely 0.500 (90% CI 0.300 to 0.700), below your 1.000'
+         ' target.'),
+        'green dashed: your target iCPD (1 ÷ target CpIC).',
     ):
       self.assertIn(expected, text)
     self.assertIn('class="geox-equation"', html)
-    self.assertContainsSubset(
-        ['What did each incremental conversion cost?',
-         'How many conversions did each unit of spend buy?'],
+    # A significant lift: the iCPD chart only, spanning the card.
+    self.assertEqual(
         self._chart_titles(html),
+        ['How many conversions did each unit of spend buy?'],
     )
+    (single,) = [
+        b for b in self._blocks if isinstance(b, formatter.ChartSpec)
+    ]
+    self.assertEqual(single.css_class, '')
+    self.assertNotIn('iCPA', text)
 
   def test_detailed_results_without_lift(self):
-    text, html = self._details(_analysis_result(
-        self.design, lift=100, half_width=400
-    ))
+    result = _analysis_result(self.design, lift=100, half_width=400)
+    text, html = self._details(result)
     self.assertIn('so no effect can be confirmed.', text)
+    # As on Card 1, no target verdict or line without a significant lift.
+    self.assertIn('Most likely 0.500 (90% CI -1.500 to 2.500).', text)
+    self.assertEqual(self._target_rules(html), {})
     titles = self._chart_titles(html)
-    # As in v3: the lift and the iCPD, but no iCPA.
-    self.assertIn('How large is the lift, and how sure are we?', titles)
-    self.assertIn('How many conversions did each unit of spend buy?', titles)
-    self.assertNotIn('What did each incremental conversion cost?', titles)
+    # As in v3: the lift and the iCPD.
+    self.assertEqual(
+        titles,
+        ['How large is the lift, and how sure are we?',
+         'How many conversions did each unit of spend buy?'],
+    )
+    value_text, value_html = self._details(
+        result, response_is_value=True, target_cpic=0.5
+    )
+    self.assertIn('Most likely 0.50 (90% CI -1.50 to 2.50).', value_text)
+    self.assertEqual(self._target_rules(value_html), {})
 
   def test_detailed_results_variants(self):
     result = _analysis_result(self.design)
     # No target: no target sentence.
     text, _ = self._details(result, target_cpic=None)
-    self.assertNotIn('target', text.split('Most likely $2.00')[1][:80])
-    # Count mode with target_cpic=2.0: target is 2.0 on iCPA and 0.5 on iCPD.
+    self.assertNotIn('target', text.split('Most likely 0.500')[1][:80])
+    # Count mode with target_cpic=2.0: the target iCPD is 0.5.
     _, html = self._details(result, target_cpic=2.0)
-    self.assertEqual(
-        self._target_rules(html), {'icpa-cell_1': 2.0, 'icpd-cell_1': 0.5}
-    )
-    # Value mode: an iROAS chart with its 1 / target_cpic target, no iCPA chart.
+    self.assertEqual(self._target_rules(html), {'icpd-cell_1': 0.5})
+    # Value mode: the same iCPD chart with its 1 / target_cpic target.
     text, html = self._details(result, response_is_value=True, target_cpic=0.5)
-    titles = self._chart_titles(html)
-    self.assertIn('What did each unit of spend return?', titles)
-    self.assertNotIn('What did each incremental conversion cost?', titles)
+    self.assertEqual(
+        self._chart_titles(html), ['What did each unit of spend return?']
+    )
     self.assertEqual(self._target_rules(html), {'icpd-cell_1': 2.0})
     self.assertIn(
         'Most likely 0.50 (90% CI 0.30 to 0.70), below your 2.00 target.',
         text,
     )
     # A significant lift without a usable iCPD falls back to the lift chart,
-    # at half width as a single chart (as in Cards 3 and 4).
+    # which spans the card as a single chart.
     _, html = self._details(report_test_utils.with_degenerate_icpd(result))
     self.assertEqual(
         self._chart_titles(html),
@@ -2044,8 +2073,8 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     (single,) = [
         b for b in self._blocks if isinstance(b, formatter.ChartSpec)
     ]
-    self.assertEqual(single.css_class, 'geox-half-chart')
-    # A usable iCPD whose CI reaches zero: no iCPA chart, only the iCPD.
+    self.assertEqual(single.css_class, '')
+    # A usable iCPD whose CI reaches zero: only the iCPD.
     icpd = api.Estimate(0.5, -0.1, 1.1, 0.2, 0.01)
     _, html = self._details(dataclasses.replace(result, results={
         c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
@@ -2060,13 +2089,14 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         result, readouts=[dataclasses.replace(r, observed_total=math.nan)]
     )
     self.assertNotIn('class="geox-equation"', html)
-    # One-sided test: the iCPA CI starts at $0.00.
+    # One-sided test: the iCPD CI has no upper bound.
     icpd = api.Estimate(0.5, 0.3, math.inf, 0.12, 0.01)
     text, _ = self._details(dataclasses.replace(result, results={
         c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
     }))
-    self.assertIn('(90% CI $0.00–$3.33)', text)
-    self.assertIn('Most likely 0.500 (90% CI 0.300 to ∞).', text)
+    self.assertIn(
+        'Most likely 0.500 (90% CI 0.300 to ∞), below your 1.000 target.', text
+    )
 
   def test_detailed_results_defaults(self):
     result = _analysis_result(self.design)
@@ -2075,7 +2105,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     card, blocks = built
     self.assertEqual(card.id, 'results')
     self.assertTrue(
-        any(isinstance(b, formatter.RowSpec) for b in blocks)
+        any(isinstance(b, formatter.ChartSpec) for b in blocks)
     )
     with self.assertRaises(ValueError):
       analysis_cards.detailed_results_card(result, [])
@@ -2098,11 +2128,10 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self._details(dataclasses.replace(result, results={
         c: dataclasses.replace(m, icpd=icpd) for c, m in result.results.items()
     }))
-    (row,) = [b for b in self._blocks if isinstance(b, formatter.RowSpec)]
     formats = [
         json.loads(chart.chart_json)['layer'][0]['encoding']['x']['axis']
         ['format']
-        for chart in row.specs if isinstance(chart, formatter.ChartSpec)
+        for chart in self._blocks if isinstance(chart, formatter.ChartSpec)
     ]
     # The iCPD axis follows icpd_digits(), like its takeaway.
     self.assertIn(',.4f', formats)
@@ -2117,7 +2146,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ['How large is the lift, and how sure are we?',
          'How many conversions did each unit of spend buy?'],
     )
-    self.assertIn('Most likely -0.500 (90% CI', text)
+    self.assertIn('Most likely -0.500 (90% CI -0.550 to -0.450).', text)
     # An estimate outside its interval: flagged on its chart too.
     result = _analysis_result(self.design)
     lift = api.Estimate(3_000, 100, 1_700, 1.0, 0.01)
@@ -2148,7 +2177,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self.assertEqual(labels, ['Treatment 1', 'Treatment 2'])
     self.assertIn('Counterfactual (expected had ads kept running)', text)
     self.assertIn(
-        'What did each incremental conversion cost? — Treatment 2',
+        'How many conversions did each unit of spend buy? — Treatment 2',
         self._chart_titles(html),
     )
 

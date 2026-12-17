@@ -270,13 +270,13 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
   def test_formats_and_words(self):
     text, value = self.text, self.value
     self.assertEqual(
-        [text.count(33_270), text.efficiency(0.36), text.short(1e3),
-         value.count(9e3), value.efficiency(2.1)],
-        ['33.3k', '$0.36', '$1.0k', '$9.0k', '2.10'],
+        [text.count(33_270), text.efficiency(0.36), text.efficiency(1.2e-4),
+         text.short(1e3), value.count(9e3), value.efficiency(2.1)],
+        ['33.3k', '0.360', '0.0001', '$1.0k', '$9.0k', '2.10'],
     )
-    # As in Card 4: iCPA <= target, or iROAS >= 1 / target_cpic in value mode.
+    # As in Card 4: iCPD >= 1 / target_cpic in both modes.
     self.assertEqual(
-        [text.meets_target(1.0), text.meets_target(1.004),
+        [text.meets_target(1.0), text.meets_target(0.996),
          text.meets_target(_NAN), value.meets_target(2.1),
          value.meets_target(0.9), report_text.AnalysisText().meets_target(1)],
         [True, False, None, True, False, None],
@@ -288,28 +288,28 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     )
     # No target: no target phrase.
     self.assertEqual(
-        [text.target_phrase(1.2), text.target_phrase(1.0),
+        [text.target_phrase(0.8), text.target_phrase(1.0),
          report_text.AnalysisText().target_phrase(1), value.target_phrase(2),
          value.target_phrase(0.5)],
-        ['above your $1.00 target', 'within your $1.00 target', '',
+        ['below your 1.000 target', 'at or above your 1.000 target', '',
          'at or above your 1.00 target', 'below your 1.00 target'],
     )
     # A miss never prints as a tie: more decimals until the values differ.
     near = report_text.AnalysisText(True, '$', target_cpic=0.3)
     self.assertEqual(
         [(text.efficiency_vs_target(v), text.target_phrase(v))
-         for v in (1.004, 1.2, 1.0)]
+         for v in (0.9996, 0.8, 1.0)]
         + [(near.efficiency_vs_target(v), near.target_phrase(v))
            for v in (3.33, 3.34)],
-        [('$1.004', 'above your $1.00 target'),
-         ('$1.20', 'above your $1.00 target'),
-         ('$1.00', 'within your $1.00 target'),
+        [('0.9996', 'below your 1.000 target'),
+         ('0.800', 'below your 1.000 target'),
+         ('1.000', 'at or above your 1.000 target'),
          ('3.330', 'below your 3.333 target'),
          ('3.34', 'at or above your 3.33 target')],
     )
     self.assertEqual(
-        report_text.efficiency_pair_digits(
-            0.99, 1.0, meets_target=True, higher_is_better=True
+        report_text.icpd_pair_digits(
+            0.99, 1.0, meets_target=True, min_digits=2
         ),
         (2, 2),
     )
@@ -334,12 +334,15 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     )
     self.assertEqual(
         [text.formula(_HOLDBACK), text.formula(None), value.formula(_GO_DARK)],
-        ['iCPA = campaign spend ÷ extra conversions.',
-         'iCPA = incremental spend ÷ extra conversions.',
-         'iROAS = incremental conversion value ÷ paused spend.'],
+        ['iCPD = incremental conversions ÷ campaign spend.',
+         'iCPD = incremental conversions ÷ incremental spend.',
+         'iCPD = incremental conversion value ÷ paused spend.'],
     )
-    self.assertStartsWith(value.words.icpd_metric, 'iROAS (incremental')
-    self.assertStartsWith(text.words.icpd_metric, 'iCPD (incremental')
+    self.assertEqual(
+        [text.icpd_metric, value.icpd_metric],
+        ['iCPD (incremental conversions per unit of spend)',
+         'iCPD (incremental conversion value per unit of spend)'],
+    )
 
   @parameterized.named_parameters(
       ('complete', 30, 7, '(Apr 1 – Apr 30, 2020 + 7-day cooldown)'),
@@ -388,12 +391,12 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('complete', {}, 30,
-       ('Your Holdback campaign drove ~33.3k incremental conversions, at $0.36'
-        ' incremental CPA | Suggested next step: Incremental CPA ($0.36) is'
-        ' within your $1.00 target. Use these findings')),
+       ('Your Holdback campaign drove ~33.3k incremental conversions, at 0.360'
+        ' conversions per $1 | Suggested next step: iCPD (0.360 per $1) is'
+        ' below your target CpIC $1.00 (1.000 per $1). Use these findings')),
       ('too_early', dict(lift=16_002, efficiency=0.35), 14,
        ('Too early to call · ~16.0k estimated incremental conversions so far,'
-        ' at $0.35 incremental CPA | Suggested next step: Wait until the'
+        ' at 0.350 conversions per $1 | Suggested next step: Wait until the'
         ' planned test end (2020-04-30) and re-run analyze()')),
       ('no_efficiency', dict(efficiency=None), 30,
        'Your Holdback campaign drove ~33.3k incremental conversions |'),
@@ -438,13 +441,18 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertIn(expected, f'{title} | {body}')
 
   def test_banner_value_mode_and_empty(self):
-    title, _ = self.value.banner(
+    title, body = self.value.banner(
         [_cell(lift=9_000, efficiency=2.1)], 0.9, (30, 30), _APR_30
     )
     self.assertEqual(
         title,
         'Your Holdback campaign drove ~$9.0k incremental conversion value, at'
-        ' 2.10 incremental ROAS',
+        ' 2.10 conversion value per $1',
+    )
+    self.assertStartsWith(
+        body,
+        'Suggested next step: iCPD (2.10 per $1) is at or above your target'
+        ' CpIC $1.00 (1.00 per $1).',
     )
     with self.assertRaises(ValueError):
       self.text.banner([], 0.9, (30, 30), _APR_30)
@@ -465,18 +473,18 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
 
     self.assertStartsWith(
         banner(),
-        'Treatment 1 ads drove ~170.8k incremental conversions, €0.47 iCPA;'
-        ' Treatment 2 drove ~181.7k incremental conversions, €0.40 iCPA |'
+        'Treatment 1 ads drove ~170.8k incremental conversions, 0.470 iCPD;'
+        ' Treatment 2 drove ~181.7k incremental conversions, 0.400 iCPD |'
         ' Suggested next step: Compare each cell’s incremental efficiency'
         ' against your targets',
     )
     self.assertIn('anomaly in Treatment 1; review', banner())
     # ' ads' follows the go-dark cell, not the first one.
-    self.assertIn('iCPA; Treatment 1 ads drove', banner(order=-1))
+    self.assertIn('iCPD; Treatment 1 ads drove', banner(order=-1))
     cells[1] = _cell(label='Treatment 2', effect=_E.INCONCLUSIVE, lift=-500)
     self.assertStartsWith(
         banner(14), 'Too early to call · Treatment 1 ads are driving ~170.8k'
-        ' incremental conversions so far, €0.47 iCPA; Treatment 2: a decrease'
+        ' incremental conversions so far, 0.470 iCPD; Treatment 2: a decrease'
         ' of ~500 conversions so far |'
     )
     self.assertIn(
@@ -651,38 +659,26 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
 
   def test_density_wording(self):
     text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.0)
+    # Count mode compares the iCPD with the target iCPD 1 / target_cpic.
     self.assertEqual(
-        (text.density_title('icpa'), text.density_x_title('icpa')),
-        ('What did each incremental conversion cost?',
-         'Cost per incremental conversion ($)'),
+        [text.density_takeaway('icpd', estimate, 0.9) for estimate in (
+            (1.2, 0.8, 1.5), (0.9996, 0.9, 1.2))],
+        [('Most likely 1.200 (90% CI 0.800 to 1.500), at or above your 1.000'
+          ' target, but its interval reaches below it.'),
+         # Near the target, as on the iCPD tile.
+         ('Most likely 0.9996 (90% CI 0.900 to 1.200), below your 1.000'
+          ' target.')],
     )
+    # A small upper bound keeps its own digits, so the CI never inverts.
     self.assertEqual(
-        text.density_takeaway('icpa', (0.36, 0.33, 0.98), 0.9),
-        'Most likely $0.36 per incremental conversion (90% CI $0.33–$0.98),'
-        ' within your $1.00 target even in the worst case.',
-    )
-    self.assertIn(
-        'within your $1.00 target, but its interval reaches above it',
-        text.density_takeaway('icpa', (0.8, 0.5, 1.4), 0.9),
-    )
-    # Near the target, as on the iCPA tile.
-    self.assertEqual(
-        text.density_takeaway('icpa', (1.004, 0.9, 1.2), 0.9),
-        'Most likely $1.004 per incremental conversion (90% CI $0.90–$1.20),'
-        ' above your $1.00 target.',
-    )
-    self.assertIn(
-        '$1.004), within your $1.00 target, but its interval reaches above',
-        text.density_takeaway('icpa', (0.8, 0.5, 1.004), 0.9),
-    )
-    # When a bound pushes target precision past 2 decimals, point and bounds
-    # keep at least that precision so they never contradict CI order or target.
-    self.assertEqual(
-        report_text.AnalysisText(
-            currency_symbol='$', target_cpic=0.336
-        ).density_takeaway('icpa', (0.3355, 0.20, 0.3361), 0.9),
-        'Most likely $0.336 per incremental conversion (90% CI $0.200–$0.3361),'
-        ' within your $0.336 target, but its interval reaches above it.',
+        [report_text.AnalysisText(is_value, '$', target_cpic=cpic)
+         .density_takeaway('icpd', estimate, 0.9)
+         for is_value, cpic, estimate in (
+             (False, 100.0, (0.0004, 0.0002, 0.0006)),
+             (True, 1.0, (0.004, 0.002, 0.006)))],
+        [('Most likely 0.0004 (90% CI 0.0002 to 0.0006), below your 0.010'
+          ' target.'),
+         'Most likely 0.004 (90% CI 0.002 to 0.006), below your 1.00 target.'],
     )
     self.assertEqual(
         report_text.AnalysisText(
@@ -699,12 +695,13 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     )
     self.assertEqual(
         text.density_takeaway('icpd', (2.7729, 1.0203, 3.0498), 0.9),
-        'Most likely 2.773 (90% CI 1.020 to 3.050).',
+        'Most likely 2.773 (90% CI 1.020 to 3.050), at or above your 1.000'
+        ' target even in the worst case.',
     )
     # One-sided: '∞', not 'inf'.
     self.assertEqual(
         text.density_takeaway('icpd', (0.5, 0.3, math.inf), 0.9),
-        'Most likely 0.500 (90% CI 0.300 to ∞).',
+        'Most likely 0.500 (90% CI 0.300 to ∞), below your 1.000 target.',
     )
     self.assertEqual(
         text.density_takeaway('lift', (0.0008, -0.0228, 0.0046), 0.9),
@@ -724,9 +721,9 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertEqual(
         (value.density_title('icpd'), value.density_x_title('icpd')),
         ('What did each unit of spend return?',
-         'Incremental conversion value per $1 (iROAS)'),
+         'Incremental conversion value per $1 (iCPD)'),
     )
-    # Value mode: the iROAS chart compares with the target iROAS (2.00).
+    # Value mode: the same iCPD, against the target iCPD 2.00.
     self.assertEqual(
         [value.density_takeaway('icpd', estimate, 0.9) for estimate in (
             (2.773, 1.02, 3.05), (2.773, 2.1, 3.05), (1.5, 1.02, 3.05))],
@@ -745,33 +742,33 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertNotIn(
         'outside', text.density_takeaway('lift', (1.0000005, 0.5, 1.0), 0.9)
     )
-    self.assertIn('green dashed: your target iROAS', value.density_guide(
-        'icpd', 0.9, False
-    ))
+    self.assertIn(
+        'green dashed: your target iCPD (1 ÷ target CpIC).',
+        value.density_guide('icpd', 0.9),
+    )
     self.assertEqual(
         report_text.AnalysisText().density_x_title('icpd'),
         'Incremental conversions per unit spend (iCPD)',
     )
 
   @parameterized.parameters(
-      ('lift', True, 'The cost per incremental conversion is shown only'),
-      ('icpa', True, 'green dashed: your target.'),
-      ('icpd', True, '(1 ÷ iCPA).'),
+      ('lift', 'grey dashed: zero.'),
+      ('icpd', 'green dashed: your target iCPD (1 ÷ target CpIC).'),
   )
-  def test_density_guide(self, kind, mentions_icpa, expected):
+  def test_density_guide(self, kind, expected):
     text = report_text.AnalysisText(currency_symbol='$', target_cpic=1.0)
-    guide = text.density_guide(kind, 0.9, mentions_icpa)
+    guide = text.density_guide(kind, 0.9)
     self.assertIn(expected, guide)
     self.assertIn('shaded: its 90% CI', guide)
+    self.assertNotIn('iCPA', guide)
 
-  def test_density_guide_without_icpa_and_bad_kind(self):
+  def test_density_guide_without_target_and_bad_kind(self):
     text = report_text.AnalysisText()
-    self.assertNotIn('cost per incremental', text.density_guide(
-        'lift', 0.9, False
-    ))
+    self.assertEndsWith(text.density_guide('icpd', 0.9), 'grey dashed: zero.')
     for method in (text.density_title, text.density_x_title):
-      with self.assertRaises(ValueError):
-        method(cast(Any, 'roas'))
+      for kind in ('roas', 'icpa'):
+        with self.assertRaises(ValueError):
+          method(cast(Any, kind))
 
   def test_equation(self):
     estimate = api.Estimate(33_270, 12_242, 36_595, 1.0, 0.01)
@@ -1846,22 +1843,22 @@ class AnalysisTextTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ('count_usd', '$', False, 1.0, None, 'Target iCPA $1.00 = 1.000 per $1'),
+      ('count_usd', '$', False, 1.0, None, 'Target CpIC $1.00 = 1.000 per $1'),
       (
           'count_no_currency',
           '',
           False,
           2.0,
           None,
-          'Target iCPA 2.00 = 0.500 per unit spend',
+          'Target CpIC 2.00 = 0.500 per unit spend',
       ),
       (
-          'count_mid_icpa',
+          'count_mid_cpic',
           '$',
           False,
           70.0,
           None,
-          'Target iCPA $70.00 = 0.014 per $1',
+          'Target CpIC $70.00 = 0.014 per $1',
       ),
       (
           'count_small_icpd',
@@ -1869,15 +1866,15 @@ class AnalysisTextTest(parameterized.TestCase):
           False,
           2000.0,
           None,
-          'Target iCPA $2,000.00 = 0.0005 per $1',
+          'Target CpIC $2,000.00 = 0.0005 per $1',
       ),
       (
-          'count_sub_cent_icpa',
+          'count_sub_cent_cpic',
           '$',
           False,
           0.004,
           None,
-          'Target iCPA $0.004 = 250.000 per $1',
+          'Target CpIC $0.004 = 250.000 per $1',
       ),
       (
           'count_takeaway_digits',
@@ -1885,9 +1882,16 @@ class AnalysisTextTest(parameterized.TestCase):
           False,
           700.0,
           4,
-          'Target iCPA $700.00 = 0.0014 per $1',
+          'Target CpIC $700.00 = 0.0014 per $1',
       ),
-      ('value_mode_iroas', '$', True, 0.25, None, 'Target iROAS = 4.000'),
+      (
+          'value_mode',
+          '$',
+          True,
+          0.25,
+          None,
+          'Target CpIC $0.25 = 4.00 per $1',
+      ),
   )
   def test_target_icpd_label(
       self,
@@ -2038,7 +2042,7 @@ class AnalysisTextTest(parameterized.TestCase):
           True,
           (
               'Cumulative iCPD is 2.773 per $1, at or above the 1.000 that your'
-              ' target iCPA implies.'
+              ' target CpIC implies.'
           ),
       ),
       (
@@ -2049,7 +2053,7 @@ class AnalysisTextTest(parameterized.TestCase):
           False,
           (
               'Cumulative iCPD is 0.0012 per $1, below the 0.0014 that your'
-              ' target iCPA implies.'
+              ' target CpIC implies.'
           ),
       ),
       (
@@ -2060,7 +2064,7 @@ class AnalysisTextTest(parameterized.TestCase):
           False,
           (
               'Cumulative iCPD is 0.0002 per unit spend, below the 0.0005 that'
-              ' your target iCPA implies.'
+              ' your target CpIC implies.'
           ),
       ),
       (
@@ -2077,7 +2081,7 @@ class AnalysisTextTest(parameterized.TestCase):
           2.0,
           None,
           None,
-          'Cumulative iCPD is 2.000 per $1 (implied iCPA: $0.50).',
+          'Cumulative iCPD is 2.000 per $1.',
       ),
       (
           'count_no_target_very_small_positive',
@@ -2085,23 +2089,7 @@ class AnalysisTextTest(parameterized.TestCase):
           0.0004,
           None,
           None,
-          'Cumulative iCPD is 0.0004 per $1 (implied iCPA: $2,500.00).',
-      ),
-      (
-          'count_no_target_sub_cent_implied_icpa',
-          report_text.AnalysisText(currency_symbol='$'),
-          250.0,
-          None,
-          None,
-          'Cumulative iCPD is 250.000 per $1 (implied iCPA: $0.004).',
-      ),
-      (
-          'count_no_target_subnormal_skips_implied_icpa',
-          report_text.AnalysisText(currency_symbol='$'),
-          1e-310,
-          None,
-          None,
-          'Cumulative iCPD is 0.000000 per $1.',
+          'Cumulative iCPD is 0.0004 per $1.',
       ),
       (
           'count_no_target_negative',
@@ -2117,7 +2105,10 @@ class AnalysisTextTest(parameterized.TestCase):
           4.5,
           4.0,
           True,
-          'Cumulative iROAS is 4.500, at or above your 4.000 target iROAS.',
+          (
+              'Cumulative iCPD is 4.50 per $1, at or above the 4.00 that your'
+              ' target CpIC implies.'
+          ),
       ),
       (
           'value_mode_below_target_expands_both',
@@ -2125,7 +2116,10 @@ class AnalysisTextTest(parameterized.TestCase):
           3.333,
           1.0 / 0.3,
           False,
-          'Cumulative iROAS is 3.3330, below your 3.3333 target iROAS.',
+          (
+              'Cumulative iCPD is 3.3330 per €1, below the 3.3333 that your'
+              ' target CpIC implies.'
+          ),
       ),
       (
           'value_mode_no_target',
@@ -2133,7 +2127,7 @@ class AnalysisTextTest(parameterized.TestCase):
           3.5,
           None,
           None,
-          'Cumulative iROAS is 3.500.',
+          'Cumulative iCPD is 3.50 per unit spend.',
       ),
   )
   def test_cumulative_efficiency_takeaway(
@@ -2172,22 +2166,22 @@ class AnalysisTextTest(parameterized.TestCase):
         currency_symbol='$'
     ).cumulative_efficiency_guide(has_target=True, cooldown=True)
     self.assertIn('conversions per $1 (iCPD)', count_guide)
-    self.assertIn('iCPA = 1 ÷ iCPD', count_guide)
-    self.assertIn('implied by your target iCPA', count_guide)
+    self.assertIn('your target iCPD (1 ÷ target CpIC)', count_guide)
+    self.assertNotIn('iCPA', count_guide)
     self.assertIn('Shaded days after the test', count_guide)
 
     value_guide = report_text.AnalysisText(
         response_is_value=True, currency_symbol='$', period_unit='week'
     ).cumulative_efficiency_guide(has_target=True, cooldown=True)
-    self.assertIn('conversion value per $1 (iROAS)', value_guide)
-    self.assertIn('your target iROAS', value_guide)
-    self.assertNotIn('iCPA', value_guide)
+    self.assertIn('conversion value per $1 (iCPD)', value_guide)
+    self.assertIn('your target iCPD (1 ÷ target CpIC)', value_guide)
+    self.assertNotIn('iROAS', value_guide)
     self.assertIn('Shaded weeks after the test', value_guide)
 
     no_target = report_text.AnalysisText(
         response_is_value=True
     ).cumulative_efficiency_guide(has_target=False, cooldown=False)
-    self.assertIn('conversion value per unit spend (iROAS)', no_target)
+    self.assertIn('conversion value per unit spend (iCPD)', no_target)
     self.assertNotIn('dashed horizontal line', no_target)
     self.assertNotIn('cooldown', no_target.lower())
 

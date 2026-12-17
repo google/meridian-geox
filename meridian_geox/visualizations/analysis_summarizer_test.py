@@ -80,9 +80,10 @@ class AnalysisSummarizerTest(absltest.TestCase):
     # map chart.
     self.assertIn(report_text.SPEND_PACING_TITLE, html)
     self.assertNotIn('geos-map', html)
-    # The design's default holdback iCPA ($1.00) is not used as a target, in
+    # The design's default holdback CpIC ($1.00) is not used as a target, in
     # Cards 1-2 or in Card 4.
-    for phrase in ('within your', 'above your', '$1.00 target', 'Target iCPA'):
+    for phrase in ('at or above your', 'below your', '1.000 target',
+                   'Target CpIC'):
       self.assertNotIn(phrase, html)
     self.assertIn('How has efficiency evolved?', html)
 
@@ -166,18 +167,20 @@ class AnalysisSummarizerTest(absltest.TestCase):
   def test_variants(self):
     geos = report_test_utils.locations(10)
     data = report_test_utils.make_analysis_data(self.design)
-    # Upper-case input columns; the target iCPA is explicit.
+    # Upper-case input columns; the target CpIC is explicit.
     html = self._html(
         report_test_utils.make_analysis_result(self.design, icpd=0.5),
         data=data.rename(columns=str.upper), currency_symbol='$',
         target_cpic=3.0,
     )
-    self.assertIn('within your $3.00 target', html)
-    self.assertNotIn('$1.00 target', html)  # Not the design's own iCPA.
+    self.assertIn('at or above your 0.333 target', html)
+    self.assertNotIn('1.000 target', html)  # Not the design's own CpIC.
     # Card 4 draws the same target.
     self.assertIn('Is efficiency on target?', html)
-    self.assertIn('Target iCPA $3.00 = 0.333 per $1', html)
+    self.assertIn('Target CpIC $3.00 = 0.333 per $1', html)
     self.assertIn('Treatment daily spend', html)
+    for old_term in ('iCPA', 'iROAS'):
+      self.assertNotIn(old_term, html)
     interim = self._html(
         report_test_utils.make_analysis_result(
             self.design, observed_days=14, icpd=0.5
@@ -208,7 +211,15 @@ class AnalysisSummarizerTest(absltest.TestCase):
     )
     self.assertIn('Measure incremental conversion value', value)
     self.assertIn('Cumulative incremental conversion value', value)
-    self.assertIn('Cumulative iROAS is', value)
+    self.assertIn('Cumulative iCPD is', value)
+    value_target = self._html(
+        report_test_utils.make_analysis_result(self.design, icpd=0.5),
+        response_is_value=True, currency_symbol='$', target_cpic=0.5,
+    )
+    self.assertIn('Target CpIC $0.50 = 2.00 per $1', value_target)
+    for old_term in ('iCPA', 'iROAS'):
+      self.assertNotIn(old_term, value)
+      self.assertNotIn(old_term, value_target)
 
 
 if __name__ == '__main__':

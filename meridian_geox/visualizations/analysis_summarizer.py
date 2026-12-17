@@ -113,12 +113,12 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
         spend lines and spend pacing, and its pretest conversions fill the
         Regions split legends. Column names are matched case-insensitively (by
         `report_data.execution_checks`).
-      response_is_value: Treat conversions as monetary value and lead with
-        iROAS instead of iCPA.
+      response_is_value: Treat conversions as monetary value.
       target_cpic: Optional positive target cost per incremental conversion
-        (iCPA). In value mode the target iROAS is `1 / target_cpic` (as in
-        Card 4), so a target iROAS of 2.0 is `target_cpic=0.5`. Unlike
-        DesignSummarizer, the design's default target is not filled in.
+        (CpIC). The report shows it as the target iCPD `1 / target_cpic`, so a
+        target of 2.0 incremental conversions (or value) per unit of spend is
+        `target_cpic=0.5`. Unlike DesignSummarizer, the design's default
+        target is not filled in.
 
     Returns:
       Self-contained HTML document string.
@@ -143,7 +143,7 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
         target_cpic=validated_cpic,
     )
     readouts = report_data.cell_readouts(
-        analysis_result, data, self._geo_metadata, response_is_value
+        analysis_result, data, self._geo_metadata
     )
     return self._render_html(
         title=report_text.ANALYSIS_REPORT_TITLE,

@@ -3626,7 +3626,7 @@ def cell_target_cpic(
     cell: str,
     target_cpic: float | Mapping[str, float] | None = None,
 ) -> float | None:
-  """Returns the target iCPA (or `1 / target iROAS`) for `cell`, if set.
+  """Returns the target CpIC for `cell`, if set.
 
   An explicit `target_cpic` wins: a scalar applies to `cell`, and a mapping
   looks up `cell` directly (returning `None` if absent, so `{}` hides design
@@ -3637,10 +3637,10 @@ def cell_target_cpic(
   Args:
     design: Experiment design holding per-cell definitions and config.
     cell: Cell name in `design.designs`.
-    target_cpic: Optional scalar or per-cell target iCPA override.
+    target_cpic: Optional scalar or per-cell target CpIC override.
 
   Returns:
-    A finite positive target iCPA for `cell`, or `None` when unset.
+    A finite positive target CpIC for `cell`, or `None` when unset.
 
   Raises:
     ValueError: If `cell` is unknown, `target_cpic` has unknown cell keys, or
@@ -3753,7 +3753,7 @@ def cumulative_lift_summary(
 
 @dataclasses.dataclass(frozen=True)
 class CumulativeEfficiencySummary:
-  """End-of-window summary of the cumulative iCPD (or iROAS) trajectory.
+  """End-of-window summary of the cumulative iCPD trajectory.
 
   Attributes:
     final_icpd: Cumulative incremental KPI per unit spend at the end of the
@@ -3775,12 +3775,12 @@ def cumulative_efficiency_summary(
     *,
     target_cpic: float | None = None,
 ) -> CumulativeEfficiencySummary | None:
-  """Summarizes cumulative iCPD (or iROAS) at the end of the window.
+  """Summarizes cumulative iCPD at the end of the window.
 
   Args:
     metrics: Per-cell analysis metrics holding optional `cumulative_icpd`.
     window: Analysis date window.
-    target_cpic: Optional finite positive target iCPA (or `1 / target iROAS`)
+    target_cpic: Optional finite positive target CpIC
       against which `final_icpd` is evaluated.
 
   Returns:
@@ -4194,13 +4194,12 @@ def icpd_usable(icpd: api.Estimate | None) -> TypeGuard[api.Estimate]:
 
 
 def _efficiency(
-    metrics: api.AnalysisMetrics, response_is_value: bool = False
+    metrics: api.AnalysisMetrics,
 ) -> tuple[float, float, float] | None:
-  """iCPA (the reciprocal of iCPD) or iROAS, as (point, lower, upper).
+  """iCPD as (point, lower, upper).
 
   Args:
     metrics: Analysis metrics of one cell.
-    response_is_value: Whether conversions are monetary value (iROAS).
 
   Returns:
     The estimate and its CI bounds, or None if the iCPD is not usable.
@@ -4208,17 +4207,8 @@ def _efficiency(
   icpd = metrics.icpd
   if not icpd_usable(icpd):
     return None
-  # A negative iCPD has no meaningful cost per incremental conversion.
-  if not response_is_value and icpd.point_estimate <= 0:
-    return None
   lower, upper = sorted((icpd.lower_bound, icpd.upper_bound))
-  if response_is_value:
-    return icpd.point_estimate, lower, upper
-
-  def reciprocal(value: float) -> float:
-    return 1.0 / value if value > 0 else float('inf')
-
-  return reciprocal(icpd.point_estimate), reciprocal(upper), reciprocal(lower)
+  return icpd.point_estimate, lower, upper
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4231,7 +4221,7 @@ class CellReadout:
     metrics: Analysis metrics of the cell.
     verdict: Verdict of the cell.
     effect: What the lift estimate and its CI show.
-    efficiency: iCPA (iROAS) point and CI bounds, or None if not estimable.
+    efficiency: iCPD point and CI bounds, or None if not estimable.
     spend: Incremental spend implied by lift / iCPD, if estimable.
     split: Effect during the test vs. the cooldown; None without a cooldown.
     check: Spend execution check of the cell.
@@ -4258,7 +4248,7 @@ class CellReadout:
 
   @property
   def efficiency_value(self) -> float | None:
-    """iCPA (iROAS) point, or None when it is not meaningful."""
+    """iCPD point, or None when it is not meaningful."""
     if self.efficiency is None or not self.significant:
       return None
     point = self.efficiency[0]
@@ -4270,7 +4260,6 @@ def cell_readouts(
     result: api.AnalysisResult,
     data: pd.DataFrame | None = None,
     names: Mapping[str, str] | None = None,
-    response_is_value: bool = False,
 ) -> list[CellReadout]:
   """Returns the readout of each cell, in cell order (`data` adds checks)."""
   window = analysis_window(result)
@@ -4307,7 +4296,7 @@ def cell_readouts(
             metrics=metrics,
             verdict=verdict,
             effect=effect,
-            efficiency=_efficiency(metrics, response_is_value),
+            efficiency=_efficiency(metrics),
             spend=spend,
             split=effect_split(metrics, window),
             check=check,

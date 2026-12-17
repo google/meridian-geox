@@ -400,7 +400,7 @@ card#executive stats-note { margin-top: 2px; }
 /* Verdict tile (tone + grey detail_tone): bold value, teal 'TOO EARLY'. */
 card#executive stats:has(> stats-detail.geox-detail-tone-neutral) stat { font-weight: 500; }
 card#executive stats.geox-tone-info stat { color: #007b83; }
-/* iCPA tile (detail_tone only): v3's lighter green, regular weight. */
+/* iCPD tile (detail_tone only): v3's lighter green, regular weight. */
 card#executive stats-detail.geox-detail-tone-success { color: #34a853; }
 card#executive stats-detail.geox-detail-tone-success, card#executive stats-detail.geox-detail-tone-error { font-size: 15px; font-weight: 400; }
 /* "Observed spend during the test": a grey box with bulleted lines. */
@@ -410,7 +410,7 @@ card#executive card-blocks > div:has(> h3) {
 card#executive card-blocks > div:has(> h3) h3 { font-family: inherit; font-size: 15px; font-weight: 500; margin: 0 0 4px; }
 card#executive card-blocks > div:has(> h3) .geox-checks { margin: 0; }
 card#executive card-blocks > div:has(> h3) .geox-checks li { font-size: 15px; padding: 2px 0; }
-/* The efficiency formula callout: its title is the bold 'iCPA' inline. */
+/* The efficiency formula callout: its title is the bold 'iCPD' inline. */
 card#executive card-blocks > div:not(:first-child) > .geox-callout > .geox-callout-title { display: inline; font-weight: 700; }
 card#executive card-blocks > div:not(:first-child) > .geox-callout > .geox-callout-title + div { display: inline; }
 /* The "Observed from input spend data" note closes the spend box. */

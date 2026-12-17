@@ -727,7 +727,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     target_rule = _find_layer(spec, 'rule', has_encoding='y')
     self.assertEqual(
         _data_values(spec, target_rule),
-        [{'y': 1.0, 'label': 'Target iCPA $1.00 = 1.000 per $1'}],
+        [{'y': 1.0, 'label': 'Target CpIC $1.00 = 1.000 per $1'}],
     )
     target_texts = [
         layer
@@ -756,7 +756,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     target_rule = _layers(spec, 'rule', has_encoding='y')[-1]
     self.assertEqual(
         _data_values(spec, target_rule)[0]['label'],
-        'Target iCPA $700.00 = 0.0014 per $1',
+        'Target CpIC $700.00 = 0.0014 per $1',
     )
 
   def test_cumulative_icpd_flips_target_label_below_when_near_top(self):
@@ -805,7 +805,7 @@ class AnalysisChartsTest(parameterized.TestCase):
             for t in no_target_line['encoding']['tooltip']
             if 'title' in t
         ],
-        ['Cumulative iROAS'],
+        ['Cumulative iCPD'],
     )
 
     with_target = _require_spec(
@@ -821,7 +821,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         _data_values(
             with_target, _find_layer(with_target, 'rule', has_encoding='y')
         ),
-        [{'y': 4.0, 'label': 'Target iROAS = 4.000'}],
+        [{'y': 4.0, 'label': 'Target CpIC $0.25 = 4.00 per $1'}],
     )
 
     no_currency = _require_spec(
@@ -908,7 +908,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertEqual(line_layer['encoding']['tooltip'][1]['format'], ',.4f')
     self.assertEqual(
         _data_values(spec, _find_layer(spec, 'rule', has_encoding='y')),
-        [{'y': 0.0005, 'label': 'Target iCPA $2,000.00 = 0.0005 per $1'}],
+        [{'y': 0.0005, 'label': 'Target CpIC $2,000.00 = 0.0005 per $1'}],
     )
     self.assertLen(_layers(spec, 'bar', has_encoding='y2'), 1)
 
@@ -1257,39 +1257,14 @@ class EffectTotalsChartTest(absltest.TestCase):
     spec = _require_spec(chart)
     return spec, _data_values(spec, spec['layer'][1])
 
-  def test_reciprocal_density_is_positive(self):
-    chart = analysis_charts.density_chart(
-        api.Estimate(2.77, 1.02, 3.05, 0.6, 0.01),
-        level=0.9, x_title='iCPA', value_format=',.2f', reciprocal=True,
-    )
-    spec, values = self._density_rows(chart)
-    self.assertTrue(all(v['x'] > 0 for v in values))
-    # Point, CI area and curve; no zero rule for iCPA.
-    self.assertLen(spec['layer'], 3)
-
-  def test_reciprocal_density_axis_follows_ci(self):
-    # The iCPA axis ends within 2x the CI's largest iCPA (1 / lower).
-    estimate = api.Estimate(2.77, 1.02, 3.05, 0.6, 0.01)
-    chart = analysis_charts.density_chart(
-        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
-        reciprocal=True,
-    )
-    _, values = self._density_rows(chart)
-    shown = [v['x'] for v in values]
-    self.assertLessEqual(max(shown), 2 / estimate.lower_bound + 1e-9)
-    self.assertGreaterEqual(min(shown), 1 / (2 * estimate.upper_bound) - 1e-9)
-
-  def test_reciprocal_density_handles_flipped_bounds(self):
+  def test_density_handles_flipped_bounds(self):
     estimate = api.Estimate(0.5, 0.7, 0.3, 0.0, 0.01)
     chart = analysis_charts.density_chart(
-        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
-        reciprocal=True,
+        estimate, level=0.9, x_title='iCPD', value_format=',.2f'
     )
     _, values = self._density_rows(chart)
-    self.assertTrue(any(v['in_ci'] for v in values))
-    shown = [v['x'] for v in values]
-    self.assertGreaterEqual(max(shown), 1 / 0.3 - 1e-9)
-    self.assertLessEqual(min(shown), 1 / 0.7 + 1e-9)
+    shaded = [v['x'] for v in values if v['in_ci']]
+    self.assertEqual((min(shaded), max(shaded)), (0.3, 0.7))
 
   def test_split_normal_keeps_peak_and_bounds(self):
     # A skewed CI (as from signed placebo quantiles).
@@ -1305,53 +1280,29 @@ class EffectTotalsChartTest(absltest.TestCase):
     # The shading ends exactly on the reported bounds.
     self.assertEqual((min(shaded), max(shaded)), (1.0203, 3.0498))
 
-  def test_reciprocal_density_jacobian_point_and_axis(self):
-    estimate = api.Estimate(0.5, 0.25, 0.75, 0.1, 0.01)
-    chart = analysis_charts.density_chart(
-        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
-        reciprocal=True,
-    )
-    assert chart is not None
-    spec, rows = self._density_rows(chart)
-    z = statistics.NormalDist().inv_cdf(0.95)
-    sd = 0.25 / z
-    row = rows[len(rows) // 3]
-    value = 1 / row['x']
-    expected = (
-        math.exp(-0.5 * ((value - 0.5) / sd) ** 2)
-        / (sd * math.sqrt(2 * math.pi)) * value * value
-    )
-    self.assertAlmostEqual(row['density'], expected)
-    point_rule = _data_values(spec, spec['layer'][2])
-    self.assertEqual(point_rule[0]['x'], 2.0)
-    self.assertIs(spec['layer'][0]['encoding']['x']['scale']['zero'], False)
-
   def test_one_sided_ci_uses_one_sided_critical_value(self):
     # TestType.ONE_SIDED at 90%: lower = point - inv_cdf(0.9) · sd.
     sd = 0.2 / statistics.NormalDist().inv_cdf(0.9)
     estimate = api.Estimate(0.5, 0.3, math.inf, sd, 0.01)
-    for reciprocal in (False, True):
-      with self.subTest(reciprocal=reciprocal):
-        chart = analysis_charts.density_chart(
-            estimate, level=0.9, x_title='x', value_format=',.2f',
-            reciprocal=reciprocal,
-        )
-        assert chart is not None
-        _, rows = self._density_rows(chart)
-        # Back on the iCPD scale, so both charts share one check.
-        points = sorted(
-            (1 / r['x'], r['density'] / (r['x'] ** -2), r['in_ci'])
-            if reciprocal else (r['x'], r['density'], r['in_ci'])
-            for r in rows if r['x'] > 0
-        )
-        peak = max(d for _, d, _ in points)
-        self.assertAlmostEqual(peak, 1 / (sd * math.sqrt(2 * math.pi)))
-        shaded = [(v, d) for v, d, inside in points if inside]
-        coverage = sum(
-            (v2 - v1) * (d1 + d2) / 2
-            for (v1, d1), (v2, d2) in zip(shaded, shaded[1:])
-        )
-        self.assertAlmostEqual(coverage, 0.9, places=2)
+    chart = analysis_charts.density_chart(
+        estimate, level=0.9, x_title='x', value_format=',.2f'
+    )
+    assert chart is not None
+    _, rows = self._density_rows(chart)
+    points = sorted((r['x'], r['density'], r['in_ci']) for r in rows)
+    peak = max(d for _, d, _ in points)
+    self.assertAlmostEqual(peak, 1 / (sd * math.sqrt(2 * math.pi)))
+    shaded = [(v, d) for v, d, inside in points if inside]
+    coverage = sum(
+        (v2 - v1) * (d1 + d2) / 2
+        for (v1, d1), (v2, d2) in zip(shaded, shaded[1:])
+    )
+    self.assertAlmostEqual(coverage, 0.9, places=2)
+    # Without a standard deviation, an unbounded side has no spread.
+    self.assertIsNone(analysis_charts.density_chart(
+        api.Estimate(0.5, 0.3, math.inf, 0.0, 0.01),
+        level=0.9, x_title='x', value_format=',.2f',
+    ))
 
   def test_bound_on_wrong_side_uses_standard_deviation(self):
     # OUTSIDE_CI: the point lies above its upper bound.
@@ -1363,26 +1314,6 @@ class EffectTotalsChartTest(absltest.TestCase):
     _, rows = self._density_rows(chart)
     # The right tail reaches 4 standard deviations (0.5), not 4 · 0.1 / z.
     self.assertAlmostEqual(max(r['x'] for r in rows), 5.0)
-
-  def test_one_sided_reciprocal_reaches_zero(self):
-    # TestType.ONE_SIDED: an unbounded iCPD, so the iCPA CI starts at 0.
-    estimate = api.Estimate(0.5, 0.3, math.inf, 0.12, 0.01)
-    chart = analysis_charts.density_chart(
-        estimate, level=0.9, x_title='iCPA', value_format=',.2f',
-        reciprocal=True,
-    )
-    assert chart is not None
-    _, rows = self._density_rows(chart)
-    self.assertEqual(min(r['x'] for r in rows), 0.0)
-    # Without a standard deviation, an unbounded side has no spread.
-    self.assertIsNone(analysis_charts.density_chart(
-        api.Estimate(0.5, 0.3, math.inf, 0.0, 0.01),
-        level=0.9, x_title='iCPA', value_format=',.2f', reciprocal=True,
-    ))
-    self.assertIsNone(analysis_charts.density_chart(
-        api.Estimate(-0.5, -0.75, -0.25, 0.1, 0.01),
-        level=0.9, x_title='iCPA', value_format=',.2f', reciprocal=True,
-    ))
 
 
 if __name__ == '__main__':

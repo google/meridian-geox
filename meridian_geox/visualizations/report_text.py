@@ -242,7 +242,7 @@ def icpd_digits(value: float, *, min_digits: int = 3) -> int:
 
 
 def icpd_pair_digits(
-    value: float, target: float, *, meets_target: bool
+    value: float, target: float, *, meets_target: bool, min_digits: int = 3
 ) -> tuple[int, int]:
   """Returns `(value_digits, target_digits)` for an iCPD next to its target.
 
@@ -252,11 +252,12 @@ def icpd_pair_digits(
   `meets_target` uses a much finer tolerance than a fixed digit count.
 
   Args:
-    value: Finite cumulative iCPD (or iROAS).
+    value: Finite cumulative iCPD.
     target: Finite positive target on the same scale.
     meets_target: Whether `value` meets `target`.
+    min_digits: Fewest decimals, as in `icpd_digits`.
   """
-  target_digits = icpd_digits(target)
+  target_digits = icpd_digits(target, min_digits=min_digits)
   value_digits = icpd_digits(value, min_digits=target_digits)
   while (
       not meets_target
@@ -264,47 +265,6 @@ def icpd_pair_digits(
       and round(value, value_digits) >= round(target, target_digits)
   ):
     if round(value, value_digits) >= target:
-      value_digits += 1
-    else:
-      target_digits += 1
-      value_digits = max(value_digits, target_digits)
-  return value_digits, target_digits
-
-
-def efficiency_pair_digits(
-    value: float,
-    target: float,
-    *,
-    meets_target: bool,
-    higher_is_better: bool,
-    min_digits: int = 2,
-) -> tuple[int, int]:
-  """Returns `(value_digits, target_digits)` for an iCPA or iROAS by its target.
-
-  Both start at `min_digits`. When `value` misses `target`, digits are added
-  until the rounded value prints on the missing side of the rounded target
-  (above it for an iCPA, below it for an iROAS), so a miss never reads as a
-  tie or a pass, e.g. '$1.004' against a '$1.00' target. Only float precision
-  caps this, as in `icpd_pair_digits`.
-
-  Args:
-    value: Finite iCPA (or iROAS).
-    target: Finite positive target on the same scale.
-    meets_target: Whether `value` meets `target`.
-    higher_is_better: True for an iROAS, False for an iCPA.
-    min_digits: Decimals shown when the rounded values already disagree.
-  """
-  # Compare on a scale where higher is better, as for an iCPD.
-  sign = 1.0 if higher_is_better else -1.0
-  signed_value, signed_target = sign * value, sign * target
-  value_digits = target_digits = min_digits
-  while (
-      not meets_target
-      and value_digits < _MAX_FLOAT_DIGITS
-      and round(signed_value, value_digits)
-      >= round(signed_target, target_digits)
-  ):
-    if round(signed_value, value_digits) >= signed_target:
       value_digits += 1
     else:
       target_digits += 1
@@ -1411,8 +1371,6 @@ INCOMPLETE_NOTE = (
 )
 IMPLIED_SPEND_DETAIL = 'implied by the estimates, no interval'
 EFFICIENCY_NOT_ESTIMABLE = 'needs a significant lift'
-# A significant lift with a negative iCPD has no meaningful iCPA.
-EFFICIENCY_NEEDS_POSITIVE_ICPD = 'needs a positive iCPD'
 ESTIMATES_TOGGLE = 'Show confidence intervals and p-values'
 ESTIMATES_NOTE = 'Key metrics first.'
 EXECUTION_TITLE = 'Observed spend during the test'
@@ -1463,53 +1421,17 @@ class _ValueText:
   The KPI name itself is `AnalysisText.kpi`.
 
   Attributes:
-    label: Efficiency label, 'iCPA' or 'iROAS'.
-    efficiency_name: Efficiency name in sentences, e.g. 'incremental CPA'.
-    efficiency_metric: Name of the efficiency row of the estimates table.
-    efficiency_tile: Title of the efficiency tile.
-    formula: Efficiency definition; '{spend}' takes the spend term.
-    icpd_metric: Name of the iCPD row of the estimates table.
-    icpd_metric_no_icpa: Name of the iCPD row when the iCPA is not
-      estimable, without the 'iCPA = 1 / iCPD' hint.
     how: 'How many' or 'How much', for the effect totals chart title.
     totals_verb: Verb for the observed total, e.g. 'converted'.
   """
 
-  label: str
-  efficiency_name: str
-  efficiency_metric: str
-  efficiency_tile: str
-  formula: str
-  icpd_metric: str
-  icpd_metric_no_icpa: str
   how: str
   totals_verb: str
 
 
-_IROAS_METRIC = 'iROAS (incremental conversion value per unit of spend)'
 _VALUE_TEXT: Mapping[bool, _ValueText] = types.MappingProxyType({
-    False: _ValueText(
-        label='iCPA', efficiency_name='incremental CPA',
-        efficiency_metric='iCPA (cost per incremental conversion)',
-        efficiency_tile='Cost per extra conversion',
-        formula='iCPA = {spend} ÷ extra conversions.',
-        icpd_metric=(
-            'iCPD (incremental conversions per unit of spend; iCPA = 1 / iCPD)'
-        ),
-        icpd_metric_no_icpa='iCPD (incremental conversions per unit of spend)',
-        how='How many',
-        totals_verb='converted',
-    ),
-    True: _ValueText(
-        label='iROAS', efficiency_name='incremental ROAS',
-        efficiency_metric=_IROAS_METRIC,
-        efficiency_tile='Return per unit of spend',
-        formula='iROAS = incremental conversion value ÷ {spend}.',
-        icpd_metric=_IROAS_METRIC,
-        icpd_metric_no_icpa=_IROAS_METRIC,
-        how='How much',
-        totals_verb='generated',
-    ),
+    False: _ValueText(how='How many', totals_verb='converted'),
+    True: _ValueText(how='How much', totals_verb='generated'),
 })
 
 
@@ -1532,9 +1454,9 @@ def _expected(experiment_type: api.ExperimentType | None) -> str:
   return 'expected without the change'
 
 
-# The Detailed results likelihood charts: cost per incremental conversion,
-# incremental conversions (or value) per unit of spend, and relative lift.
-DensityKind = Literal['icpa', 'icpd', 'lift']
+# The Detailed results likelihood charts: incremental conversions (or value)
+# per unit of spend, and relative lift.
+DensityKind = Literal['icpd', 'lift']
 _DENSITY_KINDS = typing.get_args(DensityKind)
 
 
@@ -1568,7 +1490,7 @@ class CellResult:
     effect: What the lift estimate and its CI show.
     lift: Incremental conversions (or value).
     percent_upper: Upper CI bound of the relative lift.
-    efficiency: iCPA (iROAS) point, or None when not meaningful.
+    efficiency: iCPD point, or None when not meaningful.
     anomaly: Whether spend did not change as the experiment type requires.
   """
 
@@ -1589,8 +1511,8 @@ class AnalysisText:
     response_is_value: Whether conversions represent monetary value.
     currency_symbol: Symbol prefixed to monetary values (e.g. `'$'`).
     period_unit: Singular period unit (`'day'` or `'week'`).
-    target_cpic: Target iCPA (cost per incremental conversion), if any; in
-      value mode the target iROAS is `1 / target_cpic`.
+    target_cpic: Target cost per incremental conversion (CpIC), if any; the
+      report shows it as the target iCPD `1 / target_cpic`.
   """
 
   response_is_value: bool = False
@@ -1863,23 +1785,25 @@ class AnalysisText:
     """Returns the target reference-line label on the cumulative iCPD chart.
 
     Args:
-      target_cpic: Finite positive target iCPA (or `1 / target iROAS`).
+      target_cpic: Finite positive target CpIC.
       digits: Decimal digits for the target iCPD. Defaults to `icpd_digits`;
         pass the takeaway's target digits from `icpd_pair_digits` so the line
         and the takeaway show the same number.
     """
     target_icpd = 1.0 / target_cpic
     if digits is None:
-      digits = icpd_digits(target_icpd)
+      digits = icpd_digits(target_icpd, min_digits=self.icpd_min_digits)
     icpd_text = format_number(target_icpd, digits)
-    if self.response_is_value:
-      return f'Target iROAS = {icpd_text}'
-    cpic_text = format_money(
-        target_cpic,
-        self.currency_symbol,
-        icpd_digits(target_cpic, min_digits=2),
+    return (
+        f'Target CpIC {self._cpic(target_cpic)} = {icpd_text}'
+        f' {self.per_spend_unit}'
     )
-    return f'Target iCPA {cpic_text} = {icpd_text} {self.per_spend_unit}'
+
+  def _cpic(self, value: float) -> str:
+    """A CpIC as money, e.g. '$1.00' or '$0.004'."""
+    return format_money(
+        value, self.currency_symbol, icpd_digits(value, min_digits=2)
+    )
 
   def cumulative_lift_guide(self, cooldown: bool) -> str:
     """Returns the reading guide for the cumulative lift chart."""
@@ -1953,25 +1877,16 @@ class AnalysisText:
       self, *, has_target: bool, cooldown: bool
   ) -> str:
     """Returns the reading guide for the cumulative efficiency chart."""
-    per_unit = self.per_spend_unit
-    if self.response_is_value:
-      guide = (
-          f'Purple: cumulative incremental {self.kpi} {per_unit} (iROAS) over'
-          ' time, with its confidence band. Higher is more efficient.'
+    guide = (
+        f'Purple: cumulative incremental {self.kpi} {self.per_spend_unit}'
+        ' (iCPD) over time, with its confidence band. Higher is more'
+        ' efficient.'
+    )
+    if has_target:
+      guide += (
+          ' The dashed horizontal line shows your target iCPD (1 ÷ target'
+          ' CpIC).'
       )
-      if has_target:
-        guide += ' The dashed horizontal line shows your target iROAS.'
-    else:
-      guide = (
-          f'Purple: cumulative incremental {self.kpi} {per_unit} (iCPD) over'
-          ' time, with its confidence band. Higher is more efficient because'
-          ' iCPA = 1 ÷ iCPD.'
-      )
-      if has_target:
-        guide += (
-            ' The dashed horizontal line shows the iCPD implied by your target'
-            ' iCPA.'
-        )
     if cooldown:
       units = self._plural_unit(2)
       guide += (
@@ -1989,42 +1904,27 @@ class AnalysisText:
   ) -> str:
     """Returns the takeaway sentence under the cumulative efficiency chart.
 
-    iROAS is already a return per unit of spend, so it is shown without the
-    `per_spend_unit` denominator that iCPD needs.
-
     Args:
-      final_icpd: Finite cumulative iCPD (or iROAS) at the end of the window.
+      final_icpd: Finite cumulative iCPD at the end of the window.
       target_icpd: Target on the same scale (`1 / target_cpic`), if set.
       meets_target: Whether `final_icpd` meets `target_icpd`. Set together with
         `target_icpd`, as in `report_data.CumulativeEfficiencySummary`.
     """
-    if self.response_is_value:
-      metric, unit = 'Cumulative iROAS', ''
-    else:
-      metric, unit = 'Cumulative iCPD', f' {self.per_spend_unit}'
+    metric, unit = 'Cumulative iCPD', self.per_spend_unit
     if target_icpd is not None and meets_target is not None:
       value_digits, target_digits = icpd_pair_digits(
-          final_icpd, target_icpd, meets_target=meets_target
+          final_icpd, target_icpd, meets_target=meets_target,
+          min_digits=self.icpd_min_digits,
       )
       value = format_number(final_icpd, value_digits)
       target = format_number(target_icpd, target_digits)
       comparison = 'at or above' if meets_target else 'below'
-      if self.response_is_value:
-        return f'{metric} is {value}, {comparison} your {target} target iROAS.'
       return (
-          f'{metric} is {value}{unit}, {comparison} the {target} that your'
-          ' target iCPA implies.'
+          f'{metric} is {value} {unit}, {comparison} the {target} that your'
+          ' target CpIC implies.'
       )
-    value = format_number(final_icpd, icpd_digits(final_icpd))
-    implied_icpa = 1.0 / final_icpd if final_icpd > 0 else math.inf
-    if not self.response_is_value and math.isfinite(implied_icpa):
-      icpa = format_money(
-          implied_icpa,
-          self.currency_symbol,
-          icpd_digits(implied_icpa, min_digits=2),
-      )
-      return f'{metric} is {value}{unit} (implied iCPA: {icpa}).'
-    return f'{metric} is {value}{unit}.'
+    value = self.efficiency(final_icpd)
+    return f'{metric} is {value} {unit}.'
 
   def _regions_split_note(
       self,
@@ -2140,32 +2040,41 @@ class AnalysisText:
     """Compact monetary value, e.g. '$1.2k'."""
     return short_money(value, self.currency_symbol)
 
-  def efficiency(self, value: float, digits: int = 2) -> str:
-    """Formats an iCPA (money) or iROAS (ratio)."""
-    if self.response_is_value:
-      return format_number(value, digits)
-    return format_money(value, self.currency_symbol, digits)
+  @property
+  def icpd_min_digits(self) -> int:
+    """Fewest decimals of an iCPD: 2 per unit of value, 3 per conversion."""
+    return 2 if self.response_is_value else 3
+
+  def efficiency(self, value: float, digits: int | None = None) -> str:
+    """Formats an iCPD, by default with `icpd_digits`."""
+    if digits is None:
+      digits = icpd_digits(value, min_digits=self.icpd_min_digits)
+    return format_number(value, digits)
+
+  @property
+  def icpd_metric(self) -> str:
+    """Name of the iCPD row of the estimates table."""
+    return f'iCPD (incremental {self.kpi} per unit of spend)'
 
   def formula(self, experiment_type: api.ExperimentType | None) -> str:
-    """'iCPA = campaign spend ÷ extra conversions.' (None: multi-cell)."""
+    """'iCPD = incremental conversions ÷ campaign spend.' (None: multi-cell)."""
     spend = spend_terms(experiment_type).label.lower()
-    return self.words.formula.format(spend=spend)
+    return f'iCPD = incremental {self.kpi} ÷ {spend}.'
 
   def _target_efficiency(self) -> float | None:
-    """Target iCPA, or target iROAS (`1 / target_cpic`) in value mode."""
+    """Target iCPD, `1 / target_cpic`."""
     if self.target_cpic is None:
       return None
-    return 1 / self.target_cpic if self.response_is_value else self.target_cpic
+    return 1 / self.target_cpic
 
   def meets_target(self, value: float) -> bool | None:
-    """Whether an iCPA (iROAS) meets the target (None: no check).
+    """Whether an iCPD meets the target (None: no check).
 
-    As in `report_data.cumulative_efficiency_summary`, the target is the iCPA
-    `target_cpic`, or the iROAS `1 / target_cpic` in value mode, compared
-    within a relative float tolerance.
+    As in `report_data.cumulative_efficiency_summary`, the target is the iCPD
+    `1 / target_cpic`, compared within a relative float tolerance.
 
     Args:
-      value: iCPA, or iROAS in value mode.
+      value: iCPD.
 
     Returns:
       Whether `value` meets the target, or None without a target or for NaN.
@@ -2173,29 +2082,27 @@ class AnalysisText:
     target = self._target_efficiency()
     if target is None or math.isnan(value):
       return None
-    if self.response_is_value:
-      return value >= target * (1 - _GOAL_REL_TOL)
-    return value <= target * (1 + _GOAL_REL_TOL)
+    return value >= target * (1 - _GOAL_REL_TOL)
 
   def _pair_digits(self, value: float) -> tuple[int, int]:
-    """Decimals of an iCPA (iROAS) and its target next to each other."""
+    """Decimals of an iCPD and its target next to each other."""
     target = self._target_efficiency()
     met = self.meets_target(value)
     if target is None or met is None or not math.isfinite(value):
-      return 2, 2
-    return efficiency_pair_digits(
-        value, target, meets_target=met,
-        higher_is_better=self.response_is_value,
+      digits = icpd_digits(value, min_digits=self.icpd_min_digits)
+      return digits, digits
+    return icpd_pair_digits(
+        value, target, meets_target=met, min_digits=self.icpd_min_digits
     )
 
   def efficiency_vs_target(self, value: float) -> str:
-    """Formats an iCPA (iROAS) shown next to its target.
+    """Formats an iCPD shown next to its target.
 
-    Like `efficiency`, with more decimals when 2 would make a missed target
-    read as met or tied (for example '$1.004' against a '$1.00' target).
+    Like `efficiency`, with more decimals when the default would make a missed
+    target read as met or tied (for example '1.996' against a '2.00' target).
 
     Args:
-      value: iCPA, or iROAS in value mode.
+      value: iCPD.
 
     Returns:
       The formatted value.
@@ -2203,12 +2110,12 @@ class AnalysisText:
     return self.efficiency(value, self._pair_digits(value)[0])
 
   def target_phrase(self, value: float) -> str:
-    """'within your $1.00 target' (or '' without a target).
+    """'at or above your 2.00 target' (or '' without a target).
 
     The target gets the decimals that `efficiency_vs_target(value)` needs.
 
     Args:
-      value: iCPA, or iROAS in value mode.
+      value: iCPD.
 
     Returns:
       The phrase, or '' without a target.
@@ -2217,10 +2124,7 @@ class AnalysisText:
     target = self._target_efficiency()
     if met is None or target is None:
       return ''
-    if self.response_is_value:
-      where = 'at or above' if met else 'below'
-    else:
-      where = 'within' if met else 'above'
+    where = 'at or above' if met else 'below'
     digits = self._pair_digits(value)[1]
     return f'{where} your {self.efficiency(target, digits)} target'
 
@@ -2277,7 +2181,7 @@ class AnalysisText:
 
     Returns:
       (headline, body), e.g. 'Your Holdback campaign drove ~33.3k incremental
-      conversions, at $0.36 incremental CPA' and the suggested next step.
+      conversions, at 0.049 conversions per $1' and the suggested next step.
 
     Raises:
       ValueError: If `cells` is empty.
@@ -2320,7 +2224,7 @@ class AnalysisText:
     (cell,) = cells
     eff = cell.efficiency
     at = '' if eff is None else (
-        f', at {self.efficiency(eff)} {self.words.efficiency_name}'
+        f', at {self.efficiency(eff)} {self.kpi} {self.per_spend_unit}'
     )
     campaign = f'{spend_terms(cell.experiment_type).type_label} campaign'
     if too_early:
@@ -2371,7 +2275,7 @@ class AnalysisText:
     ads = cell.experiment_type == api.ExperimentType.GO_DARK
     if cell.effect is Effect.LIFT:
       per = '' if cell.efficiency is None else (
-          f', {self.efficiency(cell.efficiency)} {self.words.label}'
+          f', {self.efficiency(cell.efficiency)} iCPD'
       )
       verb = 'drove'
       if too_early:
@@ -2435,15 +2339,17 @@ class AnalysisText:
         'Use these findings and confidence intervals to inform future budget'
         ' decisions and MMM calibration.'
     )
-    eff = cell.efficiency
-    target = self.target_phrase(eff) if eff is not None else ''
-    if not target or eff is None:
+    eff, cpic = cell.efficiency, self.target_cpic
+    met = None if eff is None else self.meets_target(eff)
+    if eff is None or cpic is None or met is None:
       return step
-    name = self.words.efficiency_name
+    value_digits, target_digits = self._pair_digits(eff)
+    where = 'at or above' if met else 'below'
+    per = self.per_spend_unit
     return (
-        f'{name[0].upper()}{name[1:]} ({self.efficiency_vs_target(eff)}) is'
-        f' {target}.'
-        f' {step}'
+        f'iCPD ({self.efficiency(eff, value_digits)} {per}) is {where} your'
+        f' target CpIC {self._cpic(cpic)}'
+        f' ({self.efficiency(1 / cpic, target_digits)} {per}). {step}'
     )
 
   def verdict_tile(
@@ -2605,9 +2511,7 @@ class AnalysisText:
   def density_title(self, kind: DensityKind, label: str | None = None) -> str:
     """Question title of a Detailed results chart (`label`: multi-cell)."""
     _check_density_kind(kind)
-    if kind == 'icpa':
-      title = 'What did each incremental conversion cost?'
-    elif kind == 'lift':
+    if kind == 'lift':
       title = 'How large is the lift, and how sure are we?'
     elif self.response_is_value:
       title = 'What did each unit of spend return?'
@@ -2618,24 +2522,16 @@ class AnalysisText:
   def density_x_title(self, kind: DensityKind) -> str:
     """X-axis title of a Detailed results chart."""
     _check_density_kind(kind)
-    if kind == 'icpa':
-      currency = f' ({self.currency_symbol})' if self.currency_symbol else ''
-      return f'Cost per incremental conversion{currency}'
     if kind == 'lift':
       return 'Lift (% of counterfactual)'
-    name = 'iROAS' if self.response_is_value else 'iCPD'
-    return f'Incremental {self.kpi} {self.per_spend_unit} ({name})'
+    return f'Incremental {self.kpi} {self.per_spend_unit} (iCPD)'
 
-  def density_guide(
-      self, kind: DensityKind, level: float, mentions_icpa: bool
-  ) -> str:
+  def density_guide(self, kind: DensityKind, level: float) -> str:
     """'How to read' text of a Detailed results chart.
 
     Args:
       kind: The chart.
       level: Confidence level.
-      mentions_icpa: Whether the lift guide notes when the iCPA chart shows
-        (count mode with a usable iCPD).
 
     Returns:
       The reading guide.
@@ -2643,37 +2539,18 @@ class AnalysisText:
     _check_density_kind(kind)
     ci = f'{level:.0%} CI'
     if kind == 'lift':
-      guide = (
+      return (
           'Curve: the likely values of the percentage lift (incremental'
           f' {self.kpi} as a share of the counterfactual); shaded: its {ci};'
           ' solid line: the point estimate; grey dashed: zero.'
       )
-      if mentions_icpa:
-        guide += (
-            ' The cost per incremental conversion is shown only when the lift'
-            ' is significantly positive.'
-        )
-      return guide
-    target = self.target_cpic is not None
-    if kind == 'icpa':
-      guide = (
-          'Curve: the likely values of the cost per incremental conversion'
-          f' (iCPA); shaded: its {ci}; solid line: the point estimate'
-      )
-      return guide + ('; green dashed: your target.' if target else '.')
-    name = 'iROAS' if self.response_is_value else 'iCPD'
     guide = (
-        f'Curve: the likely values of {name}; shaded: its {ci}; solid line:'
+        f'Curve: the likely values of iCPD; shaded: its {ci}; solid line:'
         ' the point estimate; grey dashed: zero'
     )
-    if not target:
+    if self.target_cpic is None:
       return guide + '.'
-    if self.response_is_value:
-      return guide + '; green dashed: your target iROAS (1 ÷ target iCPA).'
-    return guide + (
-        '; green dashed: your target iCPA expressed per unit of spend'
-        ' (1 ÷ iCPA).'
-    )
+    return guide + '; green dashed: your target iCPD (1 ÷ target CpIC).'
 
   def density_takeaway(
       self,
@@ -2689,8 +2566,8 @@ class AnalysisText:
       level: Confidence level.
 
     Returns:
-      For example 'Most likely $0.36 per incremental conversion (90% CI
-      $0.33–$0.98), within your $1.00 target even in the worst case.'.
+      For example 'Most likely 2.50 (90% CI 2.10 to 2.90), at or above your
+      2.00 target even in the worst case.'.
     """
     _check_density_kind(kind)
     point, lower, upper = estimate
@@ -2699,11 +2576,9 @@ class AnalysisText:
     # same relative tolerance as report_data's interval check.
     tolerance = 1e-6 * abs(point)
     if not lower - tolerance <= point <= upper + tolerance:
-      digits = 2 if self.response_is_value else icpd_digits(point)
+      digits = icpd_digits(point, min_digits=self.icpd_min_digits)
 
       def fmt(value: float) -> str:
-        if kind == 'icpa':
-          return self.efficiency(value)
         if kind == 'lift':
           return format_percent(value, 1, signed=True)
         return format_number(value, digits)
@@ -2712,49 +2587,26 @@ class AnalysisText:
           f'Most likely {fmt(point)}, outside its {ci} ({fmt(lower)} to'
           f' {fmt(upper)}), so review it first.'
       )
-    if kind == 'icpa':
-      versus = ''
-      digits = 2
-      if self.target_cpic is not None:
-        # Enough decimals that a missed target never reads as met or tied.
-        digits = max(self._pair_digits(v)[1] for v in (point, upper))
-        target = self.efficiency(self.target_cpic, digits)
-        # As displayed and as on the iCPA tile (meets_target()).
-        if self.meets_target(upper):
-          versus = f', within your {target} target even in the worst case'
-        elif self.meets_target(point):
-          versus = (
-              f', within your {target} target, but its interval reaches above'
-              ' it'
-          )
-        else:
-          versus = f', above your {target} target'
-      mid = self.efficiency(point, max(self._pair_digits(point)[0], digits))
-      low = self.efficiency(lower, digits)
-      high = self.efficiency(upper, max(self._pair_digits(upper)[0], digits))
-      return (
-          f'Most likely {mid} per incremental conversion'
-          f' ({ci} {low}–{high}){versus}.'
-      )
     if kind == 'lift':
       ending = '.'
       if lower <= 0 <= upper:
         ending = '; the interval includes zero, so no effect can be confirmed.'
       pct = [format_percent(v, 1, signed=True) for v in (point, lower, upper)]
       return f'Most likely {pct[0]} ({ci} {pct[1]} to {pct[2]}){ending}'
-    # iROAS like the efficiency tile (2 decimals); iCPD with enough decimals
-    # that small values do not round to zero.
-    digits = 2 if self.response_is_value else icpd_digits(point)
+    # Like the efficiency tile, so small iCPDs do not round to zero.
+    digits = icpd_digits(point, min_digits=self.icpd_min_digits)
     low, mid, high = (format_number(v, digits) for v in (lower, point, upper))
     versus = ''
     target = self._target_efficiency()
-    # Value mode has no iCPA chart, so the iROAS chart gives the verdict.
-    if self.response_is_value and target is not None:
+    if target is not None:
       digits = max(self._pair_digits(v)[1] for v in (point, lower))
       goal = self.efficiency(target, digits)
       mid = self.efficiency(point, max(self._pair_digits(point)[0], digits))
       low = self.efficiency(lower, max(self._pair_digits(lower)[0], digits))
-      high = self.efficiency(upper, digits)
+      high = self.efficiency(
+          upper,
+          max(icpd_digits(upper, min_digits=self.icpd_min_digits), digits),
+      )
       if self.meets_target(lower):
         versus = f', at or above your {goal} target even in the worst case'
       elif self.meets_target(point):

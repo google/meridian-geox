@@ -316,20 +316,19 @@ def cumulative_effect_card(
   """Builds the Cumulative effect card for an `AnalysisResult`.
 
   Each treatment cell gets a side-by-side row of cumulative incremental
-  conversions (or value) and cumulative iCPD (or iROAS when
-  `response_is_value` is `True`); the efficiency chart is omitted when the
-  cell has no usable spend. A cell left with one chart gets
+  conversions (or value) and cumulative iCPD; the efficiency chart is omitted
+  when the cell has no usable spend. A cell left with one chart gets
   `.geox-half-chart`, except that when no cell has an efficiency chart,
   multi-cell lift charts pack two per row instead.
 
   Args:
     result: Output of `geox.analyze(...)` with non-empty `results`.
     target_cpic: Optional scalar or per-cell `{cell: target_cpic}` override for
-      the efficiency reference line and takeaway (`1 / target iROAS` when
-      `response_is_value` is `True`). Defaults to each holdback cell's
+      the efficiency reference line and takeaway (drawn at `1 / target_cpic`).
+      Defaults to each holdback cell's
       `DesignConfig.cost_per_incremental_conversion`; passing a mapping applies
       only to listed cells (pass `{}` to hide design defaults).
-    response_is_value: Treat conversions as monetary value (iROAS mode).
+    response_is_value: Treat conversions as monetary value.
     currency_symbol: Optional currency prefix for value and target formatting.
     report_view: View visibility (`'all_views'`, `'full_only'`, or
       `'executive_only'`). Defaults to `'full_only'`.
@@ -537,8 +536,8 @@ _RESULT_TONE: Mapping[report_data.Verdict, formatter.Tone] = (
 )
 
 
-# Detail tone of the iCPA tile by `AnalysisText.meets_target()`: green within
-# the target, red above it and none without a target.
+# Detail tone of the iCPD tile by `AnalysisText.meets_target()`: green at or
+# above the target, red below it and none without a target.
 _GOAL_TONE: Mapping[bool | None, formatter.Tone | None] = (
     types.MappingProxyType({True: 'success', False: 'error', None: None})
 )
@@ -558,11 +557,6 @@ def _cell_result(r: report_data.CellReadout) -> report_text.CellResult:
   )
 
 
-def _shows_efficiency(r: report_data.CellReadout) -> bool:
-  """Whether Card 1 shows the efficiency tile, estimates row, and formula."""
-  return r.efficiency is not None or report_data.icpd_usable(r.metrics.icpd)
-
-
 def _tiles(
     r: report_data.CellReadout,
     text: report_text.AnalysisText,
@@ -570,7 +564,7 @@ def _tiles(
     multi: bool,
     window: report_data.AnalysisWindow,
 ) -> list[formatter.StatsSectionSpec]:
-  """Tile rows as in v3: verdict, extra, lift; then iCPA and implied spend."""
+  """Tile rows as in v3: verdict, extra, lift; then iCPD and implied spend."""
   cell = _cell_result(r)
   prefix = f'{r.label}: ' if multi else ''
   lift, pct = r.metrics.lift, r.metrics.percent_lift
@@ -609,24 +603,21 @@ def _tiles(
           detail=lift_detail,
       ),
   ]
+  efficiency_tile = f'{prefix}Extra {text.kpi} {text.per_spend_unit}'
   if r.efficiency is not None and r.significant:
     point, lower, upper = r.efficiency
     tiles.append(formatter.StatsSpec(
-        prefix + text.words.efficiency_tile,
-        # More decimals when 2 would make a missed target read as met.
+        efficiency_tile,
+        # More decimals when the default would make a missed target read as
+        # met.
         text.efficiency_vs_target(point),
         note=ci(text.efficiency, lower, upper),
-        detail=text.target_phrase(point) or text.words.label,
+        detail=text.target_phrase(point) or 'iCPD',
         detail_tone=_GOAL_TONE[text.meets_target(point)],
     ))
-  elif _shows_efficiency(r):
+  elif r.efficiency is not None:
     tiles.append(formatter.StatsSpec(
-        prefix + text.words.efficiency_tile, '—',
-        detail=(
-            report_text.EFFICIENCY_NEEDS_POSITIVE_ICPD
-            if r.significant
-            else report_text.EFFICIENCY_NOT_ESTIMABLE
-        ),
+        efficiency_tile, '—', detail=report_text.EFFICIENCY_NOT_ESTIMABLE
     ))
   if r.spend is not None:
     terms = report_text.spend_terms(r.check.experiment_type)
@@ -666,15 +657,12 @@ def _estimate_rows(
   for r in readouts:
     metrics = r.metrics
     p_value = f'{metrics.lift.p_value:.3f}'
-    # In value mode the iROAS (= iCPD) row stays first, even when it is not
-    # estimable.
-    if _shows_efficiency(r) or (
-        text.response_is_value and metrics.icpd is not None
-    ):
+    icpd = metrics.icpd
+    if icpd is not None:
       shown = '— not estimable'
-      if r.efficiency is not None and r.significant:
+      if r.efficiency is not None:
         shown = interval([text.efficiency(v) for v in r.efficiency])
-      add(r, text.words.efficiency_metric, shown, p_value)
+      add(r, text.icpd_metric, shown, f'{icpd.p_value:.3f}')
     add(r, f'Incremental {text.kpi}', interval(
         [amount(v) for v in bounds(metrics.lift)]
     ), p_value)
@@ -682,17 +670,6 @@ def _estimate_rows(
     add(r, 'Lift', interval(
         [report_text.format_percent(v, 2) for v in bounds(pct)]
     ), f'{pct.p_value:.3f}')
-    icpd = metrics.icpd
-    if icpd is not None and not text.response_is_value:
-      point, low, high = bounds(icpd)
-      shown = '— not estimable'
-      if report_data.icpd_usable(icpd):
-        shown = interval([_icpd_text(v) for v in (point, *sorted((low, high)))])
-      # 'iCPA = 1 / iCPD' only helps next to an estimated iCPA.
-      name = text.words.icpd_metric_no_icpa
-      if r.efficiency is not None and r.significant:
-        name = text.words.icpd_metric
-      add(r, name, shown, f'{icpd.p_value:.3f}')
     if r.spend is not None:
       terms = report_text.spend_terms(r.check.experiment_type)
       add(r, terms.label, text.short(abs(r.spend)))
@@ -706,30 +683,6 @@ def _estimate_rows(
   return columns, rows
 
 
-def _icpd_text(value: float) -> str:
-  """An iCPD to 3 significant digits as in v3 ('2.77', '0.0485').
-
-  Small values that would print in scientific notation ('1.23e-05') get
-  plain decimals instead ('0.0000123'), values from 1,000 up get whole numbers
-  with separators ('1,234'), and non-finite values read '∞' or 'n/a'.
-
-  Args:
-    value: The iCPD or one of its bounds.
-
-  Returns:
-    The formatted iCPD.
-  """
-  if not math.isfinite(value):
-    return report_text.format_number(value)
-  if abs(value) >= 1000:
-    return report_text.format_number(value, 0)
-  text = f'{value:.3g}'
-  if 'e' in text:
-    # icpd_digits() keeps the first significant digit; two more give three.
-    return report_text.format_number(value, report_text.icpd_digits(value) + 2)
-  return text
-
-
 _BAU_LABEL = 'Estimated BAU spend (treatment + control geos)'
 
 
@@ -739,18 +692,14 @@ def _bau_spend(metrics: api.AnalysisMetrics) -> float | None:
   return None if descriptive is None else descriptive.estimated_bau_spend
 
 
-def _estimates_csv(
-    readouts: Sequence[report_data.CellReadout], response_is_value: bool
-) -> str:
+def _estimates_csv(readouts: Sequence[report_data.CellReadout]) -> str:
   """Raw, unrounded estimates for the CSV download, a row per metric.
 
-  Rows follow the estimates table: the efficiency row is 'icpa' (or 'iroas'
-  in value mode, which replaces 'icpd'), and a non-usable iCPD is left out.
+  Rows follow the estimates table, and a non-usable iCPD is left out.
   Non-finite values (e.g. an unbounded CI side) are left blank.
 
   Args:
     readouts: Readout of each cell.
-    response_is_value: Whether conversions are monetary value.
 
   Returns:
     The CSV text.
@@ -766,14 +715,11 @@ def _estimates_csv(
 
   for r in readouts:
     m = r.metrics
-    if r.efficiency is not None and r.significant:
-      add(r, 'iroas' if response_is_value else 'icpa', *r.efficiency,
-          m.lift.p_value)
     estimates: list[tuple[str, api.Estimate | None]] = [
         ('incremental', m.lift), ('lift', m.percent_lift)
     ]
-    if not response_is_value and report_data.icpd_usable(m.icpd):
-      estimates.append(('icpd', m.icpd))
+    if report_data.icpd_usable(m.icpd):
+      estimates.insert(0, ('icpd', m.icpd))
     for name, e in estimates:
       if e is not None:
         add(r, name, e.point_estimate, e.lower_bound, e.upper_bound,
@@ -816,9 +762,7 @@ def executive_summary_card(
   elif text.period_unit != period_unit:
     text = dataclasses.replace(text, period_unit=period_unit)
   if readouts is None:
-    readouts = report_data.cell_readouts(
-        result, response_is_value=text.response_is_value
-    )
+    readouts = report_data.cell_readouts(result)
   if not readouts:
     raise ValueError('executive_summary_card() needs at least one readout.')
   # Last calendar day of the planned test (weekly periods end 6 days after
@@ -859,8 +803,8 @@ def executive_summary_card(
         ),
         tone='info',
     ))
-  # The callout title carries the bold 'iCPA' (style.css shows it inline).
-  if any(_shows_efficiency(r) for r in readouts):
+  # The callout title carries the bold 'iCPD' (style.css shows it inline).
+  if any(r.efficiency is not None for r in readouts):
     label, _, formula = text.formula(
         None if multi else readouts[0].check.experiment_type
     ).partition(' ')
@@ -908,7 +852,7 @@ def executive_summary_card(
   blocks.append(formatter.ButtonsSpec(
       [formatter.Button(
           'Download CSV',
-          _estimates_csv(readouts, text.response_is_value),
+          _estimates_csv(readouts),
           'geox_estimates.csv',
       )],
       report_view='full_only',
@@ -973,42 +917,31 @@ def _density_spec(
     *,
     level: float,
     label: str | None,
-    mentions_icpa: bool,
 ) -> formatter.ChartSpec | None:
-  """One likelihood chart (iCPA, iCPD/iROAS or lift) as a `ChartSpec`."""
-  # As in Card 4: the target iCPA, or the target iROAS (1 / target iCPA).
-  target = text.target_cpic
-  if target is not None and text.response_is_value:
-    target = 1 / target
+  """One likelihood chart (iCPD or lift) as a `ChartSpec`."""
   point, low, high = (
       estimate.point_estimate, estimate.lower_bound, estimate.upper_bound
   )
   low, high = sorted((low, high))
-  if kind == 'icpa':
-    if not low > 0:
-      return None
-    shown = (1 / point, 1 / high, 1 / low)
-    value_format, line_target = ',.2f', target
-  elif kind == 'lift':
-    shown, value_format, line_target = (point, low, high), '.1%', None
-  elif text.response_is_value:
-    shown, value_format, line_target = (point, low, high), ',.2f', target
+  if kind == 'lift':
+    shown, value_format, target = (point, low, high), '.1%', None
   else:
     # As many decimals as the takeaway, so small iCPDs do not read 0.000.
     shown = (point, low, high)
-    value_format = f',.{report_text.icpd_digits(point)}f'
-    line_target = 1 / target if target else None
+    digits = report_text.icpd_digits(point, min_digits=text.icpd_min_digits)
+    value_format = f',.{digits}f'
+    # As in Card 4: the target iCPD is 1 / target CpIC.
+    target = None if text.target_cpic is None else 1 / text.target_cpic
   chart = analysis_charts.density_chart(
       estimate,
       level=level,
       x_title=text.density_x_title(kind),
       value_format=value_format,
-      reciprocal=kind == 'icpa',
-      target=line_target,
+      target=target,
   )
   framing = charts.Framing(
       text.density_title(kind, label),
-      reading_guide=text.density_guide(kind, level, mentions_icpa),
+      reading_guide=text.density_guide(kind, level),
       takeaway=text.density_takeaway(kind, shown, level),
   )
   return summarizer_base.chart_spec(chart_id, chart, framing)
@@ -1042,9 +975,7 @@ def detailed_results_card(
         period_unit='week' if window.is_weekly else 'day'
     )
   if readouts is None:
-    readouts = report_data.cell_readouts(
-        result, response_is_value=text.response_is_value
-    )
+    readouts = report_data.cell_readouts(result)
   if not readouts:
     raise ValueError('detailed_results_card() needs at least one readout.')
   level = report_data.confidence_level(result)
@@ -1076,25 +1007,26 @@ def detailed_results_card(
     usable = report_data.icpd_usable(metrics.icpd)
     kinds: list[tuple[report_text.DensityKind, api.Estimate]] = []
     # The lift when the effect is not significant or there is no usable
-    # iCPD; otherwise the iCPA (count mode). The iCPD (iROAS) whenever usable,
-    # as in v3.
+    # iCPD. The iCPD whenever usable, as in v3.
     if not r.significant or not usable:
       kinds.append(('lift', metrics.percent_lift))
-    elif not text.response_is_value and metrics.icpd is not None:
-      kinds.append(('icpa', metrics.icpd))
     if usable and metrics.icpd is not None:
       kinds.append(('icpd', metrics.icpd))
+    # As on Card 1, no target comparison without a significant lift.
+    cell_text = (
+        text if r.significant else dataclasses.replace(text, target_cpic=None)
+    )
     specs = [
         _density_spec(
-            f'{kind}-{r.cell}', text, kind, estimate, level=level,
-            label=label, mentions_icpa=usable and not text.response_is_value,
+            f'{kind}-{r.cell}', cell_text, kind, estimate, level=level,
+            label=label,
         )
         for kind, estimate in kinds
     ]
     row = [spec for spec in specs if spec is not None]
-    # A single chart takes half the card, as in Cards 3 and 4.
+    # A single chart spans the card.
     if len(row) == 1:
-      blocks.append(dataclasses.replace(row[0], css_class='geox-half-chart'))
+      blocks.append(row[0])
     elif row:
       blocks.append(formatter.RowSpec(row))
   if len(blocks) == 1:
