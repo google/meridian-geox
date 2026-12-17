@@ -66,7 +66,7 @@ def _render_card(
   return html_lib.unescape(page) if unescape else page
 
 
-class DesignCardsTest(absltest.TestCase):
+class DesignCardsTest(parameterized.TestCase):
 
   def _stats_section(
       self, blocks: Sequence[formatter.Spec]
@@ -397,6 +397,60 @@ class DesignCardsTest(absltest.TestCase):
     ):
       self.assertIn(expected, html)
 
+  @parameterized.named_parameters(
+      (
+          'daily_go_dark',
+          api.TimeGranularity.DAILY,
+          30,
+          'over the 30-day test.',
+          'over 30 days ×',
+          'incremental conversions over 30 days',
+      ),
+      (
+          'weekly_go_dark',
+          api.TimeGranularity.WEEKLY,
+          28,
+          'over the 4-week test.',
+          'over 4 weeks ×',
+          'incremental conversions over 4 weeks',
+      ),
+  )
+  def test_card1_duration_units(
+      self,
+      time_granularity,
+      duration_days,
+      expected_sentence,
+      expected_bau_formula,
+      expected_mde_formula,
+  ):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        types=[api.ExperimentType.GO_DARK],
+        target_budget=None,
+        include_metrics=True,
+        time_granularity=time_granularity,
+    )
+    design_id, design = report_test_utils.first_design(design_set)
+    design_set.designs[design_id] = dataclasses.replace(
+        design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, design.design_config),
+            experiment_duration=datetime.timedelta(days=duration_days),
+        ),
+    )
+    _, blocks = design_cards.recommended_design_card(
+        design_set,
+        goals=report_data.DesignGoals(),
+        currency_symbol='$',
+    )
+    banner = cast(formatter.CustomBlockSpec, blocks[0])
+    tiles = self._stats_tiles(blocks)
+    self.assertIn(expected_sentence, banner.params['narrative'])
+    self.assertIn(expected_bau_formula, tiles['Paused spend'].note or '')
+    self.assertIn(
+        expected_mde_formula, tiles['Minimum detectable effect'].note or ''
+    )
+
   def test_goals_banner_and_diagnostic_bounds(self):
     hb_set = report_test_utils.make_design_set(
         n_candidates=1, target_budget=None, cpics={'cell_1': 2.0}
@@ -679,6 +733,81 @@ class DesignCardsTest(absltest.TestCase):
         html,
     )
     self.assertNotIn('matched a boundary polygon', html)
+
+  @parameterized.named_parameters(
+      (
+          'daily_with_cooldown',
+          api.TimeGranularity.DAILY,
+          30,
+          '2020-04-01',
+          7,
+          '2020-05-07',
+      ),
+      (
+          'weekly_no_cooldown',
+          api.TimeGranularity.WEEKLY,
+          28,
+          '2020-03-30',
+          0,
+          '2020-04-20',
+      ),
+      (
+          'weekly_with_cooldown',
+          api.TimeGranularity.WEEKLY,
+          28,
+          '2020-03-30',
+          7,
+          '2020-04-27',
+      ),
+      (
+          'weekly_partial_cooldown',
+          api.TimeGranularity.WEEKLY,
+          28,
+          '2020-03-30',
+          3,
+          '2020-04-27',
+      ),
+  )
+  def test_design_checks_next_steps_analysis_end_date(
+      self,
+      time_granularity,
+      duration_days,
+      start_date,
+      cooldown_days,
+      expected_end_date,
+  ):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        target_budget=12_000.0,
+        time_granularity=time_granularity,
+    )
+    first_id, first_design = report_test_utils.first_design(design_set)
+    design_set.designs[first_id] = dataclasses.replace(
+        first_design,
+        design_config=dataclasses.replace(
+            cast(api.DesignConfig, first_design.design_config),
+            experiment_duration=datetime.timedelta(days=duration_days),
+        ),
+    )
+    goals = report_data.DesignGoals(target_budget=12_000.0)
+    schedule = report_data.design_schedule(
+        start_date,
+        datetime.timedelta(days=duration_days),
+        cooldown_days=cooldown_days,
+    )
+    card = design_cards.design_checks_card(
+        design_set,
+        goals=goals,
+        schedule=schedule,
+        currency_symbol='$',
+    )
+    html = _render_card(card, default_candidate=first_id)
+    self.assertIn(
+        'Then run analyze() with an AnalysisConfig using this design,'
+        f' analysis_start_date=&#39;{start_date}&#39;, and'
+        f' analysis_end_date=&#39;{expected_end_date}&#39;.',
+        html,
+    )
 
   def test_design_checks_card_cell_budget_and_non_finite_fallbacks(self):
     check = formatter.CheckSpec

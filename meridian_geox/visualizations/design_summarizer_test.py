@@ -421,6 +421,33 @@ class DesignSummarizerTest(absltest.TestCase):
         shown = re.sub(r'<style>.*?</style>', '', html, flags=re.DOTALL)
         self.assertNotIn('iCPA', shown.replace(definition, ''))
 
+  def test_summarize_weekly_holdback_copy_and_next_steps(self):
+    design_set = report_test_utils.make_design_set(
+        n_candidates=1,
+        target_budget=12_000.0,
+        time_granularity=api.TimeGranularity.WEEKLY,
+    )
+    html = design_summarizer.DesignSummarizer(currency_symbol='$').summarize(
+        design_set,
+        target_mde=0.025,
+        target_budget=12_000.0,
+        target_cpic=1.0,
+        test_start='2020-03-30',
+        cooldown_days=7,
+    )
+    self.assertIn('<span>Duration:</span> 4 weeks', html)
+    self.assertIn('over the 4-week test.', html)
+    self.assertIn('incremental conversions over 4 weeks', html)
+    self.assertIn(
+        'Then run analyze() with an AnalysisConfig using this design,'
+        ' analysis_start_date=&#39;2020-03-30&#39;, and'
+        ' analysis_end_date=&#39;2020-04-27&#39;.',
+        html,
+    )
+    self.assertNotIn('28-day test', html)
+    self.assertNotIn('over 28 days', html)
+    self.assertNotIn('2020-05-03', html)
+
 
 if __name__ == '__main__':
   absltest.main()

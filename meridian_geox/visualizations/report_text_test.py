@@ -868,25 +868,59 @@ class DesignTextTest(parameterized.TestCase):
     )
 
   @parameterized.named_parameters(
-      ('holdback', [('T', _HOLDBACK, 8000.0, None)],
+      ('daily', 30, False, '30 days'),
+      ('weekly_plural', 28, True, '4 weeks'),
+      ('weekly_singular', 7, True, '1 week'),
+  )
+  def test_spend_tile_bau_duration_units(self, days, is_weekly, expected_dur):
+    tile = report_text.DesignText('$').spend_tile(
+        changes=[('Treatment', _GO_DARK, -5000.0, -0.5)],
+        total_spend=5000.0,
+        budget=None,
+        meets_budget=None,
+        bau=10_000.0,
+        days=days,
+        mde_spend=None,
+        is_weekly=is_weekly,
+    )
+    self.assertEqual(
+        tile.formula,
+        f'= $10.0k BAU spend in treatment geos over {expected_dur} × 50%',
+    )
+
+  @parameterized.named_parameters(
+      ('holdback_daily', [('T', _HOLDBACK, 8000.0, None)], 30, False,
        ('It needs about $8.0k of campaign spend in the treatment geos over the'
         ' 30-day test.')),
-      ('go_dark', [('T', _GO_DARK, -5000.0, -0.5)],
+      ('holdback_weekly', [('T', _HOLDBACK, 8000.0, None)], 28, True,
+       ('It needs about $8.0k of campaign spend in the treatment geos over the'
+        ' 4-week test.')),
+      ('go_dark_daily', [('T', _GO_DARK, -5000.0, -0.5)], 30, False,
        ('It pauses $5.0k of spend in the treatment geos (50% of their BAU'
         ' spend) over the 30-day test.')),
-      ('heavy_up', [('T', _HEAVY_UP, 2000.0, None)],
+      ('go_dark_weekly', [('T', _GO_DARK, -5000.0, -0.5)], 28, True,
+       ('It pauses $5.0k of spend in the treatment geos (50% of their BAU'
+        ' spend) over the 4-week test.')),
+      ('heavy_up_daily', [('T', _HEAVY_UP, 2000.0, None)], 30, False,
        ('It adds +$2.0k of extra spend in the treatment geos over the 30-day'
         ' test.')),
-      ('multi', [('Treatment 1 · x', _GO_DARK, -5000.0, None),
-                 ('Treatment 2 · y', _HOLDBACK, 1000.0, None)],
+      ('heavy_up_weekly', [('T', _HEAVY_UP, 2000.0, None)], 28, True,
+       ('It adds +$2.0k of extra spend in the treatment geos over the 4-week'
+        ' test.')),
+      ('multi_daily', [('Treatment 1 · x', _GO_DARK, -5000.0, None),
+                       ('Treatment 2 · y', _HOLDBACK, 1000.0, None)], 30, False,
        ('Spend over the 30-day test: Treatment 1 pauses $5.0k of spend in its'
         ' geos; Treatment 2 needs about $1.0k of campaign spend in its geos.')),
-      ('empty', [], 'Spend over the 30-day test: .'),
+      ('multi_weekly', [('Treatment 1 · x', _GO_DARK, -5000.0, None),
+                        ('Treatment 2 · y', _HOLDBACK, 1000.0, None)], 28, True,
+       ('Spend over the 4-week test: Treatment 1 pauses $5.0k of spend in its'
+        ' geos; Treatment 2 needs about $1.0k of campaign spend in its geos.')),
+      ('empty', [], 30, False, 'Spend over the 30-day test: .'),
   )
-  def test_spend_sentence(self, changes, expected):
+  def test_spend_sentence(self, changes, days, is_weekly, expected):
     self.assertEqual(
         report_text.DesignText('$').spend_sentence(
-            changes, 8000.0, 'Campaign spend', 30
+            changes, 8000.0, 'Campaign spend', days, is_weekly=is_weekly
         ),
         expected,
     )
@@ -937,6 +971,24 @@ class DesignTextTest(parameterized.TestCase):
         float('nan'), 2.0, None, True, True
     )
     self.assertIn('is n/a.', sentence)
+
+  @parameterized.named_parameters(
+      ('daily', [('T', 0.04)], 120.0, 30, False,
+       '≈ 120 incremental conversions over 30 days'),
+      ('weekly_plural', [('T', 0.04)], 120.0, 28, True,
+       '≈ 120 incremental conversions over 4 weeks'),
+      ('weekly_singular', [('T', 0.04)], 120.0, 7, True,
+       '≈ 120 incremental conversions over 1 week'),
+      ('multi_cell', [('T1 · a', 0.04), ('T2 · b', 0.05)], 0.0, 28, True,
+       'T1: 4.0% · T2: 5.0%'),
+  )
+  def test_mde_formula(self, cell_mdes, mde_abs, days, is_weekly, expected):
+    self.assertEqual(
+        report_text.mde_formula(
+            cell_mdes, mde_abs, days, is_weekly=is_weekly
+        ),
+        expected,
+    )
 
   def test_tile_details(self):
     self.assertEqual(

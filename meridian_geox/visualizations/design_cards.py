@@ -177,6 +177,7 @@ def _candidate_banner(
           summary.total_spend,
           cand.spend_label,
           cand.duration_days,
+          is_weekly=cand.is_weekly,
       )
   )
   if metrics.chance is not None and goals.target_cpic is not None:
@@ -278,6 +279,7 @@ def _candidate_stats_section(
       bau=single_bau,
       days=cand.duration_days,
       mde_spend=mde_spend,
+      is_weekly=cand.is_weekly,
   )
   tiles.append(
       formatter.StatsSpec(
@@ -298,7 +300,10 @@ def _candidate_stats_section(
           title='Minimum detectable effect',
           stat=report_text.format_percent(summary.max_mde),
           note=report_text.mde_formula(
-              cell_mdes, total_mde_abs, cand.duration_days
+              cell_mdes,
+              total_mde_abs,
+              cand.duration_days,
+              is_weekly=cand.is_weekly,
           ),
           detail=report_text.mde_detail(goals.target_mde, summary.meets_mde),
           detail_tone=_GOAL_TONES[summary.meets_mde],
@@ -1244,9 +1249,18 @@ def _candidate_next_steps(
   summary = cand.summary
   _, cand_start = _candidate_timing(cand, schedule, ramp_days)
   if cand_start is not None:
-    analysis_end = cand_start + datetime.timedelta(
-        days=cand.duration_days - 1 + cooldown_days
+    granularity = (
+        cand.design.design_config.time_granularity
+        if cand.design.design_config is not None
+        else api.TimeGranularity.DAILY
     )
+    interval_days = api.GRANULARITY_SPECS[granularity].interval_days
+    # Weekly rows are keyed by period start date, so step to the final
+    # included period start rather than the last calendar day.
+    end_offset_days = (
+        (cand.duration_days - 1 + cooldown_days) // interval_days
+    ) * interval_days
+    analysis_end = cand_start + datetime.timedelta(days=end_offset_days)
     readout_step = (
         'Then run analyze() with an AnalysisConfig using this design,'
         f" analysis_start_date='{cand_start.isoformat()}', and"

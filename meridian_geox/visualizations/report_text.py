@@ -418,6 +418,8 @@ class DesignText:
       total_spend: float,
       spend_label: str,
       days: int,
+      *,
+      is_weekly: bool = False,
   ) -> str:
     """How much spend the candidate needs or changes over the test.
 
@@ -426,28 +428,30 @@ class DesignText:
       total_spend: Total spend of the candidate.
       spend_label: Spend term, e.g. 'Campaign spend'.
       days: Test length in days.
+      is_weekly: Whether the design uses weekly data.
 
     Returns:
       One sentence.
     """
+    duration = _duration_modifier(days, is_weekly=is_weekly)
     if changes and all(
         et == api.ExperimentType.HOLDBACK for _, et, _, _ in changes
     ):
       return (
           f'It needs about {self.short(total_spend)} of'
-          f' {spend_label.lower()} in the treatment geos over the {days}-day'
+          f' {spend_label.lower()} in the treatment geos over the {duration}'
           ' test.'
       )
     if len(changes) == 1:
       _, et, amount, planned = changes[0]
       clause = self.change_clause(et, amount, planned, 'the treatment geos')
-      return f'It {clause} over the {days}-day test.'
+      return f'It {clause} over the {duration} test.'
     clauses = '; '.join(
         f'{short_label(label)} '
         f'{self.change_clause(et, amount, planned, "its geos")}'
         for label, et, amount, planned in changes
     )
-    return f'Spend over the {days}-day test: {clauses}.'
+    return f'Spend over the {duration} test: {clauses}.'
 
   def chance_sentence(
       self,
@@ -487,6 +491,7 @@ class DesignText:
       bau: Optional[float],
       days: int,
       mde_spend: Optional[tuple[float, float]],
+      is_weekly: bool = False,
   ) -> SpendTile:
     """Spend tile lines; changes are (label, type, amount, planned change)."""
     value, detail, formula = self.short(total_spend), None, None
@@ -523,7 +528,9 @@ class DesignText:
         value = '+' + self.short(abs(amount))
       detail = f'{pct} of treatment BAU spend'
       if bau is not None:
-        formula = BAU_FORMULA.format(self.short(bau), days, pct)
+        formula = BAU_FORMULA.format(
+            self.short(bau), duration_label(days, is_weekly=is_weekly), pct
+        )
     elif mde_spend is not None:
       mde_abs, cpic = mde_spend
       formula = MDE_SPEND_FORMULA.format(
@@ -642,7 +649,11 @@ def mde_detail(mde_goal: Optional[float], meets: Optional[bool]) -> str:
 
 
 def mde_formula(
-    cell_mdes: Sequence[tuple[str, float]], mde_abs: float, days: int
+    cell_mdes: Sequence[tuple[str, float]],
+    mde_abs: float,
+    days: int,
+    *,
+    is_weekly: bool = False,
 ) -> str:
   """Per-cell MDEs, or the MDE in incremental conversions."""
   if len(cell_mdes) > 1:
@@ -650,7 +661,8 @@ def mde_formula(
         f'{short_label(label)}: {format_percent(mde)}'
         for label, mde in cell_mdes
     )
-  return f'≈ {format_number(mde_abs)} incremental conversions over {days} days'
+  dur = duration_label(days, is_weekly=is_weekly)
+  return f'≈ {format_number(mde_abs)} incremental conversions over {dur}'
 
 
 def aa_text(
@@ -701,7 +713,7 @@ FIT_VALUE = types.MappingProxyType({
     False: ('⚠ Weak fit', CHECK_WEAK_FIT),
 })
 AA_VALUE = types.MappingProxyType({True: '✓ Passed', False: '✗ Failed'})
-BAU_FORMULA = '= {} BAU spend in treatment geos over {} days × {}'
+BAU_FORMULA = '= {} BAU spend in treatment geos over {} × {}'
 MDE_SPEND_FORMULA = '= {} incremental conversions (MDE) × {} CpIC'
 
 RECOMMENDED_SUBTITLE = (
