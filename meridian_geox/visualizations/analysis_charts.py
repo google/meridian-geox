@@ -14,9 +14,11 @@
 
 """Altair charts for the GeoX analysis report."""
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
+import json
 import math
 import statistics
+from typing import Any
 
 import altair as alt
 from meridian_geox import api
@@ -115,6 +117,106 @@ def _ci_band_frame(
       & (band['lower_bound'] <= band['upper_bound'])
   )
   return band[valid]
+
+
+def _date_label(value: Any) -> str:
+  """'Apr 3, 2020', the date in a hover tooltip."""
+  day = pd.Timestamp(value)
+  return f'{day:%b} {day.day}, {day.year}'
+
+
+def _ci_tips(lower: Any, upper: Any, digits: int) -> dict[str, str]:
+  """CI lower/upper tooltip rows ('∞' for an unbounded side), if any CI."""
+  if pd.isna(lower) or pd.isna(upper):
+    return {}
+  return {
+      'CI lower': report_text.format_number(float(lower), digits),
+      'CI upper': report_text.format_number(float(upper), digits),
+  }
+
+
+def _hover_guide(
+    dates: Sequence[Any], tips: Sequence[Mapping[str, str]]
+) -> alt.Chart:
+  """Nearest-date guide lines with one tooltip per date, as in v3.
+
+  Hovering anywhere snaps to the nearest date (a day, or a week for weekly
+  data), shows a grey guide line and the date's tooltip. Dates can carry
+  different rows (for example the CI only from Test start on): each distinct
+  set of rows gets its own object in a Vega expression, which keeps the rows
+  in order (the chart JSON sorts data keys, so the objects cannot live in the
+  data).
+
+  Args:
+    dates: Date of each guide line.
+    tips: Tooltip rows of each date, in display order.
+
+  Returns:
+    The guide layer.
+  """
+  hover = alt.selection_point(
+      fields=['date'], nearest=True, on='pointerover', clear='pointerout',
+      empty=False,
+  )
+  titles: list[str] = []
+  kinds: list[tuple[str, ...]] = []
+  for tip in tips:
+    titles.extend(t for t in tip if t not in titles)
+    if tuple(tip) not in kinds:
+      kinds.append(tuple(tip))
+  field = {title: f'tip_{i}' for i, title in enumerate(titles)}
+  rows = pd.DataFrame({
+      'date': list(dates),
+      'tip_kind': [kinds.index(tuple(tip)) for tip in tips],
+      **{field[t]: [tip.get(t) for tip in tips] for t in titles},
+  })
+
+  def tooltip_object(kind: tuple[str, ...]) -> str:
+    pairs = (
+        f'{json.dumps(t, ensure_ascii=False)}: datum[{json.dumps(field[t])}]'
+        for t in kind
+    )
+    return '{' + ', '.join(pairs) + '}'
+
+  expr = tooltip_object(kinds[-1])
+  for i in range(len(kinds) - 2, -1, -1):
+    expr = f'datum.tip_kind === {i} ? {tooltip_object(kinds[i])} : {expr}'
+  return (
+      alt.Chart(rows)
+      .transform_calculate(tooltip=expr)
+      .mark_rule(color=charts.GREY_700)
+      .encode(
+          x=charts.DATE_X,
+          opacity=alt.condition(hover, alt.value(0.5), alt.value(0.0)),
+          tooltip=alt.Tooltip('tooltip:N'),
+      )
+      .add_params(hover)
+  )
+
+
+def _spend_hover_guide(
+    frame: pd.DataFrame, groups: Sequence[str], is_weekly: bool
+) -> alt.Chart:
+  """Nearest-date guide on the spend chart: each group's spend and index."""
+  cadence = 'weekly' if is_weekly else 'daily'
+  wide = frame.pivot_table(
+      index='date', columns='group', values=['spend', 'index'], aggfunc='sum'
+  )
+  tips = []
+  for day in wide.index:
+    tip = {'Date': _date_label(day)}
+    for group in groups:
+      if ('spend', group) not in wide.columns:
+        continue
+      spend = wide.at[day, ('spend', group)]
+      index = wide.at[day, ('index', group)]
+      if pd.isna(spend) or pd.isna(index):
+        continue
+      tip[f'{group} {cadence} spend'] = (
+          f'{report_text.format_number(float(spend), 0)} (index {index:.0f})'
+      )
+    tips.append(tip)
+  return _hover_guide(list(wide.index), tips)
 
 
 def _ci_band_chart(band_data: pd.DataFrame, *, color: str) -> alt.Chart:
@@ -344,11 +446,26 @@ def observed_counterfactual_chart(
       )
   )
   x_start = pd.Timestamp(frame['date'].min())
+  # As in v3: hovering anywhere snaps to the nearest date (day or week), shows
+  # a guide line and one tooltip with both series, plus the CI from Test start
+  # on.
+  guide = _hover_guide(frame['date'], [
+      {
+          'Date': _date_label(row.date),
+          'Observed': report_text.format_number(float(row.observed), 0),
+          'Counterfactual': report_text.format_number(
+              float(row.counterfactual), 0
+          ),
+          **_ci_tips(row.lower_bound, row.upper_bound, 0),
+      }
+      for row in frame.itertuples()
+  ])
   return (
       alt.layer(
           *_phase_layers(window),
           band,
           lines,
+          guide,
           *_milestone_layers(window, x_start),
       )
       .resolve_scale(color='independent')
@@ -407,12 +524,22 @@ def pointwise_chart(
       pd.DataFrame({'y': [0.0]}), charts.GREY_700, [4, 3], y='y:Q'
   )
   x_start = pd.Timestamp(frame['date'].min())
+  # As on the counterfactual chart: the gap and, after Test start, its CI.
+  guide = _hover_guide(frame['date'], [
+      {
+          'Date': _date_label(row.date),
+          y_title: report_text.format_number(float(row.difference), 1),
+          **_ci_tips(row.lower_bound, row.upper_bound, 1),
+      }
+      for row in frame.itertuples()
+  ])
   return (
       alt.layer(
           *_phase_layers(window),
           band,
           zero,
           line,
+          guide,
           *_milestone_layers(window, x_start),
       )
       .resolve_scale(color='independent')
@@ -544,7 +671,11 @@ def spend_pacing_chart(
     )
   # Draw spend lines above the planned rule so a go-dark level at 0 stays clear.
   x_start = pd.Timestamp(frame['date'].min())
-  layers.extend([line, *_milestone_layers(window, x_start)])
+  layers.extend([
+      line,
+      _spend_hover_guide(frame, color_domain, window.is_weekly),
+      *_milestone_layers(window, x_start),
+  ])
   return (
       alt.layer(*layers)
       .resolve_scale(color='independent')

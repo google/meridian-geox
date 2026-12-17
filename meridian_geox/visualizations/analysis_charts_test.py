@@ -18,6 +18,7 @@ import dataclasses
 import datetime
 import json
 import math
+import re
 import statistics
 from typing import Any, cast
 
@@ -85,8 +86,17 @@ def _phase_spans(spec: dict[str, Any]) -> list[tuple[str, int]]:
   ]
 
 
+def _milestone_rule(spec: dict[str, Any]) -> dict[str, Any]:
+  # The hover guide is also a rule with x; it alone encodes opacity.
+  (rule,) = [
+      layer for layer in _layers(spec, 'rule', has_encoding='x')
+      if 'opacity' not in layer['encoding']
+  ]
+  return rule
+
+
 def _milestone_labels(spec: dict[str, Any]) -> list[str]:
-  rule_layer = _find_layer(spec, 'rule', has_encoding='x')
+  rule_layer = _milestone_rule(spec)
   return [row['label'] for row in _data_values(spec, rule_layer)]
 
 
@@ -130,7 +140,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         _phase_spans(spec), [('Test', 30), ('Cooldown', 7)]
     )
     self.assertEqual(
-        _data_values(spec, _find_layer(spec, 'rule', has_encoding='x')),
+        _data_values(spec, _milestone_rule(spec)),
         [
             {'date': '2020-03-31T00:00:00', 'label': 'Test start'},
             {'date': '2020-04-30T00:00:00', 'label': 'Cooldown'},
@@ -163,6 +173,98 @@ class AnalysisChartsTest(parameterized.TestCase):
         {'domain': expected_domain, 'range': [[5, 3], [1, 0]]},
     )
     self.assertEqual(spec['resolve']['scale']['color'], 'independent')
+
+  def _hover_tips(self, spec):
+    """Tooltip rows per date of a chart with the v3 hover guide."""
+    (param,) = spec['params']
+    self.assertEqual(
+        param['select'],
+        {
+            'type': 'point',
+            'fields': ['date'],
+            'nearest': True,
+            'on': 'pointerover',
+            'clear': 'pointerout',
+        },
+    )
+    (guide,) = [
+        layer for layer in spec['layer']
+        if layer.get('name') in param['views']
+    ]
+    self.assertEqual(guide['mark']['type'], 'rule')
+    opacity = guide['encoding']['opacity']
+    self.assertEqual(opacity['condition']['param'], param['name'])
+    self.assertFalse(opacity['condition']['empty'])
+    self.assertEqual(opacity['condition']['value'], 0.5)
+    self.assertEqual(opacity['value'], 0.0)
+    # One ordered tooltip object per kind of date, built in a Vega expression.
+    self.assertEqual(guide['encoding']['tooltip']['field'], 'tooltip')
+    (calc,) = guide['transform']
+    self.assertEqual(calc['as'], 'tooltip')
+    kinds = [
+        re.findall(r'"([^"]+)": datum\["([^"]+)"\]', obj)
+        for obj in re.findall(r'\{[^{}]*\}', calc['calculate'])
+    ]
+    return [
+        {title: row[field] for title, field in kinds[row['tip_kind']]}
+        for row in _data_values(spec, guide)
+    ]
+
+  def test_observed_counterfactual_hover_shows_both_series(self):
+    spec = _require_spec(
+        analysis_charts.observed_counterfactual_chart(self.metrics, self.window)
+    )
+    tips = self._hover_tips(spec)
+    # One tooltip per day: 90 pretest days, then 37 test/cooldown days with CIs.
+    self.assertLen(tips, 90 + 37)
+    self.assertEqual(list(tips[0]), ['Date', 'Observed', 'Counterfactual'])
+    self.assertEqual(
+        list(tips[90]),
+        ['Date', 'Observed', 'Counterfactual', 'CI lower', 'CI upper'],
+    )
+    cf = self.metrics.counterfactual_conversions
+    first = cf[cf['lower_bound'].notna()].iloc[0]
+    self.assertEqual(
+        tips[90],
+        {
+            'Date': f'{first.name:%b} {first.name.day}, {first.name.year}',
+            'Observed': report_text.format_number(first['observed'], 0),
+            'Counterfactual': report_text.format_number(
+                first['counterfactual'], 0
+            ),
+            'CI lower': report_text.format_number(first['lower_bound'], 0),
+            'CI upper': report_text.format_number(first['upper_bound'], 0),
+        },
+    )
+
+  def test_pointwise_hover_shows_gap_and_ci(self):
+    spec = _require_spec(
+        analysis_charts.pointwise_chart(self.metrics, self.window)
+    )
+    tips = self._hover_tips(spec)
+    self.assertEqual(list(tips[0]), ['Date', 'Observed − counterfactual'])
+    self.assertEqual(
+        list(tips[-1]),
+        ['Date', 'Observed − counterfactual', 'CI lower', 'CI upper'],
+    )
+    self.assertEqual(sum('CI lower' in tip for tip in tips), 37)
+
+  def test_spend_pacing_hover_shows_both_groups(self):
+    spend = report_data.spend_by_group(self.result, self.data, 'cell_1')
+    spec = _require_spec(
+        analysis_charts.spend_pacing_chart(spend, self.window, 'Treatment')
+    )
+    last_tip = self._hover_tips(spec)[-1]
+    self.assertEqual(
+        list(last_tip),
+        ['Date', 'Treatment daily spend', 'Control daily spend'],
+    )
+    last = spend[spend['date'] == spend['date'].max()].set_index('group')
+    self.assertEqual(
+        last_tip['Treatment daily spend'],
+        f"{report_text.format_number(last.loc['Treatment', 'spend'], 0)}"
+        f" (index {last.loc['Treatment', 'index']:.0f})",
+    )
 
   def test_observed_counterfactual_without_cooldown_and_value_mode(self):
     no_cd = report_test_utils.make_analysis_result(
