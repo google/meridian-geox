@@ -760,7 +760,7 @@ def _geo_list(geos: Sequence[str], names: Mapping[str, str]) -> str:
 
 
 def _date_list(dates: Sequence[datetime.date]) -> str:
-  """ISO `dates`, e.g. '2024-01-01, 2024-01-08, and 3 more'.
+  """Short `dates`, e.g. 'Jan 1, 2024, Jan 8, 2024, and 3 more'.
 
   Matches `_geo_list`, so long exclusions (such as a multi-week outage) stay
   short in the banners; the copyable constraints keep every date.
@@ -771,7 +771,10 @@ def _date_list(dates: Sequence[datetime.date]) -> str:
   Returns:
     The list, or '' if `dates` is empty.
   """
-  shown = [f'{date:%Y-%m-%d}' for date in dates[:_MAX_FINDING_NAMES]]
+  shown = [
+      report_text.short_date(date, include_year=True)
+      for date in dates[:_MAX_FINDING_NAMES]
+  ]
   if len(dates) > len(shown):
     shown.append(f'and {len(dates) - len(shown)} more')
   return ', '.join(shown)
@@ -959,7 +962,7 @@ def _flagged_rows(
   for date in quality.flagged_dates:
     values = (
         report_text.DATE_ROW_TYPE,
-        report_text.date_list([date]),
+        report_text.short_date(date, include_year=True),
         report_text.flagged_date_finding(is_weekly),
         kept if date_kept else excluded,
     )

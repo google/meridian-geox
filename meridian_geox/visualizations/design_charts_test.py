@@ -298,6 +298,119 @@ class DesignChartsTest(absltest.TestCase):
       )
       self.assertLen(oob_spec['layer'], 7)
 
+    # Steep low-MDE curves move the zone label to an unobstructed right slot.
+    steep_curve = report_data.SensitivityCurve(
+        mde=0.013,
+        target_power=0.8,
+        target_mde=0.08,
+        meets_mde=True,
+        x_max=0.108,
+        points=(
+            (0.0, 0.05),
+            (0.013, 0.8),
+            (0.02, 0.96),
+            (0.08, 1.0),
+            (0.108, 1.0),
+        ),
+    )
+    steep_spec = _finite_spec(
+        design_charts.sensitivity_curve_chart(steep_curve)
+    )
+    self.assertEqual(steep_spec['layer'][1]['mark']['align'], 'right')
+    steep_row = steep_spec['datasets'][
+        steep_spec['layer'][1]['data']['name']
+    ][0]
+    self.assertEqual((steep_row['zone_x'], steep_row['zone_y']), (0.08, 0.8))
+
+    steep_no_goal = _finite_spec(
+        design_charts.sensitivity_curve_chart(
+            dataclasses.replace(steep_curve, target_mde=None, meets_mde=None)
+        )
+    )
+    self.assertEqual(steep_no_goal['layer'][1]['mark']['align'], 'right')
+    steep_no_goal_row = steep_no_goal['datasets'][
+        steep_no_goal['layer'][1]['data']['name']
+    ][0]
+    self.assertEqual(
+        (steep_no_goal_row['zone_x'], steep_no_goal_row['zone_y']), (0.108, 0.8)
+    )
+
+    # A goal just right of the rising curve still leaves the right slot clear.
+    near_goal = _finite_spec(
+        design_charts.sensitivity_curve_chart(
+            dataclasses.replace(steep_curve, target_mde=0.04)
+        )
+    )
+    self.assertEqual(near_goal['layer'][1]['mark']['align'], 'right')
+    near_goal_row = near_goal['datasets'][
+        near_goal['layer'][1]['data']['name']
+    ][0]
+    self.assertEqual(
+        (near_goal_row['zone_x'], near_goal_row['zone_y']), (0.108, 0.8)
+    )
+
+    # When target_power >= 0.9, clearance still checks midpoint inside the band.
+    high_power = _finite_spec(
+        design_charts.sensitivity_curve_chart(
+            dataclasses.replace(steep_curve, target_power=0.92)
+        )
+    )
+    self.assertEqual(high_power['layer'][1]['mark']['align'], 'right')
+
+    def zone_label(curve):
+      spec = _finite_spec(design_charts.sensitivity_curve_chart(curve))
+      layers = [
+          layer
+          for layer in spec['layer']
+          if layer['encoding'].get('x', {}).get('field') == 'zone_x'
+      ]
+      if not layers:
+        return None
+      (layer,) = layers
+      row = spec['datasets'][layer['data']['name']][0]
+      return row['label'], row['zone_x'], row['zone_y'], layer['mark']['align']
+
+    # A slot that fits the full label gets it.
+    self.assertEqual(
+        zone_label(steep_curve),
+        ('High-confidence zone (≥ 80% chance)', 0.08, 0.8, 'right'),
+    )
+    # A band too thin for a label above the rule leaves only the top-left
+    # slot, which fits the short label.
+    self.assertEqual(
+        zone_label(
+            dataclasses.replace(
+                steep_curve, target_power=0.95, target_mde=None, meets_mde=None
+            )
+        ),
+        ('≥ 95%', 0.0, 1.0, 'left'),
+    )
+    # With no slot wide enough for the short label either, the band stays
+    # unlabelled.
+    self.assertIsNone(
+        zone_label(
+            report_data.SensitivityCurve(
+                mde=0.001,
+                target_power=0.95,
+                target_mde=None,
+                meets_mde=None,
+                x_max=0.108,
+                points=((0.0, 0.05), (0.001, 0.99), (0.108, 1.0)),
+            )
+        )
+    )
+    # No slot fits the full label in a crowded chart, so it falls back to the
+    # short label instead of colliding with the curve.
+    crowded = report_data.SensitivityCurve(
+        mde=0.01,
+        target_power=0.8,
+        target_mde=0.03,
+        meets_mde=True,
+        x_max=0.05,
+        points=((0.0, 0.05), (0.01, 0.8), (0.015, 0.9), (0.05, 1.0)),
+    )
+    self.assertEqual(zone_label(crowded), ('≥ 80%', 0.0, 1.0, 'left'))
+
     # Labels near the right edge flip alignment inward to prevent clipping.
     edge_curve = report_data.SensitivityCurve(
         mde=0.08,
@@ -586,13 +699,27 @@ class DataQualityChartsTest(parameterized.TestCase):
     self.assertEqual(zeros['transform'], [{'filter': 'datum.conversions <= 0'}])
     self.assertEqual(zeros['mark']['fontSize'], 10)
     self.assertEqual(zeros['encoding']['tooltip'], cells['encoding']['tooltip'])
+    self.assertEqual(
+        cells['encoding']['color']['legend'],
+        {'format': '~s', 'labelOverlap': 'greedy', 'labelSeparation': 6},
+    )
     rows = _rows(gaps, 'geo_name')
     self.assertCountEqual({row['geo_name'] for row in rows}, order)
-    gap_label = f'{report_test_utils.GAP_WEEK_START:%Y-%m-%d}'
+    gap_label = report_text.short_date(
+        report_test_utils.GAP_WEEK_START.date(), include_year=True
+    )
+    gap_axis_label = report_text.short_date(
+        report_test_utils.GAP_WEEK_START.date(), include_year=False
+    )
+    self.assertEqual(cells['encoding']['x']['sort'][0], gap_axis_label)
+    self.assertEqual(cells['encoding']['x']['axis'], {'labelAngle': -45})
+    self.assertEqual(
+        cells['encoding']['tooltip'][1]['field'], 'week_tooltip'
+    )
     gap_week = next(
         row
         for row in rows
-        if row['geo_name'] == 'Gap city' and row['week'] == gap_label
+        if row['geo_name'] == 'Gap city' and row['week_tooltip'] == gap_label
     )
     self.assertEqual(gap_week['conversions'], 0.0)
 
@@ -617,6 +744,21 @@ class DataQualityChartsTest(parameterized.TestCase):
     )
     marked_rows = [row for row in _rows(unusual, 'marked') if row['marked']]
     self.assertNotEmpty(marked_rows)
+
+    cross_year = self.anomalies.copy()
+    cross_dates = [
+        pd.Timestamp('2019-12-30') + pd.Timedelta(weeks=i)
+        for i in range(len(cross_year['week'].unique()))
+    ]
+    week_map = dict(zip(sorted(cross_year['week'].unique()), cross_dates))
+    cross_year['week'] = cross_year['week'].map(week_map)
+    cross_spec = _finite_spec(
+        design_charts.tracking_gaps_heatmap(cross_year, geos, names)
+    )
+    self.assertEqual(
+        cross_spec['layer'][0]['encoding']['x']['sort'][:2],
+        ['Dec 30, 2019', 'Jan 6, 2020'],
+    )
     self.assertEqual({row['z'] for row in marked_rows}, {0.0})
 
   @parameterized.named_parameters(
@@ -701,6 +843,9 @@ class TradeoffChartTest(parameterized.TestCase):
         bubbles['x']['scale'], {'domain': [7_600.0, 12_400.0], 'nice': False}
     )
     self.assertEqual(bubbles['x']['axis']['labelExpr'], '"$" + datum.label')
+    self.assertTrue(bubbles['x']['axis']['labelOverlap'])
+    self.assertEqual(bubbles['x']['axis']['labelSeparation'], 8)
+    self.assertEqual(bubbles['x']['axis']['tickCount'], 5)
     self.assertIs(bubbles['y']['scale']['nice'], False)
     self.assertIs(bubbles['y']['scale']['zero'], False)
     self.assertEqual(
@@ -763,7 +908,7 @@ class TradeoffChartTest(parameterized.TestCase):
     self.assertEqual(
         [row['label_mde'] for row in rows],
         [
-            '★ Option 1 · 30%  Option 2 · 25%',
+            '★ Option 1 · 30%, Option 2 · 25%',
             '',
             'Option 3 · 20%',
             'Option 4 · 30%',
@@ -772,10 +917,149 @@ class TradeoffChartTest(parameterized.TestCase):
     self.assertEqual(
         [row['label_cpic'] for row in rows],
         [
-            '★ Option 1 · 30%  Option 2 · 25%  Option 4 · 30%',
+            '★ Option 1 · 30%, Option 2 · 25%, Option 4 · 30%',
             '',
             'Option 3 · 20%',
             '',
+        ],
+    )
+
+  def test_near_coincident_bubbles_share_a_label(self):
+    # Identical candidates can differ by float noise; bubbles that nearly
+    # cover each other still share one label.
+    spec = _tradeoff_spec([
+        _candidate(1, 10_000.0, 0.020),
+        _candidate(2, 10_000.0003, 0.0200001),
+        _candidate(3, 12_000.0, 0.030),
+    ])
+    self.assertEqual(
+        [row['label_mde'] for row in _rows(spec, 'label_mde')],
+        ['★ Option 1 · 30%, Option 2 · 30%', '', 'Option 3 · 30%'],
+    )
+
+  def test_bubble_labels_stay_inside_the_plot_and_off_other_bubbles(self):
+    spec = _tradeoff_spec([
+        _candidate(1, 10_000.0, 0.030),
+        _candidate(2, 11_000.0, 0.020),
+        _candidate(3, 11_190.0, 0.0213),
+        _candidate(4, 12_000.0, 0.025),
+    ])
+    # Option 1 sits in the top left corner, so its label flips below and
+    # starts at its bubble. Option 2 sits on the bottom border under Option
+    # 3's bubble, so its label stays above but ends at its bubble, clear of
+    # Option 3. Option 4's label ends at its bubble by the right border.
+    self.assertEqual(
+        [
+            (row['label_mde'], row['below_mde'], row['align_mde'])
+            for row in _rows(spec, 'label_mde')
+        ],
+        [
+            ('★ Option 1 · 30%', True, 'left'),
+            ('Option 2 · 30%', False, 'right'),
+            ('Option 3 · 30%', False, 'center'),
+            ('Option 4 · 30%', False, 'right'),
+        ],
+    )
+
+  def test_bubble_label_may_rise_a_little_above_the_plot(self):
+    # Option 1's label would end 3px above the plot. That fits the 6px
+    # headroom, so it stays above rather than crossing Option 2's bubble.
+    spec = _tradeoff_spec([
+        _candidate(1, 11_000.0, 0.0296953),
+        _candidate(2, 11_000.0, 0.0281722),
+        _candidate(3, 10_000.0, 0.030),
+        _candidate(4, 12_000.0, 0.020),
+    ])
+    row = _rows(spec, 'label_mde')[0]
+    self.assertEqual(
+        (row['label_mde'], row['below_mde'], row['align_mde']),
+        ('★ Option 1 · 30%', False, 'center'),
+    )
+
+  def test_bubble_labels_avoid_placed_labels(self):
+    spec = _tradeoff_spec([
+        _candidate(1, 10_000.0, 0.025),
+        _candidate(2, 10_500.0, 0.025),
+        _candidate(3, 12_000.0, 0.030),
+        _candidate(4, 11_000.0, 0.020),
+    ])
+    # Option 2's label would sit on Option 1's, so it goes below its bubble.
+    self.assertEqual(
+        [
+            (row['label_mde'], row['below_mde'], row['align_mde'])
+            for row in _rows(spec, 'label_mde')
+        ][:2],
+        [
+            ('★ Option 1 · 30%', False, 'left'),
+            ('Option 2 · 30%', True, 'center'),
+        ],
+    )
+
+  def test_vertically_stacked_distinct_bubbles_keep_their_own_labels(self):
+    spec = _tradeoff_spec([
+        _candidate(1, 10_200.0, 0.0212),
+        _candidate(2, 10_900.0, 0.0220),
+        _candidate(3, 10_900.0, 0.0221, share=0.03),
+    ])
+    rows = _rows(spec, 'label_mde')
+    # The lower of the two stacked bubbles is labelled below itself, and labels
+    # near the plot borders align inward.
+    self.assertEqual(
+        [
+            (row['label_mde'], row['below_mde'], row['align_mde'])
+            for row in rows
+        ],
+        [
+            ('★ Option 1 · 30%', False, 'left'),
+            ('Option 2 · 30%', True, 'right'),
+            ('Option 3 · 3%', False, 'right'),
+        ],
+    )
+    # Each label clears its own bubble's radius (√(size / π)) by 4px.
+    plot = _plot(spec)
+    _, (y0, y1) = _domains(
+        _layer(plot, 'circle')['encoding']['y']['scale']['domain']['expr']
+    )
+    px_per_mde = 260 / (y1 - y0)
+    self.assertSequenceAlmostEqual(
+        [(row['label_y_mde'] - row['mde']) * px_per_mde for row in rows],
+        [
+            math.sqrt(640 / math.pi) + 4,
+            -(math.sqrt(640 / math.pi) + 4),
+            math.sqrt(100 / math.pi) + 4,
+        ],
+        places=6,
+    )
+    self.assertEqual(
+        [
+            (
+                layer['transform'][-1]['filter'],
+                layer['mark']['align'],
+                layer['mark']['baseline'],
+                layer['encoding']['y'],
+            )
+            for layer in plot['layer']
+            if layer['encoding'].get('text', {}).get('field') == 'label'
+        ],
+        [
+            (
+                "datum.align == 'left' && !datum.below",
+                'left',
+                'bottom',
+                {'field': 'label_y', 'type': 'quantitative'},
+            ),
+            (
+                "datum.align == 'right' && !datum.below",
+                'right',
+                'bottom',
+                {'field': 'label_y', 'type': 'quantitative'},
+            ),
+            (
+                "datum.align == 'right' && datum.below",
+                'right',
+                'top',
+                {'field': 'label_y', 'type': 'quantitative'},
+            ),
         ],
     )
 
@@ -808,6 +1092,18 @@ class TradeoffChartTest(parameterized.TestCase):
                 'calculate': f'{pick}datum.label_cpic : datum.label_mde',
                 'as': 'label',
             },
+            {
+                'calculate': f'{pick}datum.below_cpic : datum.below_mde',
+                'as': 'below',
+            },
+            {
+                'calculate': f'{pick}datum.label_y_cpic : datum.label_y_mde',
+                'as': 'label_y',
+            },
+            {
+                'calculate': f'{pick}datum.align_cpic : datum.align_mde',
+                'as': 'align',
+            },
             {'filter': 'isValid(datum.y) && isFinite(+datum.y)'},
             {'calculate': f'{_SELECTED} ? 1 : 0', 'as': 'on_top'},
         ],
@@ -832,6 +1128,33 @@ class TradeoffChartTest(parameterized.TestCase):
         list(report_text.TRADEOFF_AXIS_TITLES),
     )
 
+  def test_ideal_zone_label_corner_boxes_match_the_zone(self):
+    # A bubble low in the left strip leaves the top-left corner free.
+    spec = _tradeoff_spec(
+        [_candidate(1, 10_000.0, 0.020), _candidate(2, 12_000.0, 0.030)],
+        selected_design_id='cand1',
+        target_mde=0.04,
+    )
+    zone_label = _layer(_plot(spec), 'text')['mark']
+    self.assertEqual(
+        (zone_label['align'], zone_label['baseline']), ('left', 'top')
+    )
+    # Bubbles on the top-left and bottom-right corners of the iCPA zone, whose
+    # bottom is the goal and not the axis, leave the bottom-left corner.
+    spec = _tradeoff_spec(
+        [
+            _candidate(1, 10_000.0, 0.020, max_cpic=2.0),
+            _candidate(2, 12_000.0, 0.030, max_cpic=1.25),
+            _candidate(3, 11_000.0, 0.025, max_cpic=1.0),
+        ],
+        selected_design_id='cand1',
+        target_cpic=1.2,
+    )
+    zone_label = _layer(_plot(spec), 'text')['mark']
+    self.assertEqual(
+        (zone_label['align'], zone_label['baseline']), ('left', 'bottom')
+    )
+
   def test_ideal_zones_follow_the_view(self):
     mde_zone, cpic_zone = _rows(self.spec, 'y_end')
     for zone in (mde_zone, cpic_zone):
@@ -847,9 +1170,37 @@ class TradeoffChartTest(parameterized.TestCase):
     )
     zone_label = _layer(self.plot, 'text')
     self.assertEqual(zone_label['mark']['text'], report_text.IDEAL_ZONE_LABEL)
-    self.assertEqual(
-        zone_label['transform'][-1], {'calculate': 'datum.y_end', 'as': 'y'}
+    self.assertEqual(zone_label['encoding']['x']['field'], 'label_x')
+    self.assertEqual(zone_label['encoding']['y']['field'], 'label_y')
+
+  def test_ideal_zone_label_avoids_top_left_bubble(self):
+    spec = _tradeoff_spec(
+        [
+            _candidate(1, 152_700.0, 0.0440),
+            _candidate(2, 151_700.0, 0.0448),
+            _candidate(3, 158_800.0, 0.0448),
+        ],
+        selected_design_id='cand1',
+        target_mde=0.08,
     )
+    zone_label = _layer(_plot(spec), 'text')
+    self.assertEqual(zone_label['mark']['align'], 'right')
+    self.assertEqual(zone_label['mark']['baseline'], 'bottom')
+
+  def test_ideal_zone_label_falls_back_to_top_left_when_all_corners_busy(self):
+    spec = _tradeoff_spec(
+        [
+            _candidate(1, 10_000.0, 0.020),
+            _candidate(2, 10_000.0, 0.025),
+            _candidate(3, 15_000.0, 0.020),
+            _candidate(4, 15_000.0, 0.025),
+        ],
+        selected_design_id='cand1',
+        target_mde=0.04,
+    )
+    zone_label = _layer(_plot(spec), 'text')
+    self.assertEqual(zone_label['mark']['align'], 'left')
+    self.assertEqual(zone_label['mark']['baseline'], 'top')
 
   @parameterized.named_parameters(
       ('without_a_goal', None),
@@ -1486,11 +1837,120 @@ class PretestChartsTest(parameterized.TestCase):
         if layer['mark']['type'] == 'text'
         and layer['mark']['baseline'] == 'bottom'
     }
-    # Each candidate's first cell sits on row 0, so 'Treatment 1' doesn't
-    # move a row down because a single-cell 'Treatment' exists.
+    # The lone single-cell label wraps onto two lines and shifts up one row so
+    # line 2 clears its curve; paired cells keep single-line labels.
     self.assertEqual(
         {cell: mark['dy'] for cell, mark in rising.items()},
-        {'"Treatment"': -6, '"Treatment 1"': -6, '"Treatment 2"': -20},
+        {'"Treatment"': -20, '"Treatment 1"': -6, '"Treatment 2"': -20},
+    )
+
+  def test_aa_drift_opposite_sign_cells_both_use_row_zero(self):
+    drifts = self._aa_drifts(2, 10.0)
+    cand = next(iter(drifts))
+    cells = drifts[cand]
+    flipped_t1 = dataclasses.replace(
+        cells[0],
+        frame=cells[0].frame.assign(drift=-cells[0].frame['drift']),
+    )
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            {cand: [flipped_t1, cells[1]]},
+            selected_design_id=cand,
+            multi_cell=True,
+        )
+    )
+    dys = [
+        layer['mark']['dy']
+        for layer in spec['layer']
+        if layer['mark']['type'] == 'text'
+    ]
+    self.assertEqual(dys, [-20, 6, -20, 6])
+    self.assertEqual(
+        [
+            r['display_label']
+            for r in _rows(spec, 'display_label')
+            if r['label']
+        ],
+        ['Treatment 1:\n-300 (-67% of MDE)', 'Treatment 2:\n+300 (61% of MDE)'],
+    )
+
+  def test_aa_drift_spaced_same_side_cells_stay_single_line(self):
+    drifts = self._aa_drifts(2, 10.0)
+    cand = next(iter(drifts))
+    cells = drifts[cand]
+    # Both end positive with separation > 0.15 * span so both use row 0, yet
+    # neither wraps onto two lines because two cells share the positive side.
+    spaced_t2 = dataclasses.replace(
+        cells[1],
+        frame=cells[1].frame.assign(drift=cells[1].frame['drift'] * 1.5),
+    )
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            {cand: [cells[0], spaced_t2]},
+            selected_design_id=cand,
+            multi_cell=True,
+        )
+    )
+    self.assertEqual(
+        [
+            (r['display_label'], r['label_wrapped'])
+            for r in _rows(spec, 'display_label')
+            if r['label']
+        ],
+        [
+            ('Treatment 1: +300 (67% of MDE)', False),
+            ('Treatment 2: +450 (91% of MDE)', False),
+        ],
+    )
+
+  def test_aa_drift_lower_close_end_takes_the_inner_row(self):
+    drifts = self._aa_drifts(2, 10.0)
+    cand = next(iter(drifts))
+    cells = drifts[cand]
+    # Treatment 1 ends above Treatment 2, within 0.15 * span, so Treatment 2
+    # takes row 0 and Treatment 1 stacks above it.
+    higher_t1 = dataclasses.replace(
+        cells[0],
+        frame=cells[0].frame.assign(drift=cells[0].frame['drift'] * 1.1),
+    )
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            {cand: [higher_t1, cells[1]]},
+            selected_design_id=cand,
+            multi_cell=True,
+        )
+    )
+    self.assertEqual(
+        [
+            (r['cell'], r['label_row'])
+            for r in _rows(spec, 'display_label')
+            if r['label']
+        ],
+        [('Treatment 1', 1), ('Treatment 2', 0)],
+    )
+
+  def test_aa_drift_rows_skip_cells_without_drift(self):
+    drifts = self._aa_drifts(2, 10.0)
+    cand = next(iter(drifts))
+    cells = drifts[cand]
+    empty_t1 = dataclasses.replace(
+        cells[0], frame=cells[0].frame.assign(drift=math.nan)
+    )
+    spaced_t3 = dataclasses.replace(
+        cells[1],
+        cell='Treatment 3',
+        frame=cells[1].frame.assign(drift=cells[1].frame['drift'] * 1.5),
+    )
+    chart = design_charts.aa_drift_chart(
+        {cand: [empty_t1, cells[1], spaced_t3]},
+        selected_design_id=cand,
+        multi_cell=True,
+    )
+    # NaN drift can't make the span NaN, so the spaced ends share row 0.
+    rows = _rows(json.loads(charts.to_json(chart)), 'display_label')
+    self.assertEqual(
+        [(r['cell'], r['label_row']) for r in rows if r['label']][1:],
+        [('Treatment 2', 0), ('Treatment 3', 0)],
     )
 
   def test_aa_drift_chart_without_an_mde(self):
@@ -1800,8 +2260,43 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertLen(dot['encoding']['tooltip'], 2)
     self.assertEqual(calcs['sim_cpic_value'], {'sim_cpic'})
 
-    # Bell labels flip to right-aligned past 85% of the x-axis.
-    flip_at = -14_000.0 + 0.85 * (35_000.0 - -14_000.0)
+    # Bell y-scale adds headroom above the peak; x-labels keep away from each
+    # other and flip inward near the panel edges.
+    self.assertEqual(
+        bell['layer'][0]['encoding']['y']['scale'], {'domain': [0, 0.52]}
+    )
+    self.assertEqual(
+        icpa['layer'][0]['encoding']['x']['axis'],
+        {'format': ',.2f', 'labelBound': True, 'labelFlush': True},
+    )
+    self.assertEqual(icpa['layer'][3]['encoding']['y']['field'], 'label_y')
+    self.assertEqual(
+        calcs['label_y'], {'datum.plan_power > 0.75 ? 0.06 : 0.95'}
+    )
+    self.assertIn('cumulativeNormal', next(iter(calcs['plan_power'])))
+    # The flip points follow the x domain as the expected bell widens it.
+    self.assertEqual(
+        (calcs['x_lo'], calcs['x_hi']),
+        (
+            {'min(-14000.0, datum.mu - 3.6 * datum.se_abs)'},
+            {'max(35000.0, datum.mu + 3.6 * datum.se_abs)'},
+        ),
+    )
+    self.assertEqual(
+        (calcs['left_flip'], calcs['right_flip']),
+        (
+            {'datum.x_lo + 0.15 * (datum.x_hi - datum.x_lo)'},
+            {'datum.x_hi - 0.15 * (datum.x_hi - datum.x_lo)'},
+        ),
+    )
+    crit_left = (
+        'datum.crit_x > datum.right_flip || (datum.crit_x >= datum.left_flip'
+        ' && datum.crit_x <= datum.mu)'
+    )
+    mu_left = (
+        'datum.mu > datum.right_flip || (datum.mu >= datum.left_flip'
+        ' && datum.mu < datum.crit_x)'
+    )
     labels = [
         (
             layer['transform'][-1]['filter'],
@@ -1815,10 +2310,10 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertEqual(
         labels,
         [
-            (f'datum.crit_x <= {flip_at!r}', 'left', 4, 'crit_x_label'),
-            (f'datum.crit_x > {flip_at!r}', 'right', -4, 'crit_x_label'),
-            (f'datum.mu <= {flip_at!r}', 'left', 4, 'mu_label'),
-            (f'datum.mu > {flip_at!r}', 'right', -4, 'mu_label'),
+            (f'!({crit_left})', 'left', 4, 'crit_x_label'),
+            (crit_left, 'right', -4, 'crit_x_label'),
+            (f'!({mu_left})', 'left', 4, 'mu_label'),
+            (mu_left, 'right', -4, 'mu_label'),
         ],
     )
     self.assertIn(

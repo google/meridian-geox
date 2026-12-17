@@ -38,6 +38,10 @@ _CELL_HEIGHT = 30
 _MAX_MONTHS_PER_ROW = 3
 _SENSITIVITY_WIDTH = 440
 _SENSITIVITY_HEIGHT = 230
+# Pixels the high-confidence label needs above the target power rule (its 5px
+# offset plus 11px text), and per character of its 11px bold text.
+_ZONE_LABEL_HEIGHT = 16
+_ZONE_CHAR_WIDTH = 5.6
 _HIGH_CONFIDENCE_FILL = '#E6F4EA'
 
 # Geos flagged by the data quality checks.
@@ -87,10 +91,24 @@ _BUBBLE_SIZES = (40, 640)
 _BUBBLE_SIZE = 200
 # Share of each axis range added below and above the bubbles.
 _DOMAIN_PADDING = 0.1
-# Bubbles closer than these shares of the plot width and height would overlap
-# their labels, so they share one.
-_LABEL_REACH_X = 0.25
-_LABEL_REACH_Y = 0.07
+# Pixels between a bubble's edge (and stroke) and its label, and the size of
+# the label's 11px text: height and width per character.
+_BUBBLE_LABEL_GAP = 4
+_BUBBLE_LABEL_HEIGHT = 13
+# Pixels a bubble label may rise above the plot, into the free space under
+# the view toggle; the y axis title sits higher, 8px above the plot.
+_BUBBLE_LABEL_HEADROOM = 6.0
+_BUBBLE_LABEL_CHAR_WIDTH = 5.6
+# (Below, alignment) spots a bubble label tries in order: centered above or
+# below its bubble, then starting or ending at it to stay inside the plot.
+_BUBBLE_LABEL_SPOTS = (
+    (False, 'center'),
+    (True, 'center'),
+    (False, 'left'),
+    (False, 'right'),
+    (True, 'left'),
+    (True, 'right'),
+)
 # Part of the blues scheme for R² from the minimum to 1; its lightest end is
 # barely visible on white.
 _R2_SCHEME_EXTENT = (0.3, 1.0)
@@ -136,9 +154,10 @@ _SIM_PILL_GAP = 8.0
 _SIM_VCONCAT_SPACING = 14
 _SIM_BELL_Z_STEPS = 121
 _SIM_BELL_Z_LIMIT = 3.6
+_SIM_BELL_Y_MAX = 0.52
 _SIM_ICPA_GRID_STEPS = 57
-# Bell-panel labels past this share of the x-axis flip to right-aligned.
-_SIM_LABEL_FLIP_SHARE = 0.85
+# Bell-panel labels within this edge share flip inward toward the center.
+_SIM_LABEL_EDGE_SHARE = 0.15
 # Relative tolerance of the iCPA comparisons, not of the chance bands.
 _SIM_REL_TOL = 1e-9
 # Power of the MDE and of the planning point, not the High band cutoff.
@@ -486,8 +505,8 @@ def geo_labels(
 
 def _heatmap_frame(
     anomalies: pd.DataFrame, geos: Sequence[str], names: Mapping[str, str]
-) -> tuple[pd.DataFrame, list[str]]:
-  """Rows of `geos` with display labels, and the labels in `geos` order.
+) -> tuple[pd.DataFrame, list[str], list[str]]:
+  """Rows of `geos` with display labels, row order, and chronological weeks.
 
   Args:
     anomalies: Geo-week frame from `report_data.geo_week_anomalies`.
@@ -495,21 +514,40 @@ def _heatmap_frame(
     names: Display name per location.
 
   Returns:
-    The rows with `geo_name` and ISO `week` columns, and the row order.
+    The rows with `geo_name`, `week`, and `week_tooltip` columns, the row
+    order, and the chronological week label order.
   """
   labels = geo_labels(geos, names)
   frame = anomalies[anomalies['location'].isin(labels)].copy()
   frame['geo_name'] = frame['location'].map(labels)
-  frame['week'] = pd.to_datetime(frame['week']).dt.strftime('%Y-%m-%d')
-  return frame, list(labels.values())
+  dates = pd.to_datetime(frame['week'])
+  crosses_year = dates.dt.year.nunique() > 1
+  ordered_dates = sorted({ts.date() for ts in dates})
+  week_order = [
+      report_text.short_date(d, include_year=crosses_year)
+      for d in ordered_dates
+  ]
+  frame['week'] = [
+      report_text.short_date(ts.date(), include_year=crosses_year)
+      for ts in dates
+  ]
+  frame['week_tooltip'] = [
+      report_text.short_date(ts.date(), include_year=True) for ts in dates
+  ]
+  return frame, list(labels.values()), week_order
 
 
 def _heatmap_encodings(
-    order: Sequence[str],
+    order: Sequence[str], week_order: Sequence[str]
 ) -> tuple[alt.X, alt.Y, alt.Tooltip, alt.Tooltip]:
   """Week and geo axes and tooltips shared by the geo-week heatmaps."""
   return (
-      alt.X('week:O', title='Pretest week', axis=alt.Axis(labelAngle=-45)),
+      alt.X(
+          'week:O',
+          title='Pretest week',
+          sort=list(week_order),
+          axis=alt.Axis(labelAngle=-45),
+      ),
       alt.Y(
           'geo_name:N',
           title=None,
@@ -517,7 +555,7 @@ def _heatmap_encodings(
           axis=alt.Axis(labelLimit=170),
       ),
       alt.Tooltip('geo_name:N', title='Geo'),
-      alt.Tooltip('week:O', title='Week of'),
+      alt.Tooltip('week_tooltip:N', title='Week of'),
   )
 
 
@@ -534,8 +572,8 @@ def tracking_gaps_heatmap(
   Returns:
     The heatmap.
   """
-  frame, order = _heatmap_frame(anomalies, geos, names)
-  x, y, geo_tooltip, week_tooltip = _heatmap_encodings(order)
+  frame, order, week_order = _heatmap_frame(anomalies, geos, names)
+  x, y, geo_tooltip, week_tooltip = _heatmap_encodings(order, week_order)
   tooltips = [
       geo_tooltip,
       week_tooltip,
@@ -564,7 +602,9 @@ def tracking_gaps_heatmap(
                   'conversions:Q',
                   title='Weekly conversions',
                   scale=color_scale,
-                  legend=alt.Legend(format='~s'),
+                  legend=alt.Legend(
+                      format='~s', labelOverlap='greedy', labelSeparation=6
+                  ),
               ),
           ),
           tooltip=tooltips,
@@ -597,8 +637,8 @@ def unusual_weeks_heatmap(
   Returns:
     The heatmap.
   """
-  frame, order = _heatmap_frame(anomalies, geos, names)
-  x, y, geo_tooltip, week_tooltip = _heatmap_encodings(order)
+  frame, order, week_order = _heatmap_frame(anomalies, geos, names)
+  x, y, geo_tooltip, week_tooltip = _heatmap_encodings(order, week_order)
   return (
       alt.Chart(frame)
       .mark_rect(stroke='white', strokeWidth=1)
@@ -676,48 +716,155 @@ def _ideal_zone(
   return (low, high) if low < high else None
 
 
+# A (left, top, right, bottom) box in plot pixels.
+_Box = tuple[float, float, float, float]
+
+
+@dataclasses.dataclass(frozen=True)
+class _BubbleLabels:
+  """Label of each tradeoff bubble and where it sits.
+
+  Attributes:
+    texts: Label shown at each bubble; '' where a better-ranked bubble that
+      nearly covers it shows it.
+    below: Whether each label sits below its bubble rather than above.
+    ys: Y of each label's edge nearest its bubble, in axis units.
+    aligns: Text alignment of each label: 'left', 'center' or 'right'.
+  """
+
+  texts: list[str]
+  below: list[bool]
+  ys: list[float]
+  aligns: list[str]
+
+
+def _bubble_radii(shares: Sequence[float | None]) -> list[float]:
+  """Pixel radius of each bubble, from the size scale of `tradeoff_chart`."""
+  finite = [s for s in shares if s is not None and math.isfinite(s)]
+  most = max(finite, default=0.0)
+  low, high = _BUBBLE_SIZES
+  sizes = [
+      low + (high - low) * share / most
+      if most > 0 and share is not None and math.isfinite(share)
+      else _BUBBLE_SIZE
+      for share in shares
+  ]
+  # Circle mark sizes are areas in square pixels.
+  return [math.sqrt(size / math.pi) for size in sizes]
+
+
+def _overlap(a: _Box, b: _Box) -> float:
+  """Overlapping area of two pixel boxes."""
+  width = min(a[2], b[2]) - max(a[0], b[0])
+  height = min(a[3], b[3]) - max(a[1], b[1])
+  return max(0.0, width) * max(0.0, height)
+
+
 def _bubble_labels(
     points: Sequence[tuple[float, float]],
     labels: Sequence[str],
+    radii: Sequence[float],
     *,
     x_domain: tuple[float, float],
     y_domain: tuple[float, float],
-) -> list[str]:
-  """Bubble labels, one per group of bubbles too close to label apart.
+    avoid: Sequence[_Box] = (),
+) -> _BubbleLabels:
+  """Places one label per bubble point, clear of bubbles and other labels.
 
-  A bubble joins the group of the first earlier bubble within reach. That
-  bubble, the best-ranked of the group, shows the labels of the whole group
-  and the others show none.
+  Bubbles whose centres are closer than half the smaller radius share one
+  label, in rank order, on the best-ranked of them. Points take their labels
+  in rank order. Each label tries the spots of `_BUBBLE_LABEL_SPOTS` in order
+  and takes the first one inside the plot (or its `_BUBBLE_LABEL_HEADROOM`)
+  that overlaps no bubble and no label already placed. If no
+  spot is free, it takes the one with the least overlap. Every spot clears
+  its own bubble by `_BUBBLE_LABEL_GAP` pixels.
 
   Args:
     points: (x, y) of each bubble, best-ranked first.
     labels: Label of each bubble.
+    radii: Pixel radius of each bubble.
     x_domain: Lowest and highest x on the axis.
     y_domain: Lowest and highest y on the axis.
+    avoid: Other pixel boxes the labels must keep clear of.
 
   Returns:
-    The label shown at each bubble.
+    The label, side, y and alignment of each bubble.
   """
-  scaled = [
+  n = len(points)
+  placed = _BubbleLabels([''] * n, [False] * n, [math.nan] * n, ['center'] * n)
+  x0, x1 = x_domain
+  y0, y1 = y_domain
+  pixels = [
       (
-          (x - x_domain[0]) / (x_domain[1] - x_domain[0]),
-          (y - y_domain[0]) / (y_domain[1] - y_domain[0]),
+          (x - x0) / (x1 - x0) * _TRADEOFF_WIDTH,
+          (y1 - y) / (y1 - y0) * _TRADEOFF_HEIGHT,
       )
       for x, y in points
   ]
-  groups: dict[int, list[str]] = {}
-  for i, (x, y) in enumerate(scaled):
-    anchor = next(
+  shown = [i for i, (x, y) in enumerate(points) if math.isfinite(x + y)]
+  plot = (
+      0.0,
+      -_BUBBLE_LABEL_HEADROOM,
+      float(_TRADEOFF_WIDTH),
+      float(_TRADEOFF_HEIGHT),
+  )
+  taken = [
+      *avoid,
+      *(
+          (
+              pixels[i][0] - radii[i],
+              pixels[i][1] - radii[i],
+              pixels[i][0] + radii[i],
+              pixels[i][1] + radii[i],
+          )
+          for i in shown
+      ),
+  ]
+  # Bubbles that nearly cover each other, such as identical candidates with
+  # float noise, share one label.
+  spots: list[list[int]] = []
+  for i in shown:
+    spot = next(
         (
-            j
-            for j in groups
-            if abs(x - scaled[j][0]) < _LABEL_REACH_X
-            and abs(y - scaled[j][1]) < _LABEL_REACH_Y
+            s
+            for s in spots
+            if math.dist(pixels[s[0]], pixels[i])
+            < min(radii[s[0]], radii[i]) / 2
         ),
-        i,
+        None,
     )
-    groups.setdefault(anchor, []).append(labels[i])
-  return ['  '.join(groups.get(i, ())) for i in range(len(labels))]
+    if spot is None:
+      spots.append([i])
+    else:
+      spot.append(i)
+  for members in spots:
+    i = members[0]
+    text = ', '.join(labels[idx] for idx in members)
+    px, py = pixels[i]
+    clear = radii[i] + _BUBBLE_LABEL_GAP
+    width = len(text) * _BUBBLE_LABEL_CHAR_WIDTH
+    best = None
+    for below, align in _BUBBLE_LABEL_SPOTS:
+      top = py + clear if below else py - clear - _BUBBLE_LABEL_HEIGHT
+      left = {'left': px, 'right': px - width}.get(align, px - width / 2)
+      box = (left, top, left + width, top + _BUBBLE_LABEL_HEIGHT)
+      # Area outside the plot, plus area over bubbles and placed labels,
+      # rounded so float noise never counts as overlap.
+      cost = width * _BUBBLE_LABEL_HEIGHT - _overlap(box, plot)
+      cost = round(cost + sum(_overlap(box, other) for other in taken), 6)
+      if best is None or cost < best[0]:
+        best = (cost, below, align, box)
+      if cost <= 0:
+        break
+    assert best is not None
+    _, below, align, box = best
+    taken.append(box)
+    placed.texts[i] = text
+    placed.below[i] = below
+    placed.aligns[i] = align
+    edge = box[1] if below else box[3]
+    placed.ys[i] = y1 - edge / _TRADEOFF_HEIGHT * (y1 - y0)
+  return placed
 
 
 def _by_view(values: Sequence[str]) -> str:
@@ -885,46 +1032,135 @@ def _tradeoff_views(
   return views
 
 
+def _zone_label_corner(
+    view: _TradeoffView,
+    zone: tuple[float, float],
+    frame: pd.DataFrame,
+    x_domain: tuple[float, float],
+) -> tuple[float, float, str, str, int, int, _Box]:
+  """Picks a corner of `zone` clear of bubbles; bubble labels then avoid it.
+
+  Args:
+    view: The tradeoff view the zone shades.
+    zone: Lowest and highest y of the zone.
+    frame: Tradeoff rows with `spend` and the view's y column.
+    x_domain: Lowest and highest x on the axis.
+
+  Returns:
+    The label's x, y, alignment, baseline, dx and dy, and its approximate
+    (left, top, right, bottom) pixel box.
+  """
+  x0, x1 = x_domain
+  y0, y1 = view.domain
+  z0, z1 = zone
+  x_span = x1 - x0 or 1.0
+  y_span = y1 - y0 or 1.0
+  # Approximate normalized bounding boxes of the bubbles.
+  occupied: list[tuple[float, float, float, float]] = []
+  for bx, by in zip(frame['spend'], frame[view.key], strict=True):
+    if not (math.isfinite(bx) and math.isfinite(by)):
+      continue
+    nx = (bx - x0) / x_span
+    ny = (by - y0) / y_span
+    occupied.append((nx - 0.045, nx + 0.045, ny - 0.06, ny + 0.06))
+
+  z0_n = (z0 - y0) / y_span
+  z1_n = (z1 - y0) / y_span
+  label_w = 0.18
+  label_h = 0.08
+  corners = (
+      (
+          x0, z1, 'left', 'top', 4, 4,
+          (0.01, 0.01 + label_w, z1_n - label_h, z1_n),
+      ),
+      (
+          x1, z0, 'right', 'bottom', -4, -4,
+          (0.99 - label_w, 0.99, z0_n, z0_n + label_h),
+      ),
+      (
+          x0, z0, 'left', 'bottom', 4, -4,
+          (0.01, 0.01 + label_w, z0_n, z0_n + label_h),
+      ),
+      (
+          x1, z1, 'right', 'top', -4, 4,
+          (0.99 - label_w, 0.99, z1_n - label_h, z1_n),
+      ),
+  )
+  chosen = corners[0]
+  for corner in corners:
+    ax0, ax1, ay0, ay1 = corner[-1]
+    if not any(
+        ax0 < ox1 and ax1 > ox0 and ay0 < oy1 and ay1 > oy0
+        for ox0, ox1, oy0, oy1 in occupied
+    ):
+      chosen = corner
+      break
+  lx, ly, align, baseline, dx, dy, (ax0, ax1, ay0, ay1) = chosen
+  box = (
+      ax0 * _TRADEOFF_WIDTH,
+      (1 - ay1) * _TRADEOFF_HEIGHT,
+      ax1 * _TRADEOFF_WIDTH,
+      (1 - ay0) * _TRADEOFF_HEIGHT,
+  )
+  return lx, ly, align, baseline, dx, dy, box
+
+
 def _ideal_zone_layers(
     views: Sequence[_TradeoffView],
     *,
+    frame: pd.DataFrame,
     x_domain: tuple[float, float],
     x: alt.X,
     y: alt.Y,
     selection: alt.Parameter,
 ) -> list[alt.Chart]:
-  """Shaded ideal zone of the shown view, labelled in its top left corner."""
-  zones = pd.DataFrame([
-      {
-          'view': view.key,
-          'spend': x_domain[0],
-          'spend_end': x_domain[1],
-          'y': view.zone[0],
-          'y_end': view.zone[1],
-      }
-      for view in views
-      if view.zone is not None
-  ])
+  """Shaded ideal zone of the shown view, placed in an unobstructed corner."""
+  zone_rows = []
+  label_groups: dict[tuple[str, str, int, int], list[dict[str, object]]] = {}
+  for view in views:
+    if view.zone is None:
+      continue
+    lx, ly, align, baseline, dx, dy, _ = _zone_label_corner(
+        view, view.zone, frame, x_domain
+    )
+    zone_rows.append({
+        'view': view.key,
+        'spend': x_domain[0],
+        'spend_end': x_domain[1],
+        'y': view.zone[0],
+        'y_end': view.zone[1],
+    })
+    label_groups.setdefault((align, baseline, dx, dy), []).append({
+        'view': view.key,
+        'label_x': lx,
+        'label_y': ly,
+    })
+  zones = pd.DataFrame(zone_rows)
   if zones.empty:
     return []
   rows = _for_view(alt.Chart(zones), views, selection)
-  return [
+  layers: list[alt.Chart] = [
       rows.mark_rect(color=charts.LIGHT_GREEN, opacity=0.6).encode(
           x=x, x2='spend_end', y=y, y2='y_end'
-      ),
-      rows.transform_calculate(y='datum.y_end')
-      .mark_text(
-          align='left',
-          baseline='top',
-          dx=4,
-          dy=4,
-          color=charts.GREEN,
-          fontSize=11,
-          fontWeight=600,
-          text=report_text.IDEAL_ZONE_LABEL,
       )
-      .encode(x=x, y=y),
   ]
+  for (align, baseline, dx, dy), group_list in label_groups.items():
+    group_rows = _for_view(
+        alt.Chart(pd.DataFrame(group_list)), views, selection
+    )
+    layers.append(
+        group_rows.mark_text(
+            align=align,
+            baseline=baseline,
+            dx=dx,
+            dy=dy,
+            color=charts.GREEN,
+            fontSize=11,
+            fontWeight=600,
+            text=report_text.IDEAL_ZONE_LABEL,
+        ).encode(x='label_x:Q', y='label_y:Q')
+    )
+  return layers
 
 
 def _plotted(
@@ -1042,20 +1278,35 @@ def tradeoff_chart(
       report_text.bubble_label(m.summary.rank, m.treatment_share)
       for m in shown
   ]
+  radii = _bubble_radii([m.treatment_share for m in shown])
   for view in views:
-    frame[f'label_{view.key}'] = _bubble_labels(
+    placed = _bubble_labels(
         list(zip(frame['spend'], frame[view.key])),
         bubble_labels,
+        radii,
         x_domain=x_domain,
         y_domain=view.domain,
+        avoid=(
+            []
+            if view.zone is None
+            else [_zone_label_corner(view, view.zone, frame, x_domain)[-1]]
+        ),
     )
+    frame[f'label_{view.key}'] = placed.texts
+    frame[f'below_{view.key}'] = placed.below
+    frame[f'label_y_{view.key}'] = placed.ys
+    frame[f'align_{view.key}'] = placed.aligns
 
   x = alt.X(
       'spend:Q',
       title=spend_label,
       scale=alt.Scale(domain=list(x_domain), nice=False),
       axis=alt.Axis(
-          format='~s', labelExpr=f'{json.dumps(currency_symbol)} + datum.label'
+          format='~s',
+          labelExpr=f'{json.dumps(currency_symbol)} + datum.label',
+          labelOverlap=True,
+          labelSeparation=8,
+          tickCount=5,
       ),
   )
   y = alt.Y(
@@ -1102,6 +1353,9 @@ def tradeoff_chart(
       .transform_calculate(
           y=_by_view([f'datum.{v.key}' for v in views]),
           label=_by_view([f'datum.label_{v.key}' for v in views]),
+          below=_by_view([f'datum.below_{v.key}' for v in views]),
+          label_y=_by_view([f'datum.label_y_{v.key}' for v in views]),
+          align=_by_view([f'datum.align_{v.key}' for v in views]),
       )
       .transform_filter('isValid(datum.y) && isFinite(+datum.y)')
   )
@@ -1149,19 +1403,42 @@ def tradeoff_chart(
           ],
       )
   )
-  # Above the largest bubble.
-  labels = candidates.mark_text(
-      dy=-18, fontSize=11, fontWeight=500, cursor='pointer'
-  ).encode(
-      x=x,
-      y=y,
-      text='label:N',
-      color=alt.condition(
-          _SELECTED_DESIGN,
-          alt.value(charts.GREY_900),
-          alt.value(charts.GREY_700),
-      ),
-  )
+  # Each label sits on its own bubble's row, so its highlight and click follow
+  # that bubble. Text alignment is a mark property, so each alignment and side
+  # in use gets a layer.
+  label_kinds: set[tuple[str, bool]] = set()
+  for view in views:
+    for text, align, below in zip(
+        frame[f'label_{view.key}'],
+        frame[f'align_{view.key}'],
+        frame[f'below_{view.key}'],
+        strict=True,
+    ):
+      if text:
+        label_kinds.add((align, bool(below)))
+  labels = [
+      candidates.transform_filter(
+          f"datum.align == '{align}' && {'' if below else '!'}datum.below"
+      )
+      .mark_text(
+          align=align,
+          baseline='top' if below else 'bottom',
+          fontSize=11,
+          fontWeight=500,
+          cursor='pointer',
+      )
+      .encode(
+          x=x,
+          y='label_y:Q',
+          text='label:N',
+          color=alt.condition(
+              _SELECTED_DESIGN,
+              alt.value(charts.GREY_900),
+              alt.value(charts.GREY_700),
+          ),
+      )
+      for align, below in sorted(label_kinds)
+  ]
   # The y axis title changes with the view, so it is a text mark above the
   # axis, matching the base theme's 12px axis title size.
   axis_title = (
@@ -1188,10 +1465,15 @@ def tradeoff_chart(
   plot = (
       alt.layer(
           *_ideal_zone_layers(
-              views, x_domain=x_domain, x=x, y=y, selection=selection
+              views,
+              frame=frame,
+              x_domain=x_domain,
+              x=x,
+              y=y,
+              selection=selection,
           ),
           bubbles,
-          labels,
+          *labels,
           axis_title,
       )
       .properties(width=_TRADEOFF_WIDTH, height=_TRADEOFF_HEIGHT)
@@ -1238,19 +1520,55 @@ def sensitivity_curve_chart(
   )
   powered_df = curve_df[curve_df['lift'] >= curve.mde]
   power_pct = report_text.format_percent(curve.target_power, digits=0)
-  band_df = pd.DataFrame([{
-      'x0': 0.0,
-      'x1': curve.x_max,
-      'y0': curve.target_power,
-      'y1': 1.0,
-      'label': f'High-confidence zone (≥ {power_pct} chance)',
-  }])
-  power_rule_df = pd.DataFrame([{'power': curve.target_power}])
   goal = (
       curve.target_mde
       if curve.target_mde is not None and 0 < curve.target_mde <= curve.x_max
       else None
   )
+  mid_power = 0.5 * (curve.target_power + 1.0)
+  x_mid = curve.x_max
+  for (x_a, p_a), (x_b, p_b) in zip(curve.points, curve.points[1:]):
+    if p_b >= mid_power:
+      frac = (mid_power - p_a) / (p_b - p_a) if p_b > p_a else 0.0
+      x_mid = x_a + max(0.0, frac) * (x_b - x_a)
+      break
+  # Keep the high-confidence label away from the rising curve and goal line:
+  # each slot is (free width in px, x, y, align, baseline, dx, dy).
+  px_per_lift = _SENSITIVITY_WIDTH / curve.x_max
+  slots = [(x_mid * px_per_lift, 0.0, 1.0, 'left', 'top', 8, 6)]
+  # The right slots sit on the target power rule, so a thin band would push
+  # the label past 100%.
+  if (1.0 - curve.target_power) * _SENSITIVITY_HEIGHT >= _ZONE_LABEL_HEIGHT:
+    right = (curve.target_power, 'right', 'bottom', -8, -5)
+    if goal is not None:
+      slots.append(((goal - x_mid) * px_per_lift, goal, *right))
+    clear_from = x_mid if goal is None else max(x_mid, goal)
+    slots.append(
+        ((curve.x_max - clear_from) * px_per_lift, curve.x_max, *right)
+    )
+  # The full label if a slot fits it, else the short one; with neither, the
+  # band stays unlabelled and the reading guide names it.
+  full_label = f'High-confidence zone (≥ {power_pct} chance)'
+  zone_text, zone_x, zone_y, zone_align, zone_base, zone_dx, zone_dy = (
+      full_label, None, 1.0, 'left', 'top', 8, 6
+  )
+  for text in (full_label, f'≥ {power_pct}'):
+    need = len(text) * _ZONE_CHAR_WIDTH
+    fit = next((s for s in slots if s[0] >= need + abs(s[5])), None)
+    if fit is not None:
+      zone_text = text
+      zone_x, zone_y, zone_align, zone_base, zone_dx, zone_dy = fit[1:]
+      break
+  band_df = pd.DataFrame([{
+      'x0': 0.0,
+      'x1': curve.x_max,
+      'y0': curve.target_power,
+      'y1': 1.0,
+      'zone_x': zone_x if zone_x is not None else 0.0,
+      'zone_y': zone_y,
+      'label': zone_text,
+  }])
+  power_rule_df = pd.DataFrame([{'power': curve.target_power}])
   label_digits = report_text.sensitivity_pair_digits(
       curve.mde, goal, meets_mde=curve.meets_mde
   )
@@ -1277,19 +1595,21 @@ def sensitivity_curve_chart(
           y2='y1:Q',
       )
   )
-  band_label = (
-      alt.Chart(band_df)
-      .mark_text(
-          align='left',
-          baseline='top',
-          color=charts.GREEN,
-          dx=8,
-          dy=6,
-          fontSize=11,
-          fontWeight=600,
-      )
-      .encode(x='x0:Q', y='y1:Q', text='label:N')
-  )
+  layers: list[alt.Chart] = [band_rect]
+  if zone_x is not None:
+    layers.append(
+        alt.Chart(band_df)
+        .mark_text(
+            align=zone_align,
+            baseline=zone_base,
+            color=charts.GREEN,
+            dx=zone_dx,
+            dy=zone_dy,
+            fontSize=11,
+            fontWeight=600,
+        )
+        .encode(x='zone_x:Q', y='zone_y:Q', text='label:N')
+    )
   power_rule = charts.rule(
       power_rule_df, color=charts.GREY_700, dash=(4, 4), y='power:Q'
   )
@@ -1320,13 +1640,7 @@ def sensitivity_curve_chart(
       )
   )
 
-  layers: list[alt.Chart] = [
-      band_rect,
-      band_label,
-      power_rule,
-      powered_area,
-      curve_line,
-  ]
+  layers.extend((power_rule, powered_area, curve_line))
   if goal is not None:
     goal_df = pd.DataFrame([{
         'lift': goal,
@@ -1601,16 +1915,60 @@ def aa_drift_chart(
     ValueError: If no candidate in `drifts` has any cell.
   """
   frames = []
+  cell_colors: dict[str, str] = {}
+  used_label_rows: set[tuple[str, int, bool]] = set()
   for design_id, cells in drifts.items():
-    for cell in cells:
+    # Skips NaN, so a cell without drift data never makes the span NaN.
+    peaks = [
+        float(c.frame[['drift', 'mde_effect']].abs().max().max())
+        for c in cells
+    ]
+    span = max((peak for peak in peaks if math.isfinite(peak)), default=0.0)
+    for index, cell in enumerate(cells):
+      cell_colors.setdefault(cell.cell, charts.treatment_color(index))
+    ends = [float(cell.frame['drift'].iloc[-1]) for cell in cells]
+    placed_ends: dict[bool, list[list[float]]] = {True: [], False: []}
+    cell_rows_for_cand = [0] * len(cells)
+    # Ends nearest zero go first, and each end sits one row past every close
+    # end already placed, so no label stacks into an inner curve's label.
+    # Ends without a value take no row.
+    for _, index in sorted(
+        (abs(end), i) for i, end in enumerate(ends) if math.isfinite(end)
+    ):
+      end_drift = ends[index]
+      side = placed_ends[end_drift >= 0]
+      row = max(
+          (
+              r + 1
+              for r, ends_in_row in enumerate(side)
+              if any(
+                  abs(end_drift - prev) <= 0.15 * span for prev in ends_in_row
+              )
+          ),
+          default=0,
+      )
+      if row == len(side):
+        side.append([])
+      side[row].append(end_drift)
+      cell_rows_for_cand[index] = row
+    for cell, end_drift, row in zip(
+        cells, ends, cell_rows_for_cand, strict=True
+    ):
+      side = placed_ends[end_drift >= 0]
+      wrapped = multi_cell and len(side) == 1 and len(side[0]) == 1
+      used_label_rows.add((cell.cell, row, wrapped))
       label = report_text.drift_label(cell.drift, cell.share_of_mde)
       if multi_cell:
         label = f'{cell.cell}: {label}'
+      display_label = label.replace(': ', ':\n', 1) if wrapped else label
       frames.append(
           cell.frame.assign(
               design_id=design_id,
               cell=cell.cell,
+              label_row=row,
+              label_wrapped=wrapped,
               label=[''] * (len(cell.frame) - 1) + [label],
+              display_label=[''] * (len(cell.frame) - 1) + [display_label],
               drift_text=[
                   report_text.format_number(v, signed=True)
                   for v in cell.frame['drift']
@@ -1643,14 +2001,6 @@ def aa_drift_chart(
   ]
   # Each candidate's first cell is blue, like the assignment map, so cells
   # with similar drifts stay apart.
-  # A cell's index within its own candidate also sets its label row, so
-  # 'Treatment' and 'Treatment 1' share row 0 in mixed comparisons.
-  cell_colors: dict[str, str] = {}
-  cell_rows: dict[str, int] = {}
-  for cells in drifts.values():
-    for index, cell in enumerate(cells):
-      cell_colors.setdefault(cell.cell, charts.treatment_color(index))
-      cell_rows.setdefault(cell.cell, index)
   color: alt.Color | None = None
   if multi_cell:
     color = alt.Color(
@@ -1686,28 +2036,49 @@ def aa_drift_chart(
   zero = charts.rule(
       pd.DataFrame({'zero': [0.0]}), charts.GREY_700, y=_y('zero')
   )
-  # Above the end of a rising line, below the end of a falling one; with
-  # several cells, each cell's label sits one row further out, in its colour.
-  label_cells: list[str | None] = list(cell_colors) if multi_cell else [None]
+  # Above the end of a rising line, below the end of a falling one; stack
+  # cells on the same side only when their end drifts are close enough to touch.
   ends = []
-  for cell_label in label_cells:
-    row = 0 if cell_label is None else cell_rows[cell_label]
+  if multi_cell:
+    label_specs = sorted(
+        used_label_rows, key=lambda item: (item[1], item[0], item[2])
+    )
+    for cell_label, row, wrapped in label_specs:
+      for test, baseline, sign in (('>=', 'bottom', -1), ('<', 'top', 1)):
+        where = (
+            f"datum.label != '' && datum.drift {test} 0"
+            f' && datum.label_row === {row}'
+            f' && datum.label_wrapped === {json.dumps(wrapped)}'
+            f' && datum.cell === {json.dumps(cell_label)}'
+        )
+        # Vega-Lite anchors baseline='bottom' on line 1, so wrapped labels
+        # above zero shift up one row to keep line 2 clear of the curve.
+        dy = sign * (6 + _END_LABEL_ROW * row)
+        if wrapped and test == '>=':
+          dy -= _END_LABEL_ROW
+        ends.append(
+            base.transform_filter(where)
+            .mark_text(
+                align='right',
+                baseline=baseline,
+                dx=-4,
+                dy=dy,
+                lineBreak='\n',
+                color=cell_colors[cell_label],
+            )
+            .encode(y=_y('drift'), text='display_label:N')
+        )
+  else:
     for test, baseline, sign in (('>=', 'bottom', -1), ('<', 'top', 1)):
       where = f"datum.label != '' && datum.drift {test} 0"
-      if cell_label is not None:
-        where += f' && datum.cell === {json.dumps(cell_label)}'
       ends.append(
           base.transform_filter(where)
           .mark_text(
               align='right',
               baseline=baseline,
               dx=-4,
-              dy=sign * (6 + _END_LABEL_ROW * row),
-              color=(
-                  charts.GREY_900
-                  if cell_label is None
-                  else cell_colors[cell_label]
-              ),
+              dy=sign * 6,
+              color=charts.GREY_900,
           )
           .encode(y=_y('drift'), text='label:N')
       )
@@ -2133,26 +2504,37 @@ def _vega_grid(
 
 
 def _flip_labels(
-    base: alt.Chart, field: str, flip_at: float, **mark: object
+    base: alt.Chart,
+    field: str,
+    other: str,
+    *,
+    tie_left: bool = False,
+    **mark: object,
 ) -> list[alt.Chart]:
-  """Left-aligned labels at `field`, right-aligned past `flip_at`.
-
-  Labels near the right edge flip inward so clipping never cuts them off
-  before their rule leaves the panel.
+  """Places `field` away from `other` and flips inward near plot edges.
 
   Args:
-    base: Chart holding `field` and its `{field}_label` text.
+    base: Chart holding `field`, `other`, `{field}_label` text, and the
+      `left_flip` and `right_flip` x values: labels left of `left_flip` stay
+      left-aligned and labels past `right_flip` flip to right-aligned.
     field: Name of the x field the labels sit at.
-    flip_at: X value past which labels are right-aligned.
+    other: Opposing rule x field (`mu` vs. `crit_x`).
+    tie_left: Whether an exact tie with `other` aligns right (goes left).
     **mark: Other text mark properties.
 
   Returns:
     The left- and right-aligned text layers.
   """
+  cmp_op = '<=' if tie_left else '<'
+  go_left = (
+      f'datum.{field} > datum.right_flip ||'
+      f' (datum.{field} >= datum.left_flip && datum.{field} {cmp_op}'
+      f' datum.{other})'
+  )
   layers = []
-  for test, align, dx in (('<=', 'left', 4), ('>', 'right', -4)):
+  for test, align, dx in ((f'!({go_left})', 'left', 4), (go_left, 'right', -4)):
     layers.append(
-        base.transform_filter(f'datum.{field} {test} {flip_at!r}')
+        base.transform_filter(test)
         .mark_text(align=align, dx=dx, clip=True, **mark)
         .encode(x=f'{field}:Q', text=f'{field}_label:N')
     )
@@ -2187,7 +2569,12 @@ def _simulator_bell_panel(
           title=report_text.SIMULATOR_BELL_X_TITLE,
           axis=x_axis,
       ),
-      y=alt.Y('pdf:Q', axis=None, title=None),
+      y=alt.Y(
+          'pdf:Q',
+          axis=None,
+          title=None,
+          scale=alt.Scale(domain=[0, _SIM_BELL_Y_MAX]),
+      ),
   )
   null_line = bell_base.mark_line(
       color=charts.GREY_700, strokeDash=[4, 3], strokeWidth=1.6, clip=True
@@ -2201,12 +2588,18 @@ def _simulator_bell_panel(
       color=charts.DARK_BLUE, strokeWidth=2.4, clip=True
   ).encode(x=alt.X('exp_x:Q', scale=x_scale), y='pdf:Q')
 
+  # The flip points follow the live x domain, which x_scale widens to fit the
+  # expected bell at mu ± _SIM_BELL_Z_LIMIT standard errors.
+  edge = _SIM_LABEL_EDGE_SHARE
   rules_base = cells_base.transform_calculate(
       crit_x='datum.z_crit * datum.se_abs',
       crit_x_label=_vega_signed_int('datum.crit_x'),
       mu_label=_vega_signed_int('datum.mu'),
+      x_lo=f'min({x_min!r}, datum.mu - {_SIM_BELL_Z_LIMIT!r} * datum.se_abs)',
+      x_hi=f'max({x_max!r}, datum.mu + {_SIM_BELL_Z_LIMIT!r} * datum.se_abs)',
+      left_flip=f'datum.x_lo + {edge!r} * (datum.x_hi - datum.x_lo)',
+      right_flip=f'datum.x_hi - {edge!r} * (datum.x_hi - datum.x_lo)',
   )
-  flip_at = x_min + _SIM_LABEL_FLIP_SHARE * (x_max - x_min)
   crit_rule = rules_base.mark_rule(
       color=charts.RED, strokeDash=[5, 4], strokeWidth=1.8, clip=True
   ).encode(x='crit_x:Q')
@@ -2221,11 +2614,22 @@ def _simulator_bell_panel(
       exp_line,
       crit_rule,
       *_flip_labels(
-          rules_base, 'crit_x', flip_at, y=26, color=charts.RED, fontWeight=600
+          rules_base,
+          'crit_x',
+          'mu',
+          tie_left=True,
+          y=26,
+          color=charts.RED,
+          fontWeight=600,
       ),
       mu_rule,
       *_flip_labels(
-          rules_base, 'mu', flip_at, y=10, color=charts.GREEN, fontWeight=600
+          rules_base,
+          'mu',
+          'crit_x',
+          y=10,
+          color=charts.GREEN,
+          fontWeight=600,
       ),
   ).properties(
       width=_SIM_BELL_WIDTH,
@@ -2282,7 +2686,7 @@ def _simulator_icpa_panel(
           x=alt.X(
               'c:Q',
               title=report_text.simulator_cpic_axis_title(currency_symbol),
-              axis=alt.Axis(format=axis_fmt),
+              axis=alt.Axis(format=axis_fmt, labelFlush=True, labelBound=True),
               scale=alt.Scale(nice=False, zero=False),
           ),
           y=charts.percent_y_axis(
@@ -2298,18 +2702,25 @@ def _simulator_icpa_panel(
   rule_80 = charts.rule(ref_df, charts.GREY_700, dash=(4, 4), y='power:Q')
   rule_cpic = charts.rule(ref_df, charts.GREY_700, dash=(2, 3), x='c:Q')
   rule_label = (
-      alt.Chart(ref_df)
+      cells_base.transform_calculate(
+          plan_c=repr(simulator.planning_cpic),
+          plan_power=(
+              'cumulativeNormal('
+              f'(datum.spend / {simulator.planning_cpic!r}) / datum.se_abs'
+              ' - datum.z_crit, 0, 1)'
+          ),
+          label_y='datum.plan_power > 0.75 ? 0.06 : 0.95',
+      )
       .mark_text(
           align='left',
-          baseline='top',
+          baseline='middle',
           dx=4,
-          y=6,
           color=charts.GREY_700,
           text=report_text.simulator_cpic_rule_label(
               cpic_is_user_goal=simulator.cpic_is_user_goal
           ),
       )
-      .encode(x='c:Q')
+      .encode(x='plan_c:Q', y='label_y:Q')
   )
   dot = (
       cells_base.transform_calculate(

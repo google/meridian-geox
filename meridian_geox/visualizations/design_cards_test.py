@@ -1629,16 +1629,21 @@ class DataQualityCardTest(parameterized.TestCase):
         '<card id="quality" data-report-view="full_only">',
         report_text.QUALITY_TITLE,
         report_text.FLAGGED_GEOS_NOTE.format(f'Geo {_FLAGGED}'),
-        report_text.FLAGGED_DATES_NOTE.format(f'{_SPIKE:%Y-%m-%d}'),
+        report_text.FLAGGED_DATES_NOTE.format(
+            report_text.short_date(_SPIKE.date(), include_year=True)
+        ),
         report_text.USER_EXCLUDED_GEOS_NOTE.format(f'Geo {_USER_GEO}'),
         report_text.EXCLUDED_DATES_NOTE.format(
-            f'{_SPIKE:%Y-%m-%d}, {_USER_DATE:%Y-%m-%d}'
+            f'{report_text.short_date(_SPIKE.date(), include_year=True)}, '
+            f'{report_text.short_date(_USER_DATE.date(), include_year=True)}'
         ),
         report_text.usable_geos_takeaway(12, 1, 1, 1),
         report_text.unusual_periods_takeaway(
             [_SPIKE, _USER_DATE], is_weekly=False
         ),
         report_text.FLAGGED_TABLE_TITLE,
+        # The table shows the flagged date like the banner above it.
+        f'<td>{report_text.short_date(_SPIKE.date(), include_year=True)}</td>',
         f'Geo {_FLAGGED} ({_FLAGGED})',
         f'Geo {_EMPTY} ({_EMPTY})',
         report_text.AUTO_EXCLUDED_STATUS,
@@ -1742,7 +1747,8 @@ class DataQualityCardTest(parameterized.TestCase):
     )
 
     shown = ', '.join(
-        f'{date:%Y-%m-%d}' for date in sorted(design.excluded_dates)[:8]
+        report_text.short_date(date, include_year=True)
+        for date in sorted(design.excluded_dates)[:8]
     )
     self.assertIn(
         report_text.EXCLUDED_DATES_NOTE.format(f'{shown}, and 4 more'), page
