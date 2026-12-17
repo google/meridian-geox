@@ -1787,7 +1787,9 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     ):
       self.assertIn(expected, text)
     self.assertRegex(html, r'campaign drive\? (—|\\u2014) Treatment 2')
-    self.assertEqual(html.count('<stats-section'), 4)
+    # One row of five tiles per cell.
+    sections = re.findall(r'<stats-section.*?</stats-section>', html, re.S)
+    self.assertEqual([s.count('<stats ') for s in sections], [5, 5])
     issue_geo = sorted(design.designs['cell_1'].treatment_geos)[0]
     text, html = self._executive(result, report_test_utils.make_analysis_data(
         design, spend_issue_geo=issue_geo

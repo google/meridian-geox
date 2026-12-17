@@ -570,7 +570,19 @@ def _tiles(
     multi: bool,
     window: report_data.AnalysisWindow,
 ) -> list[formatter.StatsSectionSpec]:
-  """Tile rows as in v3: verdict, extra, lift; then iCPD and implied spend."""
+  """Tile rows of a cell: verdict, extra, lift, then iCPD and implied spend.
+
+  Args:
+    r: Readout of the cell.
+    text: Report wording.
+    level: Confidence level of the intervals.
+    multi: Whether the report has several cells, so each tile names its cell.
+    window: Analysis window, for the verdict and extra detail.
+
+  Returns:
+    Two rows (3 + 2) for a single cell, as in v3; one row with several cells,
+    so each cell's tiles read across.
+  """
   cell = _cell_result(r)
   prefix = f'{r.label}: ' if multi else ''
   lift, pct = r.metrics.lift, r.metrics.percent_lift
@@ -632,6 +644,8 @@ def _tiles(
         text.short(abs(r.spend)),
         detail=report_text.IMPLIED_SPEND_DETAIL,
     ))
+  if multi:
+    return [formatter.StatsSectionSpec(tiles)]
   rows = [formatter.StatsSectionSpec(tiles[:3])]
   if tiles[3:]:
     rows.append(formatter.StatsSectionSpec(tiles[3:]))

@@ -393,8 +393,10 @@ card#executive card-blocks > div:first-child .geox-callout-title {
   color: var(--geox-text); font-family: 'Google Sans Display', 'Google Sans', sans-serif;
   font-size: 22px; font-weight: 400; line-height: 30px; margin-bottom: 6px;
 }
-/* Tiles: two rows per cell (3 + 2) on the same three columns. */
+/* Tiles: two rows per cell (3 + 2) on the same three columns; in a multi-cell
+   analysis, one row of up to five per cell. */
 card#executive stats-section { grid-template-columns: repeat(3, minmax(0, 240px)); justify-content: start; }
+card#executive stats-section:has(> stats:nth-child(4)) { grid-template-columns: repeat(5, minmax(0, 240px)); }
 card#executive stats { max-width: 240px; }
 card#executive stats-note { margin-top: 2px; }
 /* Verdict tile (tone + grey detail_tone): bold value, teal 'TOO EARLY'. */
