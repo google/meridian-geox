@@ -134,7 +134,7 @@ class DesignCardsTest(absltest.TestCase):
     self.assertLen(banners, 2)
     self.assertIn('(alpha 0.1, two-sided).', banners[0])
     self.assertIn('It needs about $8.0k of campaign spend', banners[0])
-    self.assertIn('Spending your $12.0k budget goal at an iCPA of', banners[0])
+    self.assertIn('Spending your $12.0k budget goal at a CpIC of', banners[0])
     self.assertNotIn('You selected this option', banners[0])
     self.assertIn(
         'You selected this option in the comparison below', banners[1]
@@ -428,7 +428,7 @@ class DesignCardsTest(absltest.TestCase):
     )
     cpic_banner = cast(formatter.CustomBlockSpec, cpic[0])
     self.assertTrue(cpic_banner.params['warn'])
-    self.assertIn('misses your iCPA goal', cpic_banner.params['narrative'])
+    self.assertIn('misses your CpIC goal', cpic_banner.params['narrative'])
 
   def test_empty_design_set_raises(self):
     empty = report_test_utils.make_design_set(n_candidates=1)
@@ -656,7 +656,7 @@ class DesignCardsTest(absltest.TestCase):
                 'R² 0.92; minimum 0.8',
             ),
             check('pass', 'MDE 1.7% vs. goal 5.0%'),
-            check('pass', 'Meets target iCPA goal (€0.50)'),
+            check('pass', 'Meets target CpIC goal (€0.50)'),
             check('info', 'Excluded by you: Kassel'),
             check('pass', 'No pretest dates excluded'),
         ],
@@ -782,7 +782,7 @@ class DesignCardsTest(absltest.TestCase):
                 'Pretest fit could not be evaluated.',
                 'R² n/a; minimum 0.8',
             ),
-            check('warn', 'Misses target iCPA goal ($99.00)'),
+            check('warn', 'Misses target CpIC goal ($99.00)'),
             check('info', 'Excluded by you: Kassel'),
             check('warn', '1 pretest date flagged by data quality checks'),
         ],
@@ -1912,7 +1912,7 @@ class CandidateComparisonCardTest(parameterized.TestCase):
     _, blocks = _comparison_card(design_set, _default_goals(design_set))
     guide = _specs_by_id(blocks)['tradeoff-chart'].reading_guide
     self.assertIn(
-        'Candidates without a max detectable iCPA are left out', guide
+        'Candidates without a max detectable CpIC are left out', guide
     )
     # Every candidate in the unchanged fixture has an iCPA, so no note.
     self.assertNotIn('left out', self.specs['tradeoff-chart'].reading_guide)
@@ -2051,7 +2051,7 @@ class CandidateComparisonCardTest(parameterized.TestCase):
             'Chance',
             'MDE',
             'Campaign spend',
-            'Max iCPA',
+            'Max CpIC',
             'Share',
             'Fit R²',
             'AA',
@@ -2534,7 +2534,7 @@ class PowerSimulatorBlocksTest(absltest.TestCase):
     # Heading renders above the simulator so `.vega-bindings` (CSS order: -1)
     # sits below the heading and above the scorecard/charts.
     heading_pos = html.index(
-        '<h3>What if the spend or target iCPA changes?</h3>'
+        '<h3>What if the spend or target CpIC changes?</h3>'
     )
     chart_pos = html.index(
         '<chart data-report-view="full_only"'
@@ -2544,9 +2544,9 @@ class PowerSimulatorBlocksTest(absltest.TestCase):
     self.assertLess(heading_pos, chart_pos)
     self.assertLess(chart_pos, tip_pos)
     self.assertIn(heading.title, html)
-    self.assertIn('Setting the target iCPA.', html)
+    self.assertIn('Setting the target CpIC.', html)
     self.assertIn('How to choose it', html)
-    self.assertIn('Glossary: iCPA', html)
+    self.assertIn('Glossary: CpIC', html)
 
     specs = _extract_chart_specs(html)
     self.assertIn('power-simulator', specs)
@@ -2612,7 +2612,7 @@ class PowerSimulatorBlocksTest(absltest.TestCase):
         params['sim_spend']['bind']['name'],
         'Spend paused (% of treatment-geo BAU): ',
     )
-    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target iCPA: ')
+    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target CpIC: ')
 
   def test_skipped_candidate_gets_a_scoped_unavailable_note(self):
     design_set = report_test_utils.make_design_set(n_candidates=2)
@@ -2638,6 +2638,7 @@ class PowerSimulatorBlocksTest(absltest.TestCase):
     # Only the skipped candidate gets the note, shown while it is selected,
     # right under the heading and above the (empty) chart.
     self.assertLen(notes, 1)
+    self.assertIn('target CpICs', notes[0].text)
     heading, chart, _ = _simulator_blocks(blocks)
     note_at = blocks.index(notes[0])
     self.assertEqual(blocks.index(heading) + 1, note_at)

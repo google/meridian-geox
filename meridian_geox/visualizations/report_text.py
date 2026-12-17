@@ -501,17 +501,17 @@ class DesignText:
     value, pct = self.money(cpic, 2), chance_text(chance)
     if budget is not None and has_holdback:
       return (
-          f'Spending your {self.short(budget)} budget goal at an iCPA of'
+          f'Spending your {self.short(budget)} budget goal at a CpIC of'
           f' {value} gives a {pct} chance of a statistically'
           ' significant result.'
       )
     if not has_target_cpic:
       return (
-          f'At the planned spend and an iCPA of {value}, the chance of a'
+          f'At the planned spend and a CpIC of {value}, the chance of a'
           f' statistically significant result is {pct}.'
       )
     return (
-        f'If each incremental conversion costs your target iCPA of {value},'
+        f'If each incremental conversion costs your target CpIC of {value},'
         f' the chance of a statistically significant result is {pct}.'
     )
 
@@ -661,7 +661,7 @@ def _chance_basis(has_budget: bool, has_target_cpic: bool) -> str:
   if has_budget:
     return 'at your budget goal'
   if has_target_cpic:
-    return 'at your target iCPA'
+    return 'at your target CpIC'
   return 'at the planned spend'
 
 
@@ -742,7 +742,7 @@ FIT_VALUE = types.MappingProxyType({
 })
 AA_VALUE = types.MappingProxyType({True: '✓ Passed', False: '✗ Failed'})
 BAU_FORMULA = '= {} BAU spend in treatment geos over {} days × {}'
-MDE_SPEND_FORMULA = '= {} incremental conversions (MDE) × {} iCPA'
+MDE_SPEND_FORMULA = '= {} incremental conversions (MDE) × {} CpIC'
 
 RECOMMENDED_SUBTITLE = (
     'Which design to run, why, and whether it meets your goals.'
@@ -767,14 +767,15 @@ DESIGN_REPORT_TITLE = 'GeoX experiment design'
 CHANCE_TILE_TITLE = 'Feasibility'
 CALENDAR_TITLE = 'When does the test run?'
 _ICPA_ANCHOR_GUIDANCE = (
-    'Anchor the target iCPA (cost per incremental conversion) to evidence:'
-    ' your historical iCPA, prior lift tests (GeoX or Conversion Lift) or a'
-    ' marketing mix model (MMM), not an aspirational goal. A lower iCPA makes'
-    ' the same spend look more powerful on paper only.'
+    'Anchor the target cost per incremental conversion, CpIC (= 1 / iROAS'
+    ' for sales; = iCPA for orders), to evidence: your historical CpIC, prior'
+    ' lift tests (GeoX or Conversion Lift) or a marketing mix model (MMM), not'
+    ' an aspirational goal. A lower CpIC makes the same spend look more'
+    ' powerful on paper only.'
 )
 _DIMINISHING_RETURNS_NOTE = (
     'Extra spend usually converts less efficiently than average spend'
-    ' (diminishing returns), so plan for an iCPA above your historical average.'
+    ' (diminishing returns), so plan for a CpIC above your historical average.'
 )
 CHANCE_HELP = (
     'Chance that the test returns a statistically significant result if your'
@@ -818,7 +819,7 @@ _SPEND_DEFINITIONS = types.MappingProxyType({
         'Holdback: new campaign spend in the treatment geos during the test,'
         ' while ads stay off in control geos. The minimum is the spend that'
         ' buys the minimum detectable effect at your expected cost per'
-        ' incremental conversion (MDE × iCPA).'
+        ' incremental conversion (MDE × CpIC).'
     ),
     api.ExperimentType.GO_DARK: (
         'Go-dark: business-as-usual (BAU) spend you stop in the treatment geos'
@@ -960,7 +961,7 @@ def goals_chip_value(
     parts.append(f'budget ≤ {short_money(target_budget, currency_symbol)}')
   if target_cpic is not None:
     parts.append(
-        f'target iCPA {format_money(target_cpic, currency_symbol, 2)}'
+        f'target CpIC {format_money(target_cpic, currency_symbol, 2)}'
     )
   return ', '.join(parts)
 
@@ -1147,7 +1148,7 @@ def candidate_goals_status(
   checks = (
       ('MDE', meets_mde),
       ('budget', meets_budget),
-      ('iCPA', meets_cpic),
+      ('CpIC', meets_cpic),
   )
   if all(met is None for _, met in checks):
     return ''
@@ -2829,10 +2830,10 @@ TRADEOFF_TITLE = 'Which design detects the smallest lift for the least spend?'
 # Toggle label, option labels and axis titles of the tradeoff chart's two
 # views.
 TRADEOFF_VIEW_PROMPT = 'Show:'
-TRADEOFF_VIEW_LABELS = ('MDE (%)', 'Max detectable iCPA')
+TRADEOFF_VIEW_LABELS = ('MDE (%)', 'Max detectable CpIC')
 TRADEOFF_AXIS_TITLES = (
     '↓ Minimum detectable effect (lower is better)',
-    '↑ Max detectable iCPA (higher is better)',
+    '↑ Max detectable CpIC (higher is better)',
 )
 IDEAL_ZONE_LABEL = 'Ideal zone'
 CANDIDATE_MAP_TITLE = 'Where would the test run?'
@@ -2907,7 +2908,7 @@ def candidate_cells(
   )
 
 
-# Shared wording for the Max iCPA column and the tradeoff chart's iCPA view.
+# Shared wording for the Max CpIC column and the tradeoff chart's CpIC view.
 _MAX_CPIC_DEFINITION = (
     'highest cost per incremental conversion at which the effect is still'
     ' detectable'
@@ -2924,7 +2925,7 @@ def ranked_table_headers(
       *chance,
       'MDE',
       spend_label,
-      'Max iCPA',
+      'Max CpIC',
       'Share',
       'Fit R²',
       'AA',
@@ -2945,7 +2946,7 @@ def ranked_table_guide(
       else ''
   )
   return (
-      f'{chance}MDE: smallest lift the test detects. Max iCPA:'
+      f'{chance}MDE: smallest lift the test detects. Max CpIC:'
       f' {_MAX_CPIC_DEFINITION}. Share: treatment geos\' share of pretest'
       ' conversions. Fit R²: how closely control geos predict treatment geos'
       ' before the test. AA: ✓ when the pretest AA check finds no difference'
@@ -3011,14 +3012,14 @@ def tradeoff_guide(
   )
   if cpic_view and cpic_partial:
     guide += (
-        ' Candidates without a max detectable iCPA are left out of the'
+        ' Candidates without a max detectable CpIC are left out of the'
         f' "{TRADEOFF_VIEW_LABELS[1]}" view.'
     )
   zoned = [
       name
       for name, shown in (
           ('MDE', mde_zone),
-          ('max detectable iCPA', cpic_view and cpic_zone),
+          ('max detectable CpIC', cpic_view and cpic_zone),
       )
       if shown
   ]
@@ -3540,23 +3541,23 @@ def constraints_snippet(
 # Interactive power simulator.
 # --------------------------------------------------------------------------
 
-SIMULATOR_TITLE = 'What if the spend or target iCPA changes?'
+SIMULATOR_TITLE = 'What if the spend or target CpIC changes?'
 _GUARDRAIL_PLAN_PRECISION = 0.05
 SIMULATOR_GUIDE = (
     'Adjust the controls above the scorecard. The noise level is fixed by the'
-    ' geo split; spend and iCPA set the expected lift (spend ÷ iCPA'
+    ' geo split; spend and CpIC set the expected lift (spend ÷ CpIC'
     ' incremental conversions). Left: grey is what noise alone produces, blue'
     ' is the expected lift, and the shaded part right of the red line is the'
     ' chance of a statistically significant lift (for 1-sided and 2-sided'
-    ' tests alike). Right: how that chance falls as the iCPA rises. Worst'
+    ' tests alike). Right: how that chance falls as the CpIC rises. Worst'
     ' case: the lower end of the 90% confidence interval, whichever alpha you'
-    ' pick, and the iCPA it implies. Max detectable iCPA: the highest iCPA'
+    ' pick, and the CpIC it implies. Max detectable CpIC: the highest CpIC'
     ' at which this spend still has an 80% chance; it should be at or above'
-    f' the iCPA you expect. {_ICPA_ANCHOR_GUIDANCE}'
+    ' the CpIC you expect.'
 )
-SIMULATOR_TIP_TITLE = 'Setting the target iCPA.'
+SIMULATOR_TIP_TITLE = 'Setting the target CpIC.'
 SIMULATOR_CHOOSE_LINK_LABEL = 'How to choose it'
-SIMULATOR_GLOSSARY_LINK_LABEL = 'Glossary: iCPA'
+SIMULATOR_GLOSSARY_LINK_LABEL = 'Glossary: CpIC'
 
 SIMULATOR_CELL_PROMPT = 'Cell:'
 SIMULATOR_TEST_CONTROL_LABEL = 'Test: '
@@ -3573,7 +3574,7 @@ SIMULATOR_CAPPED_READOUT = '{value} → {cap} max'
 SIMULATOR_UNAVAILABLE_NOTE = (
     "The simulator can't show this candidate because its MDE could not be"
     ' evaluated for every cell. Select another candidate to try other spends'
-    ' and target iCPAs.'
+    ' and target CpICs.'
 )
 
 SIMULATOR_KPI_TITLES = (
@@ -3581,7 +3582,7 @@ SIMULATOR_KPI_TITLES = (
     'EXPECTED EXTRA CONVERSIONS',
     'WORST CASE (90% CONF.)',
     'SPEND FOR AN 80% CHANCE',
-    'MAX DETECTABLE iCPA',
+    'MAX DETECTABLE CpIC',
 )
 SIMULATOR_KPI_CHANCE_TIERS = (
     'High (≥ 80%)',
@@ -3590,21 +3591,21 @@ SIMULATOR_KPI_CHANCE_TIERS = (
 )
 SIMULATOR_LIFT_PREFIX = 'Lift: '
 SIMULATOR_LIFT_TINY = '<0.01%'
-SIMULATOR_WORST_ICPA_PREFIX = 'iCPA up to '
+SIMULATOR_WORST_ICPA_PREFIX = 'CpIC up to '
 SIMULATOR_WORST_NEGATIVE = 'could be zero or negative'
 SIMULATOR_OF_BAU_SUFFIX = ' of treatment BAU'
 SIMULATOR_MDE_PREFIX = 'MDE '
-SIMULATOR_ICPA_MEETS_TARGET = '≥ target iCPA ✓'
-SIMULATOR_ICPA_BELOW_TARGET = 'below target iCPA ⚠'
+SIMULATOR_ICPA_MEETS_TARGET = '≥ target CpIC ✓'
+SIMULATOR_ICPA_BELOW_TARGET = 'below target CpIC ⚠'
 
 SIMULATOR_BELL_TITLE = 'Would the expected lift stand out from noise?'
 SIMULATOR_BELL_X_TITLE = 'Incremental conversions over the test'
-SIMULATOR_ICPA_TITLE = 'How fast does the chance drop as iCPA rises?'
+SIMULATOR_ICPA_TITLE = 'How fast does the chance drop as CpIC rises?'
 SIMULATOR_ICPA_Y_TITLE = 'Chance of a conclusive result'
-SIMULATOR_TOOLTIP_ICPA = 'iCPA'
+SIMULATOR_TOOLTIP_ICPA = 'CpIC'
 SIMULATOR_TOOLTIP_CHANCE = 'Chance'
 SIMULATOR_TAKEAWAY_LINE1 = (
-    '→ With {spend} of {phrase}{bau_pct} at a {cpic} iCPA:'
+    '→ With {spend} of {phrase}{bau_pct} at a {cpic} CpIC:'
 )
 SIMULATOR_TAKEAWAY_BAU_PCT = ' ({pct}% of BAU)'
 SIMULATOR_TAKEAWAY_LINE1B = (
@@ -3665,15 +3666,15 @@ def simulator_spend_phrase(
 
 
 def simulator_cpic_axis_title(currency_symbol: str = '') -> str:
-  """Returns the iCPA axis title (`'Target iCPA ($)'` or `'Target iCPA'`)."""
+  """Returns the CpIC axis title (`'Target CpIC ($)'` or `'Target CpIC'`)."""
   if currency_symbol:
-    return f'Target iCPA ({currency_symbol})'
-  return 'Target iCPA'
+    return f'Target CpIC ({currency_symbol})'
+  return 'Target CpIC'
 
 
 def simulator_cpic_rule_label(*, cpic_is_user_goal: bool) -> str:
   """Returns the vertical reference-rule label on the iCPA power curve."""
-  return 'Planning iCPA' if cpic_is_user_goal else 'Design iCPA'
+  return 'Planning CpIC' if cpic_is_user_goal else 'Design CpIC'
 
 
 def simulator_alpha_label(alpha: float) -> str:
@@ -3757,25 +3758,25 @@ def simulator_guardrails(
   plan_ref = (
       f'your {plan_money} plan'
       if cpic_is_user_goal
-      else f'the {plan_money} design iCPA'
+      else f'the {plan_money} design CpIC'
   )
   if has_heavy_up:
     aligned = f'ℹ {_DIMINISHING_RETURNS_NOTE}'
   elif cpic_is_user_goal:
-    aligned = f'✓ Target iCPA aligns with your planning iCPA ({plan_money}).'
+    aligned = f'✓ Target CpIC aligns with your planning CpIC ({plan_money}).'
   else:
-    aligned = f'✓ Target iCPA aligns with the design iCPA ({plan_money}).'
+    aligned = f'✓ Target CpIC aligns with the design CpIC ({plan_money}).'
   return SimulatorGuardrails(
       unrealistic_cpic=(
-          f'⚠ Unrealistic iCPA ({{cpic}}, <0.5× {plan_ref}): overstates power'
+          f'⚠ Unrealistic CpIC ({{cpic}}, <0.5× {plan_ref}): overstates power'
           ' unless backed by MMM or prior lift tests.'
       ),
       optimistic_cpic=(
-          f'⚠ Target iCPA ({{cpic}}) is below {plan_ref}: optimistic unless'
+          f'⚠ Target CpIC ({{cpic}}) is below {plan_ref}: optimistic unless'
           ' backed by MMM or prior lift tests.'
       ),
       very_conservative_cpic=(
-          f'⚠ Target iCPA ({{cpic}}, >2× {plan_ref}): very conservative —'
+          f'⚠ Target CpIC ({{cpic}}, >2× {plan_ref}): very conservative —'
           ' requires much more spend for 80% power.'
       ),
       spend_high=(
@@ -3787,7 +3788,7 @@ def simulator_guardrails(
           ' test reaches enough power.'
       ),
       conservative_cpic=(
-          f'ℹ Target iCPA ({{cpic}}) is above {plan_ref} (conservative'
+          f'ℹ Target CpIC ({{cpic}}) is above {plan_ref} (conservative'
           ' assumption).'
       ),
       aligned=aligned,

@@ -17,6 +17,7 @@
 import dataclasses
 import datetime
 import json
+import re
 from typing import Any
 
 from absl.testing import absltest
@@ -87,7 +88,7 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn('<span>Type:</span> Holdback', html)
     self.assertIn('<span>Method:</span> TBR · Stratified sampling', html)
     self.assertIn(
-        '<span>Goals:</span> MDE ≤ 2.5%, budget ≤ $12.0k, target iCPA $1.00',
+        '<span>Goals:</span> MDE ≤ 2.5%, budget ≤ $12.0k, target CpIC $1.00',
         html,
     )
     self.assertIn('Option 1 (Recommended)', html)
@@ -131,7 +132,7 @@ class DesignSummarizerTest(absltest.TestCase):
         '<span>Types:</span> Treatment 1 go dark, Treatment 2 heavy-up', html
     )
     self.assertIn('Incremental spend', html)
-    self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target iCPA €6.50', html)
+    self.assertIn('<span>Goals:</span> MDE ≤ 5.0%, target CpIC €6.50', html)
     # No calendar without a start date, nor map without a map config.
     self.assertCountEqual(
         _extract_chart_specs(html),
@@ -398,6 +399,27 @@ class DesignSummarizerTest(absltest.TestCase):
     self.assertIn('id="executive-visuals"', html_no_map)
     self.assertIn('Map boundaries not configured', html_no_map)
     self.assertIn('exec-sensitivity-1', html_no_map)
+
+  def test_summarize_says_icpa_only_in_the_cpic_definition(self):
+    definition = 'CpIC (= 1 / iROAS for sales; = iCPA for orders)'
+    summarizer = design_summarizer.DesignSummarizer(currency_symbol='$')
+    # Heavy-up adds the diminishing-returns note.
+    for types in (
+        [api.ExperimentType.HOLDBACK],
+        [api.ExperimentType.GO_DARK, api.ExperimentType.HEAVY_UP],
+    ):
+      with self.subTest(types=types):
+        html = summarizer.summarize(
+            report_test_utils.make_design_set(n_candidates=2, types=types),
+            target_mde=0.025,
+            target_budget=12_000.0,
+            target_cpic=1.0,
+        )
+
+        self.assertIn(definition, html)
+        # The inlined stylesheet's comments are not shown.
+        shown = re.sub(r'<style>.*?</style>', '', html, flags=re.DOTALL)
+        self.assertNotIn('iCPA', shown.replace(definition, ''))
 
 
 if __name__ == '__main__':

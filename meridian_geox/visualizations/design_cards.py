@@ -192,7 +192,7 @@ def _candidate_banner(
   goal_checks = (
       ('budget', summary.meets_budget),
       ('MDE', summary.meets_mde),
-      ('iCPA', summary.meets_cpic),
+      ('CpIC', summary.meets_cpic),
   )
   missed = tuple(
       name for name, met in goal_checks if met is not None and not met
@@ -1131,7 +1131,7 @@ def _candidate_checks(
     verb = 'Meets' if summary.meets_cpic else 'Misses'
     add(
         'pass' if summary.meets_cpic else 'warn',
-        f'{verb} target iCPA goal ({cand.text.money(goals.target_cpic, 2)})',
+        f'{verb} target CpIC goal ({cand.text.money(goals.target_cpic, 2)})',
     )
 
   scope_check = report_data.national_budget_scope(summary, design, goals)
@@ -2070,7 +2070,7 @@ def _power_simulator_blocks(
     summaries: Sequence[report_data.CandidateSummary],
     currency_symbol: str,
 ) -> tuple[formatter.Spec, ...]:
-  """Builds the `What if the spend or target iCPA changes?` blocks.
+  """Builds the `What if the spend or target CpIC changes?` blocks.
 
   Args:
     design_set: Output of `run_design`.

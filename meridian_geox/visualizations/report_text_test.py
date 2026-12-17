@@ -822,7 +822,7 @@ class DesignTextTest(parameterized.TestCase):
     self.assertEqual(
         over,
         ('$8.0k', '$2.0k over your $6.0k goal',
-         '= 100 incremental conversions (MDE) × $2.00 iCPA'),
+         '= 100 incremental conversions (MDE) × $2.00 CpIC'),
     )
     self.assertEqual(over.detail, '$2.0k over your $6.0k goal')
     within = tile(changes=holdback, total_spend=8000.0, budget=9000.0,
@@ -876,9 +876,9 @@ class DesignTextTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('budget', 5000.0, True, True, 'Spending your $5.0k budget goal'),
-      ('target', None, True, True, 'costs your target iCPA of $2.00'),
-      ('no_target', None, False, False, 'At the planned spend and an iCPA of'),
-      ('budget_no_holdback', 5000.0, False, True, 'your target iCPA'),
+      ('target', None, True, True, 'costs your target CpIC of $2.00'),
+      ('no_target', None, False, False, 'At the planned spend and a CpIC of'),
+      ('budget_no_holdback', 5000.0, False, True, 'your target CpIC'),
   )
   def test_chance_sentence(self, budget, holdback, has_target, phrase):
     sentence = report_text.DesignText('$').chance_sentence(
@@ -902,7 +902,7 @@ class DesignTextTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('budget', True, True, '60% chance at your budget goal'),
-      ('target', False, True, '60% chance at your target iCPA'),
+      ('target', False, True, '60% chance at your target CpIC'),
       ('planned', False, False, '60% chance at the planned spend'),
   )
   def test_chance_detail(self, has_budget, has_target, expected):
@@ -1097,7 +1097,7 @@ class DesignCardCopyTest(parameterized.TestCase):
             target_cpic=1.0,
             currency_symbol='$',
         ),
-        'MDE ≤ 2.5%, budget ≤ $12.0k, target iCPA $1.00',
+        'MDE ≤ 2.5%, budget ≤ $12.0k, target CpIC $1.00',
     )
     self.assertEqual(
         report_text.goals_chip_value(
@@ -1412,7 +1412,7 @@ class DesignCardCopyTest(parameterized.TestCase):
     )
     self.assertEqual(
         report_text.candidate_goals_status(False, True, False),
-        'Misses MDE & iCPA',
+        'Misses MDE & CpIC',
     )
     desc_full = report_text.candidates_table_description(
         has_chance=True, has_targeting=True
@@ -2458,7 +2458,7 @@ class ComparisonCopyTest(parameterized.TestCase):
               'Chance',
               'MDE',
               'Paused spend',
-              'Max iCPA',
+              'Max CpIC',
               'Share',
               'Fit R²',
               'AA',
@@ -2471,7 +2471,7 @@ class ComparisonCopyTest(parameterized.TestCase):
               'Option',
               'MDE',
               'Paused spend',
-              'Max iCPA',
+              'Max CpIC',
               'Share',
               'Fit R²',
               'AA',
@@ -2499,7 +2499,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           True,
           False,
           True,
-          'Chance: chance of a conclusive result at your target iCPA (',
+          'Chance: chance of a conclusive result at your target CpIC (',
       ),
       (
           'planned_spend',
@@ -2542,7 +2542,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           True,
           (
               'Inspecting Option 1 (Recommended). High chance (96%) of a'
-              ' conclusive result at your target iCPA.'
+              ' conclusive result at your target CpIC.'
           ),
       ),
       (
@@ -2658,7 +2658,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           True,
           True,
           (
-              'Green area: the ideal zone, where the MDE or max detectable iCPA'
+              'Green area: the ideal zone, where the MDE or max detectable CpIC'
               ' meets your goal.'
           ),
       ),
@@ -2675,7 +2675,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           False,
           True,
           (
-              'Green area: the ideal zone, where the max detectable iCPA meets'
+              'Green area: the ideal zone, where the max detectable CpIC meets'
               ' your goal.'
           ),
       ),
@@ -2725,7 +2725,7 @@ class ComparisonCopyTest(parameterized.TestCase):
         cpic_partial=True,
     )
     note = (
-        'Candidates without a max detectable iCPA are left out of the'
+        'Candidates without a max detectable CpIC are left out of the'
         f' "{report_text.TRADEOFF_VIEW_LABELS[1]}" view.'
     )
     self.assertEqual(note in guide, expect_note)
@@ -3349,9 +3349,9 @@ class PowerSimulatorTextTest(parameterized.TestCase):
       )
 
   @parameterized.named_parameters(
-      ('dollar', '$', 'Target iCPA ($)'),
-      ('euro', '€', 'Target iCPA (€)'),
-      ('empty', '', 'Target iCPA'),
+      ('dollar', '$', 'Target CpIC ($)'),
+      ('euro', '€', 'Target CpIC (€)'),
+      ('empty', '', 'Target CpIC'),
   )
   def test_cpic_axis_title(self, currency_symbol: str, expected: str):
     self.assertEqual(
@@ -3361,11 +3361,11 @@ class PowerSimulatorTextTest(parameterized.TestCase):
   def test_cpic_rule_label(self):
     self.assertEqual(
         report_text.simulator_cpic_rule_label(cpic_is_user_goal=True),
-        'Planning iCPA',
+        'Planning CpIC',
     )
     self.assertEqual(
         report_text.simulator_cpic_rule_label(cpic_is_user_goal=False),
-        'Design iCPA',
+        'Design CpIC',
     )
 
   @parameterized.named_parameters(
@@ -3412,14 +3412,20 @@ class PowerSimulatorTextTest(parameterized.TestCase):
     guide = report_text.SIMULATOR_GUIDE
     self.assertIn('90% confidence interval, whichever alpha', guide)
     self.assertIn('statistically significant lift', guide)
+    # The callout under the simulator shows the target guidance.
+    self.assertNotIn('Anchor the target', guide)
 
   def test_icpa_tip_diminishing_returns_toggle(self):
     base = report_text.simulator_icpa_tip(has_heavy_up=False)
     heavy = report_text.simulator_icpa_tip(has_heavy_up=True)
-    self.assertIn('Anchor the target iCPA', base)
+    self.assertIn(
+        'Anchor the target cost per incremental conversion, CpIC (= 1 / iROAS',
+        base,
+    )
     self.assertNotIn('diminishing returns', base)
     self.assertTrue(heavy.startswith(base + ' '))
     self.assertIn('diminishing returns', heavy)
+    self.assertIn('plan for a CpIC above', heavy)
 
   def test_guardrails_user_goal_and_design_default(self):
     user = report_text.simulator_guardrails(
@@ -3430,12 +3436,12 @@ class PowerSimulatorTextTest(parameterized.TestCase):
     )
     self.assertEqual(
         user.unrealistic_cpic,
-        '⚠ Unrealistic iCPA ({cpic}, <0.5× your $1.00 plan): overstates power'
+        '⚠ Unrealistic CpIC ({cpic}, <0.5× your $1.00 plan): overstates power'
         ' unless backed by MMM or prior lift tests.',
     )
     self.assertEqual(
         user.aligned,
-        '✓ Target iCPA aligns with your planning iCPA ($1.00).',
+        '✓ Target CpIC aligns with your planning CpIC ($1.00).',
     )
 
     design_default = report_text.simulator_guardrails(
@@ -3444,14 +3450,14 @@ class PowerSimulatorTextTest(parameterized.TestCase):
         has_heavy_up=False,
         currency_symbol='',
     )
-    self.assertIn('the 0.0050 design iCPA', design_default.optimistic_cpic)
+    self.assertIn('the 0.0050 design CpIC', design_default.optimistic_cpic)
     self.assertIn(
-        'the 0.0050 design iCPA', design_default.very_conservative_cpic
+        'the 0.0050 design CpIC', design_default.very_conservative_cpic
     )
-    self.assertIn('the 0.0050 design iCPA', design_default.conservative_cpic)
+    self.assertIn('the 0.0050 design CpIC', design_default.conservative_cpic)
     self.assertEqual(
         design_default.aligned,
-        '✓ Target iCPA aligns with the design iCPA (0.0050).',
+        '✓ Target CpIC aligns with the design CpIC (0.0050).',
     )
 
     heavy_up = report_text.simulator_guardrails(

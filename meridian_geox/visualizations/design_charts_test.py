@@ -777,7 +777,7 @@ class TradeoffChartTest(parameterized.TestCase):
     self.assertFalse(view['select']['toggle'])
     self.assertEqual(
         [(row['view'], row['label']) for row in _rows(self.spec, 'label')],
-        [('mde', 'MDE (%)'), ('cpic', 'Max detectable iCPA')],
+        [('mde', 'MDE (%)'), ('cpic', 'Max detectable CpIC')],
     )
     selected = {'param': 'geox_tradeoff_view', 'empty': False}
     self.assertEqual(
@@ -1648,7 +1648,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         },
     )
     self.assertEqual(params['sim_cpic']['value'], 1.0)
-    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target iCPA ($): ')
+    self.assertEqual(params['sim_cpic']['bind']['name'], 'Target CpIC ($): ')
     self.assertEqual(params['sim_sided']['value'], 'ONE_SIDED')
     self.assertEqual(params['sim_alpha']['value'], 0.025)
     self.assertEqual(
@@ -1682,17 +1682,17 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertEqual(icpa['width'], 400)
     self.assertEqual(icpa['height'], 190)
     self.assertEqual(
-        icpa['title']['text'], 'How fast does the chance drop as iCPA rises?'
+        icpa['title']['text'], 'How fast does the chance drop as CpIC rises?'
     )
     # Curve uses transparent points so hover tooltips work along the line.
     self.assertEqual(icpa['layer'][0]['mark']['point'], 'transparent')
     self.assertEqual(
-        icpa['layer'][0]['encoding']['x']['title'], 'Target iCPA ($)'
+        icpa['layer'][0]['encoding']['x']['title'], 'Target CpIC ($)'
     )
     self.assertEqual(
         icpa['layer'][0]['encoding']['y']['scale'], {'domain': [0, 1]}
     )
-    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Planning iCPA')
+    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Planning CpIC')
     self.assertEqual(takeaway['width'], 940)
     self.assertEqual(takeaway['height'], 59)
 
@@ -1811,7 +1811,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     # the order the takeaway checks them, each followed by its own message
     # before the next cutoff; the aligned message is the final fallback.
     branches = [
-        ('sim_cpic < 0.4999999995 ?', 'Unrealistic iCPA'),
+        ('sim_cpic < 0.4999999995 ?', 'Unrealistic CpIC'),
         ('sim_cpic < 0.94999999905 ?', ') is below your $1.00 plan'),
         ('sim_cpic > 2.000000002 ?', 'very conservative'),
         ('datum.effective_spend > 24000.000024 ?', 'can deliver this volume'),
@@ -1823,7 +1823,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     for cutoff, _ in branches:
       start = line2.index(cutoff, start)
       starts.append(start)
-    starts.append(line2.index('aligns with your planning iCPA ($1.00)'))
+    starts.append(line2.index('aligns with your planning CpIC ($1.00)'))
     for (_, message), start, next_start in zip(branches, starts, starts[1:]):
       self.assertLess(line2.index(message, start), next_start, message)
     # Currency mode drops the `% of BAU` clause from the first line.
@@ -1896,7 +1896,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
 
     # Non-user iCPA uses "Design iCPA" label and heavy-up diminishing returns.
     icpa = spec['vconcat'][1]['hconcat'][1]
-    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Design iCPA')
+    self.assertEqual(icpa['layer'][3]['mark']['text'], 'Design CpIC')
 
     calcs = _collect_calcs(spec)
     self.assertIn(
@@ -1910,7 +1910,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         "format(datum.effective_spend, '.1~f')", next(iter(calcs['line1']))
     )
     self.assertIn('diminishing returns', next(iter(calcs['line2'])))
-    self.assertIn('the \\u20ac6.50 design iCPA', next(iter(calcs['line2'])))
+    self.assertIn('the \\u20ac6.50 design CpIC', next(iter(calcs['line2'])))
     # Spend checks compare against the starting spend capped per cell, like
     # effective_spend, so a go-dark cell isn't stuck below 0.5x a heavy-up.
     capped_start = (
@@ -2170,8 +2170,8 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertNotIn('caps', spend)
 
   @parameterized.named_parameters(
-      ('currency', 'currency', True, '$', '', 12_000.0, 'Planning iCPA'),
-      ('bau_pct', 'bau_pct', False, '', '%', 100.0, 'Design iCPA'),
+      ('currency', 'currency', True, '$', '', 12_000.0, 'Planning CpIC'),
+      ('bau_pct', 'bau_pct', False, '', '%', 100.0, 'Design CpIC'),
   )
   def test_control_formats_in_usermeta(
       self,
@@ -2233,7 +2233,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
           1.0,
           ',.2f',
           ',.2f',
-          'Target iCPA',
+          'Target CpIC',
       ),
       (
           'two_cent_cpic_keeps_ticks_distinct',
@@ -2241,7 +2241,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
           0.02,
           ',.3f',
           ',.4f',
-          'Target iCPA ($)',
+          'Target CpIC ($)',
       ),
       (
           'sub_cent_cpic_adds_digits',
@@ -2249,7 +2249,7 @@ class PowerSimulatorChartTest(parameterized.TestCase):
           0.005,
           ',.3f',
           ',.4f',
-          'Target iCPA ($)',
+          'Target CpIC ($)',
       ),
   )
   def test_currency_and_precision_formatting(
