@@ -23,6 +23,25 @@ To release a new version (e.g. from `1.0.0` -> `2.0.0`):
 
 ## [Unreleased]
 
+* Add interactive two-page HTML experiment design reports with ranked
+  candidate comparisons, interactive geo assignment maps supporting optional
+  polygon boundaries, launch schedule timelines, goal feasibility checks,
+  candidate rosters, and pretest data quality diagnostics.
+* Add interactive two-page HTML experiment analysis reports with executive
+  lift and efficiency summaries, illustrative charts, observed vs.
+  counterfactual time series, spend pacing and execution checks, cumulative
+  effect curves, and geo-level regions split maps.
+* Add Meridian GeoX agent skills under `skills/`
+  (`meridian-geox-doc-consultant`, `meridian-geox-data-prep`,
+  `meridian-geox-design`, `meridian-geox-implementation`,
+  `meridian-geox-analysis`, and `meridian-geox-mmm-calibration`),
+  installable via `npx skills add google/meridian-geox` to guide end-to-end geo
+  experiments using library-computed statistics.
+* Add `use_absolute_placebo_statistics` (default `False`) to `AnalysisConfig`
+  to symmetrize placebo t-statistics around zero when computing p-values,
+  standard errors, and confidence intervals so intervals always contain the
+  point estimate, draw infinite two-sided confidence bounds to plot edges in
+  `plot_analysis`, and validate `AnalysisConfig.alpha` in `(0, 1)`.
 * Add native weekly data ingestion support via `TimeGranularity.WEEKLY` on
   `DesignConfig.time_granularity`, validating 7-day intervals and slicing
   design, analysis, and data quality windows by period counts.
