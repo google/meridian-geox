@@ -365,7 +365,7 @@ else:
         geo_metadata=geo_names, map_config=map_config, currency_symbol=CURRENCY).summarize(
             result,
             data=data,  # its spend columns add the observed spend lines
-            response_is_value=plan["primary_kpi"]["kpi_type"] == "revenue",  # lead with iROAS
+            response_is_value=plan["primary_kpi"]["kpi_type"] == "revenue",  # monetary KPI labels for iCPD
         )
     report = formatter.write_html(html, "analysis_report.html", str(ROOT / "reports"))
     print("HTML analysis report:", pathlib.Path(report).resolve())

@@ -56,8 +56,10 @@ map_config, geo_names = maps.map_config_from_table("boundaries.csv", region_name
 ```
 
 *   `data` is the analysis data: its spend columns add the observed spend
-    lines. `response_is_value=True` (a revenue KPI) leads with iROAS instead of
-    iCPA. `target_cpic` (optional) isn't taken from the design; leave it unset.
+    lines. `response_is_value=True` (a revenue KPI) formats lift as monetary
+    value and labels iCPD as conversion value per unit of spend (the report
+    shows iCPD only in both modes, not iROAS or iCPA). `target_cpic` (optional)
+    isn't taken from the design; leave it unset.
 *   It works with the design loaded from JSON (it falls back to `design.data`).
 *   Its verdict also reads the lift CI: a CI that includes 0 is inconclusive.
     When the CI excludes 0 but the p-value is at or above alpha (the script's
