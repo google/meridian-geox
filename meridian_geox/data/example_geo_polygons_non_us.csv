@@ -1,0 +1,6 @@
+location,geo_name,geometry_geojson
+3,Synthetic Non-US Region 3,"{""type"":""Polygon"",""coordinates"":[[[6.2,47.6],[6.2,48.1],[6.72,48.1],[6.72,47.6],[6.2,47.6]]]}"
+5,Synthetic Non-US Region 5,"{""type"":""Polygon"",""coordinates"":[[[6.9,47.6],[6.9,48.1],[7.42,48.1],[7.42,47.6],[6.9,47.6]]]}"
+8,Synthetic Non-US Region 8,"{""type"":""Polygon"",""coordinates"":[[[7.6,47.6],[7.6,48.1],[8.12,48.1],[8.12,47.6],[7.6,47.6]]]}"
+10,Synthetic Non-US Region 10,"{""type"":""Polygon"",""coordinates"":[[[8.3,47.6],[8.3,48.1],[8.82,48.1],[8.82,47.6],[8.3,47.6]]]}"
+11,Synthetic Non-US Region 11,"{""type"":""Polygon"",""coordinates"":[[[9.0,47.6],[9.0,48.1],[9.52,48.1],[9.52,47.6],[9.0,47.6]]]}"
