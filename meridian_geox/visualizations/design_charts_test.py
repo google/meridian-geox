@@ -1620,6 +1620,49 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         bell_x_domain=(-14_000.0, 35_000.0),
     )
 
+  def test_bell_axis_grows_past_planned_range(self):
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(
+            self._make_simulator(), currency_symbol='$'
+        )
+    )
+
+    bell = spec['vconcat'][1]['hconcat'][0]
+    exp_line = bell['layer'][3]
+    self.assertEqual(exp_line['encoding']['x']['field'], 'exp_x')
+    # The expected bell widens the planned-spend range as the sliders move it.
+    self.assertEqual(
+        exp_line['encoding']['x']['scale'],
+        {'domain': {'unionWith': [-14_000.0, 35_000.0]}, 'nice': False},
+    )
+    # Vega-Lite warns about conflicting domains if another layer sets one.
+    self.assertEqual(
+        [layer for layer in bell['layer'] if 'scale' in layer['encoding']['x']],
+        [exp_line],
+    )
+
+  def test_icpa_curve_runs_past_slider_max(self):
+    spec = _finite_spec(
+        design_charts.power_simulator_chart(
+            self._make_simulator(), currency_symbol='$'
+        )
+    )
+
+    # The curve ends past the slider at 1.5x the max detectable iCPA.
+    calcs = _collect_calcs(spec)
+    self.assertEqual(
+        calcs['c_hi'],
+        {'isFinite(datum.max_icpa) ? max(3.0, 1.5 * datum.max_icpa) : 3.0'},
+    )
+    self.assertEqual(calcs['c'], {'0.2 + datum.t * (datum.c_hi - 0.2)'})
+    # A set domain would stop the axis at the slider max again.
+    icpa = spec['vconcat'][1]['hconcat'][1]
+    self.assertFalse([
+        layer
+        for layer in icpa['layer']
+        if 'domain' in layer['encoding'].get('x', {}).get('scale', {})
+    ])
+
   def test_single_cell_holdback_spec_structure_and_params(self):
     sim = self._make_simulator(
         alpha_options=(0.025, 0.05, 0.1, 0.2),
@@ -1673,10 +1716,6 @@ class PowerSimulatorChartTest(parameterized.TestCase):
     self.assertEqual(
         bell['title']['text'], 'Would the expected lift stand out from noise?'
     )
-    self.assertEqual(
-        bell['layer'][0]['encoding']['x']['scale'],
-        {'domain': [-14_000.0, 35_000.0], 'nice': False},
-    )
     self.assertTrue(all(layer['mark']['clip'] for layer in bell['layer']))
 
     self.assertEqual(icpa['width'], 400)
@@ -1707,10 +1746,12 @@ class PowerSimulatorChartTest(parameterized.TestCase):
 
     (z_grid,) = calcs['z']
     self.assertSequenceAlmostEqual(sequence_args(z_grid), [-3.6, 3.63, 0.06])
-    (c_grid,) = calcs['c']
-    # 57 points from the slider minimum to its maximum: step (3.0 - 0.2) / 56.
-    self.assertSequenceAlmostEqual(sequence_args(c_grid), [0.2, 3.025, 0.05])
-    self.assertIn({'flatten': ['c']}, icpa['layer'][0]['transform'])
+    (t_grid,) = calcs['t']
+    # 57 points from 0 to 1; c maps them from the slider minimum to c_hi.
+    self.assertSequenceAlmostEqual(
+        sequence_args(t_grid), [0.0, 1.0 + 1 / 112, 1 / 56]
+    )
+    self.assertIn({'flatten': ['t']}, icpa['layer'][0]['transform'])
     self.assertIn(
         {'flatten': ['z']},
         itertools.chain.from_iterable(
@@ -2275,13 +2316,11 @@ class PowerSimulatorChartTest(parameterized.TestCase):
         icpa['layer'][0]['encoding']['x']['axis']['format'], want_fmt
     )
     self.assertEqual(icpa['layer'][0]['encoding']['x']['title'], want_axis)
-    # The axis spans exactly the slider range, without Vega's nice padding.
+    # The grid sets the axis (the slider range or wider), without Vega's nice
+    # padding or zero.
     self.assertEqual(
         icpa['layer'][0]['encoding']['x']['scale'],
-        {
-            'domain': [sim.cpic_slider.minimum, sim.cpic_slider.maximum],
-            'nice': False,
-        },
+        {'nice': False, 'zero': False},
     )
     hover_labels = _collect_calcs(spec)['cpic_label']
     self.assertLen(hover_labels, 2)

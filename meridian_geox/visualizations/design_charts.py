@@ -2167,7 +2167,10 @@ def _simulator_bell_panel(
   )
   x_min, x_max = simulator.bell_x_domain
   x_axis = alt.Axis(format='~s')
-  x_scale = alt.Scale(domain=[x_min, x_max], nice=False)
+  # Starts at the planned-spend range, which frames the null bell, and widens
+  # to fit the expected bell as the sliders move it. Vega-Lite widens a set
+  # domain only with the fields of the layers that set it, so exp_line sets it.
+  x_scale = alt.Scale(domain={'unionWith': [x_min, x_max]}, nice=False)
 
   null_area = bell_base.mark_area(
       color=charts.GREY_300, opacity=0.5, clip=True
@@ -2176,7 +2179,6 @@ def _simulator_bell_panel(
           'null_x:Q',
           title=report_text.SIMULATOR_BELL_X_TITLE,
           axis=x_axis,
-          scale=x_scale,
       ),
       y=alt.Y('pdf:Q', axis=None, title=None),
   )
@@ -2190,7 +2192,7 @@ def _simulator_bell_panel(
   )
   exp_line = bell_base.mark_line(
       color=charts.DARK_BLUE, strokeWidth=2.4, clip=True
-  ).encode(x='exp_x:Q', y='pdf:Q')
+  ).encode(x=alt.X('exp_x:Q', scale=x_scale), y='pdf:Q')
 
   rules_base = cells_base.transform_calculate(
       crit_x='datum.z_crit * datum.se_abs',
@@ -2250,8 +2252,16 @@ def _simulator_icpa_panel(
       ),
   ]
   curve = (
-      _vega_grid(cells_base, 'c', c_min, c_max, _SIM_ICPA_GRID_STEPS)
+      _vega_grid(cells_base, 't', 0.0, 1.0, _SIM_ICPA_GRID_STEPS)
       .transform_calculate(
+          # Runs past the slider to 1.5x the max detectable iCPA (about a 50%
+          # chance), so the drop stays in view as spend rises. The grid then
+          # sets the axis, which never ends before the slider max.
+          c_hi=(
+              'isFinite(datum.max_icpa) ?'
+              f' max({c_max!r}, 1.5 * datum.max_icpa) : {c_max!r}'
+          ),
+          c=f'{c_min!r} + datum.t * (datum.c_hi - {c_min!r})',
           # The chance at each grid iCPA, not at the slider's iCPA.
           curve_power=(
               'cumulativeNormal('
@@ -2260,15 +2270,13 @@ def _simulator_icpa_panel(
           cpic_label=_vega_money('datum.c', hover_fmt, currency_symbol),
           power_label=_vega_power_text('datum.curve_power'),
       )
-      .mark_line(
-          color=charts.DARK_BLUE, strokeWidth=2.2, point='transparent'
-      )
+      .mark_line(color=charts.DARK_BLUE, strokeWidth=2.2, point='transparent')
       .encode(
           x=alt.X(
               'c:Q',
               title=report_text.simulator_cpic_axis_title(currency_symbol),
               axis=alt.Axis(format=axis_fmt),
-              scale=alt.Scale(domain=[c_min, c_max], nice=False),
+              scale=alt.Scale(nice=False, zero=False),
           ),
           y=charts.percent_y_axis(
               'curve_power:Q', report_text.SIMULATOR_ICPA_Y_TITLE
