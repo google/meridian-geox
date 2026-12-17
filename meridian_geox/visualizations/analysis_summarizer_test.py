@@ -216,7 +216,7 @@ class AnalysisSummarizerTest(absltest.TestCase):
         report_test_utils.make_analysis_result(self.design, icpd=0.5),
         response_is_value=True, currency_symbol='$', target_cpic=0.5,
     )
-    self.assertIn('Target CpIC $0.50 = 2.00 per $1', value_target)
+    self.assertIn('Target CpIC 0.50 = 2.00 per $1', value_target)
     for old_term in ('iCPA', 'iROAS'):
       self.assertNotIn(old_term, value)
       self.assertNotIn(old_term, value_target)

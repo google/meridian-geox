@@ -411,10 +411,11 @@ def _totals_panel(
     height: int,
     *,
     show_x_axis: bool = True,
+    is_weekly: bool = False,
 ) -> alt.LayerChart:
   """A line of one pretest total with red dots on the marked dates."""
   if show_x_axis:
-    x_encoding = charts.DATE_X
+    x_encoding = charts.date_x(totals['date'] if is_weekly else None)
   else:
     x_encoding = alt.X(
         'date:T', title=None, axis=alt.Axis(labels=False, ticks=False)
@@ -459,6 +460,7 @@ def pretest_totals_chart(
         conversions_title,
         charts.ORANGE,
         height=2 * _PANEL_HEIGHT,
+        is_weekly=is_weekly,
     )
   currency = f' ({currency_symbol})' if currency_symbol else ''
   return alt.vconcat(
@@ -476,6 +478,7 @@ def pretest_totals_chart(
           conversions_title,
           charts.ORANGE,
           height=_PANEL_HEIGHT,
+          is_weekly=is_weekly,
       ),
       spacing=8,
   )
@@ -1826,6 +1829,7 @@ def pretest_fit_chart(
     *,
     selected_design_id: str,
     multi_cell: bool = False,
+    is_weekly: bool = False,
 ) -> alt.Chart:
   """Plots the pretest fit of each candidate's treatment geos.
 
@@ -1835,6 +1839,7 @@ def pretest_fit_chart(
     selected_design_id: Design shown when the page opens.
     multi_cell: Whether the candidates have several cells; every cell after
       the first is dashed then.
+    is_weekly: Whether each data point is one week.
 
   Returns:
     The observed and counterfactual conversions of the selected candidate, in
@@ -1850,7 +1855,7 @@ def pretest_fit_chart(
       .transform_filter(_SELECTED_DESIGN)
       .mark_line(strokeWidth=1.8, point='transparent')
       .encode(
-          x=charts.DATE_X,
+          x=charts.date_x(frame['date'] if is_weekly else None),
           y=alt.Y(
               'conversions:Q',
               title='Treatment-geo conversions',
@@ -1895,6 +1900,7 @@ def aa_drift_chart(
     *,
     selected_design_id: str,
     multi_cell: bool = False,
+    is_weekly: bool = False,
 ) -> alt.LayerChart:
   """Plots the AA drift of each candidate's cells.
 
@@ -1905,6 +1911,7 @@ def aa_drift_chart(
     multi_cell: Whether the candidates have several cells; end labels and
       tooltips name the cell then, and each cell's line, band and end label
       take the cell's colour.
+    is_weekly: Whether each data point is one week.
 
   Returns:
     For each cell of the selected candidate, its cumulative drift from the
@@ -1981,14 +1988,15 @@ def aa_drift_chart(
       )
   if not frames:
     raise ValueError('drifts must hold at least one cell.')
+  data = pd.concat(frames, ignore_index=True)
   base = (
-      alt.Chart(pd.concat(frames, ignore_index=True))
+      alt.Chart(data)
       .transform_filter(_SELECTED_DESIGN)
       # Without an MDE effect both edges stay out, as -null would be 0.
       .transform_calculate(
           lower='isValid(datum.mde_effect) ? -datum.mde_effect : null'
       )
-      .encode(x=charts.DATE_X)
+      .encode(x=charts.date_x(data['date'] if is_weekly else None))
   )
   y_title = 'Cumulative conversions (observed − counterfactual)'
 

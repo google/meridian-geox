@@ -35,7 +35,7 @@ from meridian_geox.visualizations import report_text
 import pandas as pd
 
 _SELECTED = f'datum.design_id == {charts.DESIGN_SELECTION}'
-# `charts.DATE_X`: 'Apr 3' ticks at least a day apart; Jan 1 shows the year.
+# `charts.date_x()`: 'Apr 3' ticks at least a day apart; Jan 1 shows the year.
 _DATE_X = {
     'field': 'date',
     'type': 'temporal',
@@ -1649,6 +1649,24 @@ class PretestChartsTest(parameterized.TestCase):
         {row['design_id'] for row in _rows(spec, 'series')}, fits
     )
 
+  def test_weekly_pretest_fit_ticks_on_week_starts(self):
+    fits = {
+        design_id: report_data.pretest_fit(design)
+        for design_id, design in self.designs[(1, 10.0)].items()
+    }
+    spec = _finite_spec(
+        design_charts.pretest_fit_chart(
+            fits, selected_design_id=next(iter(fits)), is_weekly=True
+        )
+    )
+    axis = spec['encoding']['x']['axis']
+    first = min(next(iter(fits.values()))['date'])
+    self.assertNotIn('tickMinStep', axis)
+    self.assertEqual(
+        axis['values'][0],
+        {'year': first.year, 'month': first.month, 'date': first.day},
+    )
+
   def test_pretest_fit_chart_stroke_dash_keeps_only_first_cell_solid(self):
     # Mix a single-cell candidate with a 3-cell candidate whose cells aren't in
     # alphabetical or cell order: only 'Treatment' and 'Treatment 1' stay solid.
@@ -1687,7 +1705,7 @@ class PretestChartsTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('rising', 1, 10.0, ['+300 (67% of MDE)', '+300 (50% of MDE)']),
-      ('falling', 1, -10.0, ['-300 (-67% of MDE)', '-300 (-50% of MDE)']),
+      ('falling', 1, -10.0, ['−300 (−67% of MDE)', '−300 (−50% of MDE)']),
       (
           'multi_cell',
           2,
@@ -1871,7 +1889,7 @@ class PretestChartsTest(parameterized.TestCase):
             for r in _rows(spec, 'display_label')
             if r['label']
         ],
-        ['Treatment 1:\n-300 (-67% of MDE)', 'Treatment 2:\n+300 (61% of MDE)'],
+        ['Treatment 1:\n−300 (−67% of MDE)', 'Treatment 2:\n+300 (61% of MDE)'],
     )
 
   def test_aa_drift_spaced_same_side_cells_stay_single_line(self):
@@ -1980,6 +1998,21 @@ class PretestChartsTest(parameterized.TestCase):
   def test_aa_drift_chart_needs_a_cell(self):
     with self.assertRaisesRegex(ValueError, 'at least one cell'):
       design_charts.aa_drift_chart({'cand1': []}, selected_design_id='cand1')
+
+  def test_weekly_aa_drift_ticks_on_week_starts(self):
+    drifts = self._aa_drifts(1, 10.0)
+    spec = _finite_spec(
+        design_charts.aa_drift_chart(
+            drifts, selected_design_id=next(iter(drifts)), is_weekly=True
+        )
+    )
+    axis = _layer(spec, 'area')['encoding']['x']['axis']
+    first = min(next(iter(drifts.values()))[0].frame['date'])
+    self.assertNotIn('tickMinStep', axis)
+    self.assertEqual(
+        axis['values'][0],
+        {'year': first.year, 'month': first.month, 'date': first.day},
+    )
 
 
 def _collect_calcs(node: Any) -> dict[str, set[str]]:

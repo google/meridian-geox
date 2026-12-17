@@ -639,7 +639,11 @@ class AssignmentHelpersTest(parameterized.TestCase):
     spec = json.loads(
         charts.to_json(
             maps.assignment_map(
-                design, cfg, meta, response_is_value=response_is_value
+                design,
+                cfg,
+                meta,
+                response_is_value=response_is_value,
+                currency_symbol='$',
             )
         )
     )
@@ -647,6 +651,18 @@ class AssignmentHelpersTest(parameterized.TestCase):
         [t['title'] for t in spec['layer'][1]['encoding']['tooltip']],
         ['Geo', 'Location', 'Group', expected_tooltip],
     )
+    # Only conversion value carries the currency.
+    rows = next(
+        v
+        for v in spec['datasets'].values()
+        if v and isinstance(v[0], dict) and 'total_label' in v[0]
+    )
+    labels = {
+        row['total_label'][0] == '$'
+        for row in rows
+        if row['total_conversions'] is not None
+    }
+    self.assertEqual(labels, {response_is_value})
     legend = maps.assignment_legend(
         design, meta, response_is_value=response_is_value
     )

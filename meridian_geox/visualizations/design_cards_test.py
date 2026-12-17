@@ -510,7 +510,7 @@ class DesignCardsTest(parameterized.TestCase):
     self.assertIn('meets your goals', banner.params['narrative'])
     tiles = self._stats_tiles(med)
     self.assertEqual(tiles['Pretest fit'].tone, 'warning')
-    self.assertIn('R² -∞', tiles['Pretest fit'].note or '')
+    self.assertIn('R² −∞', tiles['Pretest fit'].note or '')
     self.assertEqual(tiles['Pre-test AA check'].tone, 'warning')
     _, cpic = design_cards.recommended_design_card(
         hb_set,

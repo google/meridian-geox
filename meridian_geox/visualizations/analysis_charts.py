@@ -46,12 +46,18 @@ def _frame_with_dates(df: pd.DataFrame) -> pd.DataFrame:
   return frame.rename_axis('date').reset_index()
 
 
+def _axis_currency(symbol: str) -> str:
+  """' ($)' after an axis title of conversion value, or '' without a symbol."""
+  return f' ({symbol})' if symbol else ''
+
+
 def _ci_band_frame(
     frame: pd.DataFrame,
     value_columns: Sequence[str],
     digits: int = 0,
     *,
     anchors: Sequence[float] = (),
+    symbol: str = '',
 ) -> pd.DataFrame:
   """Returns finite CI band rows with raw-bound tooltip labels.
 
@@ -65,6 +71,7 @@ def _ci_band_frame(
     digits: Decimal precision for finite tooltip labels.
     anchors: Optional finite y-axis reference values that clamped infinite
       bounds must extend past (for example `0.0` or `target_icpd`).
+    symbol: Currency symbol of the labels, for conversion value.
 
   Returns:
     A DataFrame with columns `['date', 'lower_bound', 'upper_bound',
@@ -104,10 +111,10 @@ def _ci_band_frame(
   span = high_ref - low_ref
   pad = span * _INFINITE_CI_PAD_FRACTION if span > 0 else 1.0
   band['lower_label'] = [
-      report_text.format_number(float(v), digits=digits) for v in lower
+      report_text.format_money(float(v), symbol, digits) for v in lower
   ]
   band['upper_label'] = [
-      report_text.format_number(float(v), digits=digits) for v in upper
+      report_text.format_money(float(v), symbol, digits) for v in upper
   ]
   band['lower_bound'] = np.where(lower == -np.inf, low_ref - pad, lower)
   band['upper_bound'] = np.where(upper == np.inf, high_ref + pad, upper)
@@ -125,13 +132,49 @@ def _date_label(value: Any) -> str:
   return f'{day:%b} {day.day}, {day.year}'
 
 
-def _ci_tips(lower: Any, upper: Any, digits: int) -> dict[str, str]:
+def _date_tip(
+    value: Any, window: report_data.AnalysisWindow
+) -> dict[str, str]:
+  """Hover date row: 'Date: Apr 3, 2020', or weekly the whole week.
+
+  A weekly row reads 'Week: Apr 20 – Apr 26, 2020', so it matches takeaways
+  that name the week's last day.
+
+  Args:
+    value: Date of the data point; a week's start for weekly data.
+    window: Analysis date window, for the data's period.
+
+  Returns:
+    The tooltip row as `{title: text}`.
+  """
+  if not window.is_weekly:
+    return {'Date': _date_label(value)}
+  start = pd.Timestamp(value)
+  end = start + pd.Timedelta(days=window.interval_days - 1)
+  return {'Week': report_text.date_range(start, end)}
+
+
+def _date_tooltip(
+    frame: pd.DataFrame, window: report_data.AnalysisWindow
+) -> tuple[pd.DataFrame, alt.Tooltip]:
+  """Frame and date tooltip of a layer, with a `week_label` column weekly."""
+  if not window.is_weekly:
+    return frame, charts.DATE_TOOLTIP
+  frame = frame.assign(
+      week_label=[_date_tip(d, window)['Week'] for d in frame['date']]
+  )
+  return frame, alt.Tooltip('week_label:N', title='Week')
+
+
+def _ci_tips(
+    lower: Any, upper: Any, digits: int, symbol: str = ''
+) -> dict[str, str]:
   """CI lower/upper tooltip rows ('∞' for an unbounded side), if any CI."""
   if pd.isna(lower) or pd.isna(upper):
     return {}
   return {
-      'CI lower': report_text.format_number(float(lower), digits),
-      'CI upper': report_text.format_number(float(upper), digits),
+      'CI lower': report_text.format_money(float(lower), symbol, digits),
+      'CI upper': report_text.format_money(float(upper), symbol, digits),
   }
 
 
@@ -186,7 +229,7 @@ def _hover_guide(
       .transform_calculate(tooltip=expr)
       .mark_rule(color=charts.GREY_700)
       .encode(
-          x=charts.DATE_X,
+          x='date:T',
           opacity=alt.condition(hover, alt.value(0.5), alt.value(0.0)),
           tooltip=alt.Tooltip('tooltip:N'),
       )
@@ -219,8 +262,14 @@ def _spend_hover_guide(
   return _hover_guide(list(wide.index), tips)
 
 
-def _ci_band_chart(band_data: pd.DataFrame, *, color: str) -> alt.Chart:
+def _ci_band_chart(
+    band_data: pd.DataFrame,
+    *,
+    color: str,
+    window: report_data.AnalysisWindow,
+) -> alt.Chart:
   """Returns a shaded CI area layer (or vertical whisker for 1-point data)."""
+  band_data, date_tooltip = _date_tooltip(band_data, window)
   chart = alt.Chart(band_data)
   marked = (
       chart.mark_bar(color=color, opacity=0.45, size=3)
@@ -232,7 +281,7 @@ def _ci_band_chart(band_data: pd.DataFrame, *, color: str) -> alt.Chart:
       y='lower_bound:Q',
       y2='upper_bound:Q',
       tooltip=[
-          charts.DATE_TOOLTIP,
+          date_tooltip,
           alt.Tooltip('lower_label:N', title='CI lower'),
           alt.Tooltip('upper_label:N', title='CI upper'),
       ],
@@ -245,10 +294,14 @@ def _ci_band_layer(
     *,
     color: str,
     digits: int,
+    window: report_data.AnalysisWindow,
+    symbol: str = '',
 ) -> alt.Chart:
   """Returns a shaded confidence-interval area layer with raw-bound tooltips."""
   return _ci_band_chart(
-      _ci_band_frame(frame, value_columns, digits=digits), color=color
+      _ci_band_frame(frame, value_columns, digits=digits, symbol=symbol),
+      color=color,
+      window=window,
   )
 
 
@@ -370,6 +423,7 @@ def observed_counterfactual_chart(
     *,
     group_label: str = 'Treatment',
     response_is_value: bool = False,
+    currency_symbol: str = '',
 ) -> alt.LayerChart | None:
   """Plots treatment conversions against the modelled counterfactual.
 
@@ -378,6 +432,8 @@ def observed_counterfactual_chart(
     window: Analysis date window for phase shading and boundary markers.
     group_label: Display label for the treatment series in hover tooltips.
     response_is_value: Whether conversions represent monetary value.
+    currency_symbol: Currency of the conversion value, shown on the axis and
+      in the tooltips.
 
   Returns:
     A layered Altair chart, or `None` when `counterfactual_conversions` is
@@ -403,20 +459,30 @@ def observed_counterfactual_chart(
       'observed': observed_label,
       'counterfactual': counterfactual_label,
   })
+  long, date_tooltip = _date_tooltip(long, window)
+  symbol = currency_symbol if response_is_value else ''
+  long['value_label'] = [
+      report_text.format_money(float(v), symbol) for v in long['conversions']
+  ]
   y_title = (
-      'Conversion value in treatment geos'
+      f'Conversion value in treatment geos{_axis_currency(symbol)}'
       if response_is_value
       else 'Conversions in treatment geos'
   )
 
   band = _ci_band_layer(
-      frame, ('observed', 'counterfactual'), color=charts.GREEN, digits=0
+      frame,
+      ('observed', 'counterfactual'),
+      color=charts.GREEN,
+      digits=0,
+      window=window,
+      symbol=symbol,
   )
   lines = (
       alt.Chart(long)
       .mark_line(strokeWidth=1.8)
       .encode(
-          x=charts.DATE_X,
+          x=charts.date_x(frame['date'] if window.is_weekly else None),
           y=alt.Y(
               'conversions:Q',
               title=y_title,
@@ -439,9 +505,9 @@ def observed_counterfactual_chart(
               ),
           ),
           tooltip=[
-              charts.DATE_TOOLTIP,
+              date_tooltip,
               alt.Tooltip('series:N', title='Series'),
-              alt.Tooltip('conversions:Q', title='Value', format=',.0f'),
+              alt.Tooltip('value_label:N', title='Value'),
           ],
       )
   )
@@ -451,12 +517,12 @@ def observed_counterfactual_chart(
   # on.
   guide = _hover_guide(frame['date'], [
       {
-          'Date': _date_label(row.date),
-          'Observed': report_text.format_number(float(row.observed), 0),
-          'Counterfactual': report_text.format_number(
-              float(row.counterfactual), 0
+          **_date_tip(row.date, window),
+          'Observed': report_text.format_money(float(row.observed), symbol),
+          'Counterfactual': report_text.format_money(
+              float(row.counterfactual), symbol
           ),
-          **_ci_tips(row.lower_bound, row.upper_bound, 0),
+          **_ci_tips(row.lower_bound, row.upper_bound, 0, symbol),
       }
       for row in frame.itertuples()
   ])
@@ -478,6 +544,8 @@ def pointwise_chart(
     window: report_data.AnalysisWindow,
     *,
     experiment_type: api.ExperimentType = api.ExperimentType.HOLDBACK,
+    response_is_value: bool = False,
+    currency_symbol: str = '',
 ) -> alt.LayerChart | None:
   """Plots the per-period gap between observed and counterfactual conversions.
 
@@ -487,6 +555,9 @@ def pointwise_chart(
     experiment_type: Experiment type of the cell, controlling the y-axis label
       (`'Counterfactual − observed'` for go-dark vs. `'Observed −
       counterfactual'`).
+    response_is_value: Whether conversions represent monetary value.
+    currency_symbol: Currency of the conversion value, shown on the axis and
+      in the tooltips.
 
   Returns:
     A layered Altair chart, or `None` when `pointwise_difference` is empty.
@@ -504,19 +575,31 @@ def pointwise_chart(
       if experiment_type == api.ExperimentType.GO_DARK
       else 'Observed − counterfactual'
   )
+  symbol = currency_symbol if response_is_value else ''
   band = _ci_band_layer(
-      frame, ('difference',), color=charts.PURPLE, digits=1
+      frame,
+      ('difference',),
+      color=charts.PURPLE,
+      digits=1,
+      window=window,
+      symbol=symbol,
   )
   gap_label = 'Weekly gap' if window.is_weekly else 'Daily gap'
+  frame, date_tooltip = _date_tooltip(frame, window)
+  frame = frame.assign(difference_label=[
+      report_text.format_money(float(v), symbol, 1) for v in frame['difference']
+  ])
   line = (
       alt.Chart(frame)
       .mark_line(color=charts.PURPLE, strokeWidth=1.8)
       .encode(
-          x=charts.DATE_X,
-          y=alt.Y('difference:Q', title=y_title),
+          x=charts.date_x(frame['date'] if window.is_weekly else None),
+          y=alt.Y(
+              'difference:Q', title=y_title + _axis_currency(symbol)
+          ),
           tooltip=[
-              charts.DATE_TOOLTIP,
-              alt.Tooltip('difference:Q', title=gap_label, format=',.1f'),
+              date_tooltip,
+              alt.Tooltip('difference_label:N', title=gap_label),
           ],
       )
   )
@@ -527,9 +610,11 @@ def pointwise_chart(
   # As on the counterfactual chart: the gap and, after Test start, its CI.
   guide = _hover_guide(frame['date'], [
       {
-          'Date': _date_label(row.date),
-          y_title: report_text.format_number(float(row.difference), 1),
-          **_ci_tips(row.lower_bound, row.upper_bound, 1),
+          **_date_tip(row.date, window),
+          y_title: report_text.format_money(
+              float(row.difference), symbol, 1
+          ),
+          **_ci_tips(row.lower_bound, row.upper_bound, 1, symbol),
       }
       for row in frame.itertuples()
   ])
@@ -639,7 +724,7 @@ def spend_pacing_chart(
       alt.Chart(frame)
       .mark_line(strokeWidth=1.8)
       .encode(
-          x=charts.DATE_X,
+          x=charts.date_x(frame['date'] if window.is_weekly else None),
           y=alt.Y('index:Q', title=y_title),
           color=alt.Color(
               'group:N',
@@ -739,6 +824,7 @@ def _cumulative_chart(
     tooltip_title: str,
     digits: int,
     target: tuple[float, str] | None = None,
+    symbol: str = '',
 ) -> alt.LayerChart:
   """Returns a purple cumulative series layered with its CI band and markers.
 
@@ -754,14 +840,20 @@ def _cumulative_chart(
     digits: Decimal precision for value and CI tooltips.
     target: Optional `(y, label)` for a dashed target rule. The zero rule is
       then drawn lighter so the target stands out.
+    symbol: Currency symbol of the tooltip values, for conversion value.
   """
   anchors = (0.0,) if target is None else (0.0, target[0])
   band_data = _ci_band_frame(
-      frame, (value_column,), digits=digits, anchors=anchors
+      frame, (value_column,), digits=digits, anchors=anchors, symbol=symbol
   )
+  frame = frame.assign(value_label=[
+      report_text.format_money(float(v), symbol, digits)
+      for v in frame[value_column]
+  ])
+  frame, date_tooltip = _date_tooltip(frame, window)
   layers: list[alt.Chart] = [
       *_phase_layers(window, include_test=False),
-      _ci_band_chart(band_data, color=charts.PURPLE),
+      _ci_band_chart(band_data, color=charts.PURPLE, window=window),
   ]
   if _has_negative(frame[value_column], band_data):
     zero_color = charts.GREY_700 if target is None else charts.GREY_500
@@ -789,15 +881,11 @@ def _cumulative_chart(
           ),
       )
       .encode(
-          x=charts.DATE_X,
+          x=charts.date_x(frame['date'] if window.is_weekly else None),
           y=alt.Y(f'{value_column}:Q', title=y_title),
           tooltip=[
-              charts.DATE_TOOLTIP,
-              alt.Tooltip(
-                  f'{value_column}:Q',
-                  title=tooltip_title,
-                  format=f',.{digits}f',
-              ),
+              date_tooltip,
+              alt.Tooltip('value_label:N', title=tooltip_title),
           ],
       ),
       *_milestone_layers(window, window.start, include_test_start=False),
@@ -814,6 +902,7 @@ def cumulative_lift_chart(
     window: report_data.AnalysisWindow,
     *,
     response_is_value: bool = False,
+    currency_symbol: str = '',
 ) -> alt.LayerChart | None:
   """Plots running cumulative incremental conversions over the analysis window.
 
@@ -821,6 +910,8 @@ def cumulative_lift_chart(
     metrics: Per-cell analysis metrics containing `cumulative_lift`.
     window: Analysis date window for cooldown shading and boundary markers.
     response_is_value: Whether conversions represent monetary value.
+    currency_symbol: Currency of the conversion value, shown on the axis and
+      in the tooltips.
 
   Returns:
     A layered Altair chart, or `None` when `cumulative_lift` has no rows inside
@@ -830,15 +921,17 @@ def cumulative_lift_chart(
   if frame is None:
     return None
   kpi = report_text.AnalysisText(response_is_value=response_is_value).kpi
+  symbol = currency_symbol if response_is_value else ''
   return _cumulative_chart(
       frame,
       'lift',
       window,
-      y_title=f'Cumulative incremental {kpi}',
+      y_title=f'Cumulative incremental {kpi}{_axis_currency(symbol)}',
       tooltip_title=(
           'Cumulative value' if response_is_value else 'Cumulative conversions'
       ),
       digits=0,
+      symbol=symbol,
   )
 
 

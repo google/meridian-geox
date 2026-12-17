@@ -200,6 +200,7 @@ def geo_assignment_blocks(
     selected_design_id: str | None = None,
     report_view: formatter.ReportView = 'all_views',
     response_is_value: bool = False,
+    currency_symbol: str = '',
     extra_warnings: Sequence[str] = (),
     extra_infos: Sequence[str] = (),
 ) -> Sequence[formatter.Spec]:
@@ -306,6 +307,7 @@ def geo_assignment_blocks(
       data=data,
       selected_design_id=selected_design_id,
       response_is_value=response_is_value,
+      currency_symbol=currency_symbol,
   )
   all_locations: set[str] = set()
   for _, design in design_items:

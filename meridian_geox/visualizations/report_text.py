@@ -115,10 +115,10 @@ CHANCE_LEGEND = 'High ≥ 80% · Medium 50–80% · Low < 50%'
 
 
 def _non_finite(value: Optional[float]) -> str:
-  """'n/a' for a missing or NaN value, '∞' or '-∞' for an infinite one."""
+  """'n/a' for a missing or NaN value, '∞' or '−∞' for an infinite one."""
   if value is None or math.isnan(value):
     return 'n/a'
-  return '∞' if value > 0 else '-∞'
+  return '∞' if value > 0 else '−∞'
 
 
 def _is_zero(text: str) -> bool:
@@ -141,7 +141,7 @@ def short_money(value: Optional[float], currency_symbol: str = '') -> str:
       if float(f'{amount / scale:.1f}') < 1000:
         text = f'{amount / scale:.1f}{unit}'
         break
-  sign = '-' if value < 0 and not _is_zero(text) else ''
+  sign = '−' if value < 0 and not _is_zero(text) else ''
   return f'{sign}{currency_symbol}{text}'
 
 
@@ -172,11 +172,11 @@ def treatment_label(
 
 
 def _sign(value: float, text: str, signed: bool) -> str:
-  """Returns `'-'`, `'+'` (when `signed` and positive), or `''`."""
+  """Returns `'−'` (as on chart axes), `'+'` (when `signed`), or `''`."""
   if _is_zero(text):
     return ''
   if value < 0:
-    return '-'
+    return '−'
   return '+' if signed and value > 0 else ''
 
 
@@ -1832,9 +1832,11 @@ class AnalysisText:
     )
 
   def _cpic(self, value: float) -> str:
-    """A CpIC as money, e.g. '$1.00' or '$0.004'."""
+    """A CpIC: '$1.00' per conversion, a plain ratio ('1.00') for value."""
     return format_money(
-        value, self.currency_symbol, icpd_digits(value, min_digits=2)
+        value,
+        '' if self.response_is_value else self.currency_symbol,
+        icpd_digits(value, min_digits=2),
     )
 
   def cumulative_lift_guide(self, cooldown: bool) -> str:
@@ -2553,7 +2555,7 @@ class AnalysisText:
         f' ({interval}){ending}'
     )
 
-  def density_title(self, kind: DensityKind, label: str | None = None) -> str:
+  def density_title(self, kind: DensityKind) -> str:
     """Question title of a Detailed results illustrative chart.
 
     The plotted split-normal curve is for illustration purposes only; GeoX does
@@ -2562,19 +2564,16 @@ class AnalysisText:
 
     Args:
       kind: Which illustrative chart to title.
-      label: Optional cell label appended for multi-cell reports.
 
     Returns:
       The chart heading.
     """
     _check_density_kind(kind)
     if kind == 'lift':
-      title = 'How large is the lift, and how sure are we?'
-    elif self.response_is_value:
-      title = 'What did each unit of spend return?'
-    else:
-      title = 'How many conversions did each unit of spend buy?'
-    return f'{title} — {label}' if label else title
+      return 'How large is the lift, and how sure are we?'
+    if self.response_is_value:
+      return 'What did each unit of spend return?'
+    return 'How many conversions did each unit of spend buy?'
 
   def density_x_title(self, kind: DensityKind) -> str:
     """X-axis title of a Detailed results illustrative chart.

@@ -42,6 +42,18 @@ def _extract_chart_specs(html: str) -> dict[str, Any]:
   return json.loads(html.split(marker)[1].split('</script>')[0])
 
 
+def _week_labels(spec: dict[str, Any]) -> set[str]:
+  """Hover labels of the chart layers with a weekly 'Week' tooltip."""
+  labels = set()
+  for layer in spec['layer']:
+    tooltips = layer.get('encoding', {}).get('tooltip', [])
+    if {'field': 'week_label', 'title': 'Week', 'type': 'nominal'} in tooltips:
+      data = layer['data']
+      rows = data.get('values') or spec['datasets'][data['name']]
+      labels.update(row['week_label'] for row in rows)
+  return labels
+
+
 def _make_map_config(
     geos: list[str],
     *,
@@ -240,6 +252,29 @@ class AnalysisCardsTest(absltest.TestCase):
     )
     self.assertIn('+$20 during the analysis window', html)
     self.assertIn('+$600 conversion value.', html)
+    # The card forwards the currency to both charts.
+    specs = _extract_chart_specs(html)
+    for chart_id, y_title in (
+        ('counterfactual-fit-cell_1', 'Conversion value in treatment geos ($)'),
+        ('counterfactual-gap-cell_1', 'Observed − counterfactual ($)'),
+    ):
+      self.assertIn(
+          f'"title": "{y_title}"',
+          json.dumps(specs[chart_id], ensure_ascii=False),
+      )
+
+  def test_count_mode_ignores_currency(self):
+    result = report_test_utils.make_analysis_result(
+        self.single_design, observed_days=30, lift=600.0
+    )
+    specs = _extract_chart_specs(self._render_card(result, currency_symbol='$'))
+    for chart_id, y_title in (
+        ('counterfactual-fit-cell_1', 'Conversions in treatment geos'),
+        ('counterfactual-gap-cell_1', 'Observed − counterfactual'),
+    ):
+      spec_json = json.dumps(specs[chart_id], ensure_ascii=False)
+      self.assertIn(f'"title": "{y_title}"', spec_json)
+      self.assertNotRegex(spec_json, r'\$\d')
 
   def test_empty_results_raises(self):
     result = report_test_utils.make_analysis_result(
@@ -699,6 +734,56 @@ class AnalysisCardsTest(absltest.TestCase):
         self._render_cumulative_card(weekly_result),
     )
 
+  def test_cumulative_weekly_takeaway_names_last_day_of_final_week(self):
+    weekly_design = report_test_utils.make_design(
+        self.geos,
+        {'cell_1': self.geos[:2]},
+        time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=4),
+    )
+    result = report_test_utils.make_analysis_result(
+        weekly_design, observed_days=28, lift=200.0
+    )
+    # The final week starts on Apr 20 and runs through Apr 26.
+    html = self._render_cumulative_card(result)
+    self.assertIn(
+        'The band includes zero on Apr 26: the cumulative effect is'
+        ' inconclusive.',
+        html,
+    )
+    # The hover on that point names the same week.
+    self.assertIn(
+        'Apr 20 – Apr 26, 2020',
+        _week_labels(_extract_chart_specs(html)['cumulative-lift-cell_1']),
+    )
+
+  def test_cumulative_weekly_takeaway_shows_year_when_final_week_crosses_it(
+      self,
+  ):
+    weekly_design = report_test_utils.make_design(
+        self.geos,
+        {'cell_1': self.geos[:2]},
+        time_granularity=api.TimeGranularity.WEEKLY,
+        experiment_duration=datetime.timedelta(weeks=4),
+    )
+    result = report_test_utils.make_analysis_result(
+        weekly_design,
+        observed_days=28,
+        lift=200.0,
+        test_start=pd.Timestamp('2020-12-08'),
+    )
+    # The final week starts on Dec 29, 2020 and runs through Jan 4, 2021.
+    html = self._render_cumulative_card(result)
+    self.assertIn(
+        'The band includes zero on Jan 4, 2021: the cumulative effect is'
+        ' inconclusive.',
+        html,
+    )
+    self.assertIn(
+        'Dec 29, 2020 – Jan 4, 2021',
+        _week_labels(_extract_chart_specs(html)['cumulative-lift-cell_1']),
+    )
+
   def test_cumulative_single_cell_without_spend_uses_half_chart(self):
     result = report_test_utils.make_analysis_result(
         self.single_design, observed_days=30, lift=3_000.0
@@ -971,7 +1056,7 @@ class AnalysisCardsTest(absltest.TestCase):
         json.dumps(specs['cumulative-lift-cell_1']),
     )
     icpd_json = json.dumps(specs['cumulative-icpd-cell_1'])
-    self.assertIn('Target CpIC $0.25 = 4.00 per $1', icpd_json)
+    self.assertIn('Target CpIC 0.25 = 4.00 per $1', icpd_json)
     self.assertIn('Incremental conversion value per $1', icpd_json)
     self.assertIn(
         '→ The band has stayed above zero since Dec 15, 2020: the cumulative'
@@ -1392,6 +1477,7 @@ class RegionsSplitCardTest(parameterized.TestCase):
         geo_metadata=metadata,
         map_config=map_config,
         response_is_value=True,
+        currency_symbol='$',
     )
     card_html = html.split('<card id="geos"')[1].split('</card>')[0]
     self.assertNotIn('conversions', card_html.lower())
@@ -1404,6 +1490,10 @@ class RegionsSplitCardTest(parameterized.TestCase):
     self.assertIn(
         'Pretest conversion value',
         json.dumps(_extract_chart_specs(html)['geos-map']),
+    )
+    # The card forwards the currency to the map tooltips.
+    self.assertIn(
+        '"total_label": "$', json.dumps(_extract_chart_specs(html)['geos-map'])
     )
 
   @parameterized.named_parameters(
@@ -1637,7 +1727,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     # the tile waits for a significant lift.
     self.assertIn('Extra conversions per $1 — needs a significant lift', text)
     self.assertIn('iCPD = incremental conversions ÷ campaign spend.', text)
-    self.assertIn(f'{_ICPD} -0.500 [', text)
+    self.assertIn(f'{_ICPD} −0.500 [', text)
 
   def test_executive_too_early(self):
     text, _ = self._executive(
@@ -1671,7 +1761,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
          ' decisions, or plan a larger spend change, longer test, or more'
          ' treatment regions to detect smaller effects.'),
         'NO No statistically significant effect.',
-        '90% CI: -300 – 500 not statistically significant',
+        '90% CI: −300 – 500 not statistically significant',
         'Extra conversions per $1 — needs a significant lift',
         'No spend data was passed',
     ):
@@ -1700,7 +1790,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self.assertEqual(html.count('<stats-section'), 2)
     (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
     self.assertEqual(
-        list(table.row_values[0][:2]), [_ICPD, '-1.140 [-5.700, 3.420]']
+        list(table.row_values[0][:2]), [_ICPD, '−1.140 [−5.700, 3.420]']
     )
     (buttons,) = [b for b in blocks if isinstance(b, formatter.ButtonsSpec)]
     csv_metrics = [
@@ -1721,7 +1811,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self.assertEqual(stats[0].stat, 'YES')
     self.assertEqual(
         (stats[3].title, stats[3].stat, stats[3].note, stats[3].detail),
-        ('Extra conversions per $1', '-0.500', '90% CI: -0.900 – -0.100',
+        ('Extra conversions per $1', '−0.500', '90% CI: −0.900 – −0.100',
          'iCPD'),
     )
     rendered, _ = self._executive(result)
@@ -1729,7 +1819,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     self.assertNotIn('needs a significant lift', rendered)
     (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
     self.assertEqual(
-        list(table.row_values[0][:2]), [_ICPD, '-0.500 [-0.900, -0.100]']
+        list(table.row_values[0][:2]), [_ICPD, '−0.500 [−0.900, −0.100]']
     )
 
   def test_one_icpd_row_first_and_no_icpa(self):
@@ -1766,9 +1856,9 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     negative = _analysis_result(self.design, icpd=-0.5)
     for is_value, kpi, expected in (
         (False, 'conversions',
-         ['0.500 [-1.500, 2.500]', '-0.500', '-0.500 [-0.900, -0.100]']),
+         ['0.500 [−1.500, 2.500]', '−0.500', '−0.500 [−0.900, −0.100]']),
         (True, 'conversion value',
-         ['0.50 [-1.50, 2.50]', '-0.50', '-0.50 [-0.90, -0.10]']),
+         ['0.50 [−1.50, 2.50]', '−0.50', '−0.50 [−0.90, −0.10]']),
     ):
       text = report_text.AnalysisText(is_value, '$', target_cpic=1.0)
       tile = f'Extra {kpi} per $1'
@@ -1983,7 +2073,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     (table,) = [b for b in blocks if isinstance(b, formatter.TableSpec)]
     rows = {row[0]: row[1] for row in table.row_values}
     # A negative that rounds to zero has no sign; inf and NaN are spelled out.
-    self.assertEqual(rows['Incremental conversion value'], '$0 [-$100, ∞]')
+    self.assertEqual(rows['Incremental conversion value'], '$0 [−$100, ∞]')
     self.assertEqual(rows['Observed conversion value (treatment geos)'], 'n/a')
 
   def test_weekly_calendar_ends_and_missing_totals(self):
@@ -2112,7 +2202,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     # As on Card 1, no target verdict or line without a significant lift; the
     # iCPD takeaway adds the same zero-interval caveat as the lift chart.
     self.assertIn(
-        'Point estimate: 0.500 (90% CI -1.500 to 2.500); the interval includes'
+        'Point estimate: 0.500 (90% CI −1.500 to 2.500); the interval includes'
         ' zero, so no effect can be confirmed.',
         text,
     )
@@ -2128,7 +2218,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         result, response_is_value=True, target_cpic=0.5
     )
     self.assertIn(
-        'Point estimate: 0.50 (90% CI -1.50 to 2.50); the interval includes'
+        'Point estimate: 0.50 (90% CI −1.50 to 2.50); the interval includes'
         ' zero, so no effect can be confirmed.',
         value_text,
     )
@@ -2236,7 +2326,7 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         ['How large is the lift, and how sure are we?',
          'How many conversions did each unit of spend buy?'],
     )
-    self.assertIn('Point estimate: -0.500 (90% CI -0.550 to -0.450).', text)
+    self.assertIn('Point estimate: −0.500 (90% CI −0.550 to −0.450).', text)
     # An estimate outside its interval: flagged on its chart too.
     result = _analysis_result(self.design)
     lift = api.Estimate(3_000, 100, 1_700, 1.0, 0.01)
@@ -2261,15 +2351,21 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
         {'cell_1': api.ExperimentType.GO_DARK,
          'cell_2': api.ExperimentType.HEAVY_UP},
     )
-    text, html = self._details(_analysis_result(design))
+    text, _ = self._details(_analysis_result(design))
     sections = [b for b in self._blocks if isinstance(b, formatter.SectionSpec)]
     labels = [p.label for p in itertools.chain.from_iterable(
         b.paragraphs for b in sections)]
     self.assertEqual(labels, ['Treatment 1', 'Treatment 2'])
     self.assertIn('Counterfactual (expected had ads kept running)', text)
+    # The cell label is a subtitle, so the title fits the 400 px chart.
+    titles = [
+        json.loads(block.chart_json)['title']
+        for block in self._blocks
+        if isinstance(block, formatter.ChartSpec)
+    ]
     self.assertIn(
-        'How many conversions did each unit of spend buy? — Treatment 2',
-        self._chart_titles(html),
+        ('How many conversions did each unit of spend buy?', 'Treatment 2'),
+        [(title['text'], title['subtitle']) for title in titles],
     )
 
 

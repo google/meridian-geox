@@ -177,6 +177,7 @@ class AnalysisSummarizer(summarizer_base.BaseSummarizer):
                 geo_metadata=self._geo_metadata,
                 map_config=self._map_config,
                 response_is_value=response_is_value,
+                currency_symbol=self._currency_symbol,
             ),
         ],
     )

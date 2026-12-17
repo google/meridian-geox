@@ -469,6 +469,7 @@ def assignment_map(
     width: int = DEFAULT_WIDTH,
     height: int = DEFAULT_HEIGHT,
     response_is_value: bool = False,
+    currency_symbol: str = '',
 ) -> alt.LayerChart:
   """Builds a GeoJSON geo-assignment map for a design or candidate mapping."""
   if isinstance(designs, api.Design):
@@ -494,6 +495,7 @@ def assignment_map(
 
   treatment_indices: dict[str, int] = {}
   all_rows: list[dict[str, Any]] = []
+  symbol = currency_symbol if response_is_value else ''
   for design_id, design in design_items:
     source_data = data if data is not None else design.data
     totals = report_data.conversion_totals_by_geo(
@@ -508,6 +510,7 @@ def assignment_map(
             'geo_name': geo_metadata.get(loc, loc),
             'group_label': group_label,
             'total_conversions': totals.get(loc),
+            'total_label': report_text.format_money(totals.get(loc), symbol),
         }
         if design_id is not None:
           row['design_id'] = design_id
@@ -525,9 +528,7 @@ def assignment_map(
         if response_is_value
         else 'Pretest conversions'
     )
-    tooltips.append(
-        alt.Tooltip('total_conversions:Q', title=metric_title, format=',.0f')
-    )
+    tooltips.append(alt.Tooltip('total_label:N', title=metric_title))
 
   colors = {
       **{

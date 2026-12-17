@@ -1983,6 +1983,7 @@ def _aa_drift_spec(
     metrics: Sequence[report_data.CandidateMetrics],
     *,
     multi_cell: bool,
+    is_weekly: bool,
 ) -> formatter.ChartSpec | None:
   """The AA drift chart, or None if no candidate has an AA drift."""
   drifts = {
@@ -2032,6 +2033,7 @@ def _aa_drift_spec(
           drifts,
           selected_design_id=metrics[0].summary.design_id,
           multi_cell=multi_cell,
+          is_weekly=is_weekly,
       ),
       charts.Framing(title=report_text.AA_CHART_TITLE, reading_guide=guide),
       candidate_descriptions=takeaways,
@@ -2065,12 +2067,14 @@ def _pretest_check_blocks(
   if all(frame.empty for frame in fits.values()):
     return [formatter.TextSpec(report_text.NO_PRETEST_SERIES_NOTE, detail=True)]
   multi_cell = any(len(m.summary.cells) > 1 for m in metrics)
+  is_weekly = any(map(report_data.is_weekly_design, designs.values()))
   fit_spec = summarizer_base.chart_spec(
       'pretest-fit',
       design_charts.pretest_fit_chart(
           fits,
           selected_design_id=metrics[0].summary.design_id,
           multi_cell=multi_cell,
+          is_weekly=is_weekly,
       ),
       charts.Framing(
           title=report_text.FIT_CHART_TITLE,
@@ -2084,7 +2088,9 @@ def _pretest_check_blocks(
   return [
       formatter.RowSpec([
           fit_spec,
-          _aa_drift_spec(designs, metrics, multi_cell=multi_cell),
+          _aa_drift_spec(
+              designs, metrics, multi_cell=multi_cell, is_weekly=is_weekly
+          ),
       ])
   ]
 

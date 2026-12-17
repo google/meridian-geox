@@ -136,6 +136,7 @@ def observed_counterfactual_card(
             window,
             group_label=label,
             response_is_value=response_is_value,
+            currency_symbol=currency_symbol,
         ),
         charts.Framing(
             report_text.fit_title(experiment_type) + suffix,
@@ -152,7 +153,11 @@ def observed_counterfactual_card(
     gap_spec = summarizer_base.chart_spec(
         f'counterfactual-gap-{cell}',
         analysis_charts.pointwise_chart(
-            metrics, window, experiment_type=experiment_type
+            metrics,
+            window,
+            experiment_type=experiment_type,
+            response_is_value=response_is_value,
+            currency_symbol=currency_symbol,
         ),
         charts.Framing(
             report_text.gap_title(period_unit) + suffix,
@@ -247,13 +252,18 @@ def _cumulative_cell_specs(
     report_view: formatter.ReportView,
 ) -> list[formatter.ChartSpec]:
   """Returns the cumulative lift and efficiency chart specs for one cell."""
-  include_year = window.start.year != window.end.year
+  # A weekly test's last day can fall in the next year (Dec 29 - Jan 4).
+  last_day = window.end + pd.Timedelta(days=window.interval_days - 1)
+  include_year = window.start.year != last_day.year
   is_interim = window.end < window.planned_end
   lift_summary = report_data.cumulative_lift_summary(metrics, window)
   lift_takeaway = None
   if lift_summary is not None:
     lift_takeaway = text.cumulative_lift_takeaway(
-        final_date=lift_summary.final_date,
+        # The last weekly point is dated at its week's start; name the
+        # week's last day, as Card 1 does.
+        final_date=lift_summary.final_date
+        + pd.Timedelta(days=window.interval_days - 1),
         final_lift=lift_summary.final_lift,
         direction=lift_summary.direction,
         conclusive_since=lift_summary.conclusive_since,
@@ -263,7 +273,10 @@ def _cumulative_cell_specs(
   lift_spec = summarizer_base.chart_spec(
       f'cumulative-lift-{cell}',
       analysis_charts.cumulative_lift_chart(
-          metrics, window, response_is_value=text.response_is_value
+          metrics,
+          window,
+          response_is_value=text.response_is_value,
+          currency_symbol=text.currency_symbol,
       ),
       charts.Framing(
           report_text.cumulative_lift_title(is_interim) + title_suffix,
@@ -408,6 +421,7 @@ def regions_split_card(
     geo_metadata: Mapping[str, str] | pd.DataFrame | None = None,
     map_config: maps.MapConfig | None = None,
     response_is_value: bool = False,
+    currency_symbol: str = '',
     report_view: formatter.ReportView = 'all_views',
 ) -> tuple[formatter.CardSpec, tuple[formatter.Spec, ...]]:
   """Builds the Regions split card for an `AnalysisResult`.
@@ -425,6 +439,7 @@ def regions_split_card(
     map_config: Optional boundary configuration; `None` renders a setup callout
       and legend without a map chart.
     response_is_value: Treat conversions as monetary value.
+    currency_symbol: Optional currency prefix for value-mode map tooltips.
     report_view: View visibility (`'all_views'`, `'full_only'`, or
       `'executive_only'`).
 
@@ -510,6 +525,7 @@ def regions_split_card(
       data=pretest_data,
       report_view=report_view,
       response_is_value=response_is_value,
+      currency_symbol=currency_symbol,
       extra_warnings=(
           report_text.outlier_dates_warning(
               exclusions.outlier_dates,
@@ -976,7 +992,9 @@ def _density_spec(
       target=target,
   )
   framing = charts.Framing(
-      text.density_title(kind, label),
+      text.density_title(kind),
+      # On its own line: next to the title it overflows the 400 px chart.
+      subtitle=label,
       reading_guide=text.density_guide(kind, level),
       takeaway=text.density_takeaway(kind, shown, level),
   )

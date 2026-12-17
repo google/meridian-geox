@@ -62,11 +62,11 @@ class HelperTest(parameterized.TestCase):
   def test_short_money(self):
     self.assertEqual(report_text.short_money(8683, '$'), '$8.7k')
     self.assertEqual(report_text.short_money(1_200_000, '€'), '€1.2M')
-    self.assertEqual(report_text.short_money(-950), '-950')
+    self.assertEqual(report_text.short_money(-950), '−950')
     self.assertEqual(report_text.short_money(None), 'n/a')
-    self.assertEqual(report_text.short_money(-8700, '$'), '-$8.7k')
+    self.assertEqual(report_text.short_money(-8700, '$'), '−$8.7k')
     self.assertEqual(report_text.short_money(float('inf'), '$'), '∞')
-    self.assertEqual(report_text.short_money(float('-inf'), '$'), '-∞')
+    self.assertEqual(report_text.short_money(float('-inf'), '$'), '−∞')
     self.assertEqual(report_text.short_money(999_950, '$'), '$1.0M')
     self.assertEqual(report_text.short_money(999.6), '1.0k')
     self.assertEqual(report_text.short_money(2.5e9, '$'), '$2.5B')
@@ -74,9 +74,9 @@ class HelperTest(parameterized.TestCase):
     self.assertEqual(report_text.short_money(951_000, '$'), '$951.0k')
     self.assertEqual(report_text.short_money(999.5, '$'), '$1.0k')
     self.assertEqual(report_text.short_money(951_000_000, '$'), '$951.0M')
-    self.assertEqual(report_text.short_money(-951, '$'), '-$951')
-    self.assertEqual(report_text.short_money(-951_000, '$'), '-$951.0k')
-    self.assertEqual(report_text.short_money(-999.5, '$'), '-$1.0k')
+    self.assertEqual(report_text.short_money(-951, '$'), '−$951')
+    self.assertEqual(report_text.short_money(-951_000, '$'), '−$951.0k')
+    self.assertEqual(report_text.short_money(-999.5, '$'), '−$1.0k')
     self.assertEqual(report_text.short_money(float('nan'), '$'), 'n/a')
 
   @parameterized.parameters(
@@ -128,7 +128,7 @@ class HelperTest(parameterized.TestCase):
       ('below_medium_within_tol', 0.5 - 2e-16, '50%'),
       ('nan', float('nan'), 'n/a'),
       ('inf', float('inf'), '∞'),
-      ('neg_inf', float('-inf'), '-∞'),
+      ('neg_inf', float('-inf'), '−∞'),
       ('high', 0.8, '80%'),
       ('medium', 0.5, '50%'),
       ('normal', 0.64, '64%'),
@@ -201,8 +201,8 @@ class FormatTest(absltest.TestCase):
 
   def test_format_money(self):
     self.assertEqual(report_text.format_money(1234, '$'), '$1,234')
-    self.assertEqual(report_text.format_money(-2.5, '€', 2), '-€2.50')
-    self.assertEqual(report_text.format_money(float('-inf'), '$'), '-∞')
+    self.assertEqual(report_text.format_money(-2.5, '€', 2), '−€2.50')
+    self.assertEqual(report_text.format_money(float('-inf'), '$'), '−∞')
     self.assertEqual(report_text.format_money(float('inf'), '$'), '∞')
     self.assertEqual(report_text.format_money(None, '$'), 'n/a')
     self.assertEqual(report_text.format_money(float('nan'), '$'), 'n/a')
@@ -241,14 +241,14 @@ class AnalysisHelpersTest(absltest.TestCase):
   def test_lift_and_ci_line(self):
     text = report_text.AnalysisText()
     self.assertEqual([text.lift(5), text.lift(-5), text.lift(0.2)],
-                     ['+5', '-5', '0'])
+                     ['+5', '−5', '0'])
     fmt = report_text.format_number
     self.assertEqual(
         [report_text.ci_line(0.9, *bounds, fmt)
          for bounds in ((1, 2), (1, _INF), (-_INF, 2), (1, -_INF), (_INF, 2))],
         ['90% CI: 1 – 2', '90% CI: at least 1', '90% CI: at most 2',
          # Opposite-sign infinite bounds are not one-sided CIs.
-         '90% CI: 1 – -∞', '90% CI: ∞ – 2'],
+         '90% CI: 1 – −∞', '90% CI: ∞ – 2'],
     )
 
 
@@ -292,7 +292,7 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     self.assertEqual(
         [text.short(0), text.short(-2_500), text.short(1.5e6),
          value.short(1e3)],
-        ['$0', '-$2.5k', '$1.5M', '$1.0k'],
+        ['$0', '−$2.5k', '$1.5M', '$1.0k'],
     )
     # No target: no target phrase.
     self.assertEqual(
@@ -457,10 +457,11 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
         'Your Holdback campaign drove ~$9.0k incremental conversion value, at'
         ' 2.10 conversion value per $1',
     )
+    # Spend per $1 of value is a ratio, like the iCPD: no currency.
     self.assertStartsWith(
         body,
         'Suggested next step: iCPD (2.10 per $1) is at or above your target'
-        ' CpIC $1.00 (1.00 per $1).',
+        ' CpIC 1.00 (1.00 per $1).',
     )
     with self.assertRaises(ValueError):
       self.text.banner([], 0.9, (30, 30), _APR_30)
@@ -562,11 +563,11 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
         ' +36,595).')),
       ('crosses_zero', dict(effect=_E.INCONCLUSIVE),
        api.Estimate(582, -300, 1_500, 1.0, 0.4),
-       ('(90% CI -300 to +1,500); the interval includes zero, so the effect is'
+       ('(90% CI −300 to +1,500); the interval includes zero, so the effect is'
         ' not statistically significant.')),
       ('decrease', dict(effect=_E.DECREASE),
        api.Estimate(-1_000, -1_100, -900, 100, 0.01),
-       ('-1,000 incremental conversions (90% CI -1,100 to -900); the whole'
+       ('−1,000 incremental conversions (90% CI −1,100 to −900); the whole'
         ' interval is below zero (a significant decrease).')),
       ('mixed', dict(effect=_E.MIXED), api.Estimate(900, 100, 1_700, 1, 0.2),
        ('(90% CI +100 to +1,700); the interval excludes zero, but the p-value'
@@ -579,7 +580,7 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
        '; the estimate falls outside its interval, so review it first.'),
       ('unbounded', dict(effect=_E.INCONCLUSIVE),
        api.Estimate(100, -_INF, _INF, 1, 0.5),
-       ('(90% CI: -∞ – ∞); the interval includes zero, so the effect is not'
+       ('(90% CI: −∞ – ∞); the interval includes zero, so the effect is not'
         ' statistically significant.')),
       ('one_sided', {}, api.Estimate(33_270, 12_242, _INF, 1.0, 0.01),
        '+33,270 incremental conversions (90% CI: at least +12,242).'),
@@ -631,7 +632,7 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
       ('rounds_to_zero_down', _HEAVY_UP, (-0.004, _NAN), _INF, (),
        ['Treatment daily spend stayed flat vs. pretest.']),
       ('heavy_up_fell', _HEAVY_UP, (-0.2, None), 1.0, (),
-       ['Treatment daily spend changed -20% vs. pretest (planned +100%).']),
+       ['Treatment daily spend changed −20% vs. pretest (planned +100%).']),
       ('no_control', _HOLDBACK, (0.5, None), None, (),
        ['Treatment daily spend rose +50% vs. pretest.']),
       ('inf_control', _HOLDBACK, (1.0, _INF), None, (),
@@ -697,9 +698,8 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
         ' 3.3333 target, but its interval reaches below it.',
     )
     self.assertEqual(
-        (text.density_title('icpd', 'Treatment 1'),
-         text.density_x_title('icpd')),
-        ('How many conversions did each unit of spend buy? — Treatment 1',
+        (text.density_title('icpd'), text.density_x_title('icpd')),
+        ('How many conversions did each unit of spend buy?',
          'Incremental conversions per $1 (iCPD)'),
     )
     self.assertEqual(
@@ -715,12 +715,12 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     # As for the lift, an iCPD interval across zero confirms no effect.
     self.assertEqual(
         text.density_takeaway('icpd', (-1.1432, -2.9147, 0.6283), 0.9),
-        'Point estimate: -1.143 (90% CI -2.915 to 0.628); the interval'
+        'Point estimate: −1.143 (90% CI −2.915 to 0.628); the interval'
         ' includes zero, so no effect can be confirmed.',
     )
     self.assertEqual(
         text.density_takeaway('lift', (0.0008, -0.0228, 0.0046), 0.9),
-        'Point estimate: +0.1% (90% CI -2.3% to +0.5%); the interval includes'
+        'Point estimate: +0.1% (90% CI −2.3% to +0.5%); the interval includes'
         ' zero, so no effect can be confirmed.',
     )
     self.assertEqual(
@@ -751,7 +751,7 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
     # No target verdict when the value-mode iCPD interval includes zero.
     self.assertEqual(
         value.density_takeaway('icpd', (0.4, -0.3, 1.1), 0.9),
-        'Point estimate: 0.40 (90% CI -0.30 to 1.10); the interval includes'
+        'Point estimate: 0.40 (90% CI −0.30 to 1.10); the interval includes'
         ' zero, so no effect can be confirmed.',
     )
     self.assertEqual(
@@ -872,7 +872,7 @@ class DesignTextTest(parameterized.TestCase):
     )
     self.assertEqual(
         multi.formula,
-        'Treatment 1: −$4.0k (-100%) · Treatment 2: +$3.0k (+50%)',
+        'Treatment 1: −$4.0k (−100%) · Treatment 2: +$3.0k (+50%)',
     )
 
   @parameterized.named_parameters(
@@ -1028,7 +1028,7 @@ class DesignTextTest(parameterized.TestCase):
         'Treatment geos hold n/a of conversions',
     )
     self.assertEqual(report_text.change_percent(None), '')
-    self.assertEqual(report_text.change_percent(-0.5, signed=True), '-50%')
+    self.assertEqual(report_text.change_percent(-0.5, signed=True), '−50%')
 
 
 class DesignCardCopyTest(parameterized.TestCase):
@@ -1445,14 +1445,14 @@ class DesignCardCopyTest(parameterized.TestCase):
             ],
             total_spend=149_500.0,
         ),
-        '−€74.8k (-100%) · +€74.7k (+100%)',
+        '−€74.8k (−100%) · +€74.7k (+100%)',
     )
     self.assertEqual(
         text.candidate_spend_cell(
             [('Treatment', api.ExperimentType.GO_DARK, 10_000.0, -1.0)],
             total_spend=10_000.0,
         ),
-        '−€10.0k (-100%)',
+        '−€10.0k (−100%)',
     )
     self.assertEqual(
         text.candidate_spend_cell(
@@ -1585,7 +1585,7 @@ class AnalysisTextTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('positive', 918.2, 0, '+918', '+$918'),
-      ('negative', -42.6, 0, '-43', '-$43'),
+      ('negative', -42.6, 0, '−43', '−$43'),
       ('zero', 0.0, 0, '0', '$0'),
       ('near_zero', 0.01, 0, '0', '$0'),
       ('neg_near_zero', -0.01, 0, '0', '$0'),
@@ -1638,23 +1638,23 @@ class AnalysisTextTest(parameterized.TestCase):
        'May 1 – May 7, 2020', ('90% CI: 10.3k – ∞',), ()),
       ('one_sided_neg_inf_ci', report_text.AnalysisText(),
        (32_500.0, float('-inf'), 44_900.0), 1_500.0, (30, 7),
-       'May 1 – May 7, 2020', ('90% CI: -∞ – 44.9k',), ()),
+       'May 1 – May 7, 2020', ('90% CI: −∞ – 44.9k',), ()),
       ('negative_cooldown', report_text.AnalysisText(),
        (32_500.0, None, None), -1_500.0, (30, 7), 'May 1 – May 7, 2020',
        ('during the 30-day test and ~1.5k fewer conversions in the 7-day'
         ' cooldown (May 1 – May 7, 2020).',),
-       ('~-', 'delayed', 'pull-forward')),
+       ('~−', 'delayed', 'pull-forward')),
       ('negative_test_effect_reads_decrease', report_text.AnalysisText(),
        (-500.0, -900.0, -100.0), 9.0, (30, 7), 'May 1 – May 7, 2020',
        ('Includes a decrease of ~500 conversions during the 30-day test (90%'
-        ' CI: -900 – -100) and ~9 delayed conversions captured in the 7-day'
+        ' CI: −900 – −100) and ~9 delayed conversions captured in the 7-day'
         ' cooldown',),
-       ('about -',)),
+       ('about −',)),
       ('negative_value_mode', report_text.AnalysisText(True, '$'),
        (-500.0, None, None), -409.0, (30, 7), 'May 1 – May 7, 2020',
        ('a decrease of ~$500 conversion value',
         '~$409 less conversion value in the 7-day cooldown'),
-       ('-$', 'fewer')),
+       ('−$', 'fewer')),
       ('negative_zero_rounded', report_text.AnalysisText(),
        (-0.4, None, None), -0.4, (30, 7), 'May 1 – May 7, 2020',
        ('~0 extra conversions', '~0 delayed conversions'),
@@ -1725,7 +1725,7 @@ class AnalysisTextTest(parameterized.TestCase):
       ('go_dark_daily', report_text.AnalysisText(), _GO_DARK,
        85_660.0, 256_474.0, 30,
        ('30 analysed days',
-        'treatment geos converted -66.6% versus the counterfactual',
+        'treatment geos converted −66.6% versus the counterfactual',
         'expected had ads kept running', '+170,814 conversions')),
       ('zero_counterfactual', report_text.AnalysisText(), _HOLDBACK,
        100.0, 0.0, 10,
@@ -1739,7 +1739,7 @@ class AnalysisTextTest(parameterized.TestCase):
       ('value_mode_go_dark',
        report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
        _GO_DARK, 750.0, 1_000.0, 30,
-       ('treatment-geo conversion value was -25.0% versus the counterfactual',
+       ('treatment-geo conversion value was −25.0% versus the counterfactual',
         'expected had ads kept running', '+$250 conversion value')),
       ('value_mode_zero_counterfactual',
        report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
@@ -1860,7 +1860,7 @@ class AnalysisTextTest(parameterized.TestCase):
        ('⚠ Treatment spend stayed flat (0%) relative to control, but 7'
         ' treatment geos did not increase spend: A, B, C, D, E, and 2 more.')),
       ('partial_go_dark_verified', _GO_DARK, -0.5, -0.5, True, (), True,
-       '✓ Treatment spend fell 50% relative to control (planned -50%).'),
+       '✓ Treatment spend fell 50% relative to control (planned −50%).'),
       ('exactly_five_issue_geos_not_truncated', _GO_DARK, -0.5, -1.0, False,
        ('A', 'B', 'C', 'D', 'E'), True,
        ('⚠ Treatment spend fell 50% relative to control, but 5 treatment geos'
@@ -1975,7 +1975,7 @@ class AnalysisTextTest(parameterized.TestCase):
           True,
           0.25,
           None,
-          'Target CpIC $0.25 = 4.00 per $1',
+          'Target CpIC 0.25 = 4.00 per $1',
       ),
   )
   def test_target_icpd_label(
@@ -2122,7 +2122,7 @@ class AnalysisTextTest(parameterized.TestCase):
           'missing_ci_negative',
           report_text.AnalysisText(),
           dict(direction=None, final_lift=-250.0),
-          'By Apr 30, cumulative incremental conversions reached -250.',
+          'By Apr 30, cumulative incremental conversions reached −250.',
       ),
       (
           'missing_ci_value',
@@ -2208,7 +2208,7 @@ class AnalysisTextTest(parameterized.TestCase):
           -0.25,
           None,
           None,
-          'Cumulative iCPD is -0.250 per $1.',
+          'Cumulative iCPD is −0.250 per $1.',
       ),
       (
           'value_mode_above_target',
@@ -2264,7 +2264,7 @@ class AnalysisTextTest(parameterized.TestCase):
           1.0,
           False,
           (
-              'Cumulative iCPD is -1.143 per $1, but its band includes zero:'
+              'Cumulative iCPD is −1.143 per $1, but its band includes zero:'
               ' the efficiency is inconclusive.'
           ),
       ),
@@ -3025,7 +3025,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           ],
           True,
           (
-              'Treatment 1 drifted -1,576 conversions (-17% of the MDE; AA p ='
+              'Treatment 1 drifted −1,576 conversions (−17% of the MDE; AA p ='
               ' 0.67); Treatment 2 drifted +6,627 conversions (59% of the'
               ' MDE; AA p = 0.14). Acceptable, but noise is a sizeable share'
               ' of the MDE.'
@@ -3036,7 +3036,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           [('Treatment', -5_000.0, -0.5, 0.4)],
           True,
           (
-              'treatment geos drifted -5,000 conversions (-50% of the MDE; AA'
+              'treatment geos drifted −5,000 conversions (−50% of the MDE; AA'
               ' p = 0.40) from the counterfactual. Acceptable, but noise is a'
               ' sizeable share of the MDE.'
           ),
@@ -3047,7 +3047,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           [('Treatment', -4_960.0, -0.496, 0.4)],
           True,
           (
-              'treatment geos drifted -4,960 conversions (-49.6% of the MDE;'
+              'treatment geos drifted −4,960 conversions (−49.6% of the MDE;'
               ' AA p = 0.40) from the counterfactual. By the end of the'
               ' window, noise is well inside what the test can detect.'
           ),
@@ -3097,7 +3097,7 @@ class ComparisonCopyTest(parameterized.TestCase):
           [('Treatment', -10.0, -0.01, float('nan'))],
           None,
           (
-              'treatment geos drifted -10 conversions (-1% of the MDE; AA p ='
+              'treatment geos drifted −10 conversions (−1% of the MDE; AA p ='
               ' n/a) from the counterfactual.'
           ),
       ),
@@ -3127,7 +3127,7 @@ class ComparisonCopyTest(parameterized.TestCase):
 
   @parameterized.named_parameters(
       ('up', 832.1, 0.094, '+832 (9% of MDE)'),
-      ('down', -1_575.7, -0.17, '-1,576 (-17% of MDE)'),
+      ('down', -1_575.7, -0.17, '−1,576 (−17% of MDE)'),
       # Neither negative drift nor share prints a signed zero.
       ('rounds_to_zero', -0.4, -0.004, '0 (0% of MDE)'),
       ('just_below_half', 4_960.0, 0.496, '+4,960 (49.6% of MDE)'),

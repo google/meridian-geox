@@ -152,7 +152,7 @@ class ChartsTest(parameterized.TestCase):
     chart = (
         alt.Chart(pd.DataFrame({'date': ['2020-04-02'], 'y': [1]}))
         .mark_line()
-        .encode(x=charts.DATE_X, y='y:Q')
+        .encode(x=charts.date_x(), y='y:Q')
     )
     axis = json.loads(chart.to_json())['encoding']['x']['axis']
     self.assertEqual(
@@ -167,6 +167,46 @@ class ChartsTest(parameterized.TestCase):
     self.assertIn("'%b %-d'", charts.DATE_LABEL_EXPR)
     self.assertIn("'01-01' ? timeFormat(datum.value, '%Y')",
                   charts.DATE_LABEL_EXPR)
+
+  def test_weekly_date_axis_ticks_on_week_starts(self):
+    # 17 Wednesday-start weeks, out of order: every 3rd week gets a tick, so
+    # there are at most 8 and none falls between two data points.
+    weeks = pd.date_range('2020-01-01', periods=17, freq='7D')
+    chart = (
+        alt.Chart(pd.DataFrame({'date': weeks}))
+        .mark_line()
+        .encode(x=charts.date_x(list(weeks[::-1])))
+    )
+    axis = json.loads(chart.to_json())['encoding']['x']['axis']
+    self.assertEqual(
+        axis['values'],
+        [{'year': 2020, 'month': m, 'date': d} for m, d in (
+            (1, 1), (1, 22), (2, 12), (3, 4), (3, 25), (4, 15)
+        )],
+    )
+    self.assertNotIn('tickMinStep', axis)
+
+  def test_weekly_date_axis_without_weeks_has_no_ticks(self):
+    # An empty weekly frame must not divide the ticks by a zero step.
+    chart = (
+        alt.Chart(pd.DataFrame({'date': pd.to_datetime([])}))
+        .mark_line()
+        .encode(x=charts.date_x([]))
+    )
+    axis = json.loads(chart.to_json())['encoding']['x']['axis']
+    self.assertEqual(axis['values'], [])
+
+  def test_date_tooltip_reads_like_the_hover_guide(self):
+    # 'Date: Apr 8, 2020', as in the v3 hover tooltip.
+    self.assertEqual(
+        charts.DATE_TOOLTIP.to_dict(),
+        {
+            'field': 'date',
+            'type': 'temporal',
+            'title': 'Date',
+            'format': '%b %-d, %Y',
+        },
+    )
 
   def test_design_selection_param_name(self):
     spec = _chart().add_params(charts.design_selection_param('abc')).to_dict()

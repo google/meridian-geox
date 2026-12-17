@@ -273,14 +273,59 @@ class AnalysisChartsTest(parameterized.TestCase):
     window = report_data.analysis_window(no_cd)
     spec = _require_spec(
         analysis_charts.observed_counterfactual_chart(
-            no_cd.results['cell_1'], window, response_is_value=True
+            no_cd.results['cell_1'],
+            window,
+            response_is_value=True,
+            currency_symbol='$',
         )
     )
     self.assertEqual(_phase_spans(spec), [('Test', 30)])
     self.assertEqual(_milestone_labels(spec), ['Test start'])
     self.assertEqual(
         _find_layer(spec, 'line')['encoding']['y']['title'],
-        'Conversion value in treatment geos',
+        'Conversion value in treatment geos ($)',
+    )
+    last_tip = self._hover_tips(spec)[-1]
+    for title in ('Observed', 'Counterfactual', 'CI lower', 'CI upper'):
+      self.assertStartsWith(last_tip[title], '$')
+    line_layer = _find_layer(spec, 'line')
+    self.assertIn(
+        {'field': 'value_label', 'title': 'Value', 'type': 'nominal'},
+        line_layer['encoding']['tooltip'],
+    )
+    for row in _data_values(spec, line_layer):
+      self.assertStartsWith(row['value_label'], '$')
+
+  @parameterized.named_parameters(
+      ('value', True, '−$1,234.5', 'Observed − counterfactual ($)'),
+      ('count', False, '−1,234.5', 'Observed − counterfactual'),
+  )
+  def test_pointwise_chart_formats_gap_tooltip(
+      self, response_is_value, expected_label, expected_y_title
+  ):
+    metrics = dataclasses.replace(
+        self.metrics,
+        pointwise_difference=self.metrics.pointwise_difference.assign(
+            difference=-1_234.5
+        ),
+    )
+    spec = _require_spec(
+        analysis_charts.pointwise_chart(
+            metrics,
+            self.window,
+            response_is_value=response_is_value,
+            currency_symbol='$',
+        )
+    )
+    line_layer = _find_layer(spec, 'line')
+    self.assertEqual(line_layer['encoding']['y']['title'], expected_y_title)
+    self.assertIn(
+        {'field': 'difference_label', 'title': 'Daily gap', 'type': 'nominal'},
+        line_layer['encoding']['tooltip'],
+    )
+    self.assertEqual(
+        {row['difference_label'] for row in _data_values(spec, line_layer)},
+        {expected_label},
     )
 
   def test_one_sided_infinite_bounds_preserve_infinity_tooltips(self):
@@ -311,7 +356,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     pw_band_rows = _data_values(pw_spec, _find_layer(pw_spec, 'area'))
     self.assertLen(pw_band_rows, 37)
     self.assertTrue(all(row['lower_bound'] < pw_low for row in pw_band_rows))
-    self.assertTrue(all(row['lower_label'] == '-∞' for row in pw_band_rows))
+    self.assertTrue(all(row['lower_label'] == '−∞' for row in pw_band_rows))
 
   def test_two_sided_unbounded_ci_preserves_both_infinity_labels(self):
     pw_unbounded = self.metrics.pointwise_difference.copy()
@@ -331,7 +376,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     ub_rows = _data_values(spec, _find_layer(spec, 'area'))
     self.assertLen(ub_rows, 37)
-    self.assertTrue(all(r['lower_label'] == '-∞' for r in ub_rows))
+    self.assertTrue(all(r['lower_label'] == '−∞' for r in ub_rows))
     self.assertTrue(all(r['upper_label'] == '∞' for r in ub_rows))
 
   @parameterized.named_parameters(
@@ -354,7 +399,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     self.assertEqual(
         [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
-        ['Daily gap'],
+        ['Date', 'Daily gap'],
     )
 
   @parameterized.named_parameters(
@@ -409,8 +454,18 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     tooltips = _find_layer(pw_spec, 'line')['encoding']['tooltip']
     self.assertEqual(
-        [t['title'] for t in tooltips if 'title' in t], ['Weekly gap']
+        [t['title'] for t in tooltips if 'title' in t], ['Week', 'Weekly gap']
     )
+    # Weekly hovers name the whole week: the last one starts on Apr 13.
+    cf_spec = _require_spec(
+        analysis_charts.observed_counterfactual_chart(
+            weekly_result.results['cell_1'], weekly_window
+        )
+    )
+    for spec in (pw_spec, cf_spec):
+      last_tip = self._hover_tips(spec)[-1]
+      self.assertNotIn('Date', last_tip)
+      self.assertEqual(last_tip['Week'], 'Apr 13 – Apr 19, 2020')
     spend = report_data.spend_by_group(weekly_result, weekly_data, 'cell_1')
     spend_spec = _require_spec(
         analysis_charts.spend_pacing_chart(spend, weekly_window, 'Treatment')
@@ -645,7 +700,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertEqual(line_layer['mark']['point'], 'transparent')
     self.assertEqual(
         [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
-        ['Cumulative conversions'],
+        ['Date', 'Cumulative conversions'],
     )
     self.assertEmpty(_layers(spec, 'rule', has_encoding='y'))
 
@@ -664,6 +719,15 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     self.assertEqual(_phase_spans(spec), [('Cooldown', 14)])
     self.assertEqual(_milestone_labels(spec), ['Cooldown'])
+    # Weekly ticks sit on the data's own week starts.
+    line_layer = _find_layer(spec, 'line')
+    first = pd.Timestamp(_data_values(spec, line_layer)[0]['date'])
+    axis = line_layer['encoding']['x']['axis']
+    self.assertNotIn('tickMinStep', axis)
+    self.assertEqual(
+        axis['values'][0],
+        {'year': first.year, 'month': first.month, 'date': first.day},
+    )
 
   def test_cumulative_lift_adds_zero_rule_when_negative(self):
     negative = report_test_utils.make_analysis_result(
@@ -694,6 +758,7 @@ class AnalysisChartsTest(parameterized.TestCase):
             no_cd.results['cell_1'],
             report_data.analysis_window(no_cd),
             response_is_value=True,
+            currency_symbol='$',
         )
     )
     self.assertEmpty(_layers(spec, 'rect', has_encoding='x2'))
@@ -701,11 +766,14 @@ class AnalysisChartsTest(parameterized.TestCase):
     line_layer = _find_layer(spec, 'line')
     self.assertEqual(
         line_layer['encoding']['y']['title'],
-        'Cumulative incremental conversion value',
+        'Cumulative incremental conversion value ($)',
     )
     self.assertEqual(
         [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
-        ['Cumulative value'],
+        ['Date', 'Cumulative value'],
+    )
+    self.assertStartsWith(
+        _data_values(spec, line_layer)[-1]['value_label'], '$'
     )
 
   def test_cumulative_lift_single_day_enables_point_marker(self):
@@ -824,7 +892,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     self.assertEqual(
         [t['title'] for t in line_layer['encoding']['tooltip'] if 'title' in t],
-        ['Cumulative iCPD'],
+        ['Date', 'Cumulative iCPD'],
     )
     target_rule = _find_layer(spec, 'rule', has_encoding='y')
     self.assertEqual(
@@ -907,7 +975,7 @@ class AnalysisChartsTest(parameterized.TestCase):
             for t in no_target_line['encoding']['tooltip']
             if 'title' in t
         ],
-        ['Cumulative iCPD'],
+        ['Date', 'Cumulative iCPD'],
     )
 
     with_target = _require_spec(
@@ -923,7 +991,7 @@ class AnalysisChartsTest(parameterized.TestCase):
         _data_values(
             with_target, _find_layer(with_target, 'rule', has_encoding='y')
         ),
-        [{'y': 4.0, 'label': 'Target CpIC $0.25 = 4.00 per $1'}],
+        [{'y': 4.0, 'label': 'Target CpIC 0.25 = 4.00 per $1'}],
     )
 
     no_currency = _require_spec(
@@ -953,7 +1021,7 @@ class AnalysisChartsTest(parameterized.TestCase):
     self.assertLen(_data_values(spec, _find_layer(spec, 'line')), 33)
     band_rows = _data_values(spec, _find_layer(spec, 'area'))
     self.assertLen(band_rows, 33)
-    self.assertTrue(all(row['lower_label'] == '-∞' for row in band_rows))
+    self.assertTrue(all(row['lower_label'] == '−∞' for row in band_rows))
     self.assertTrue(all(row['lower_bound'] < 0.0 for row in band_rows))
     zero_rule = _find_layer(spec, 'rule', has_encoding='y')
     self.assertEqual(_data_values(spec, zero_rule), [{'y': 0.0}])
@@ -1007,7 +1075,9 @@ class AnalysisChartsTest(parameterized.TestCase):
     )
     line_layer = _find_layer(spec, 'line')
     self.assertEqual(line_layer['mark']['point'], {'color': charts.PURPLE})
-    self.assertEqual(line_layer['encoding']['tooltip'][1]['format'], ',.4f')
+    self.assertRegex(
+        _data_values(spec, line_layer)[0]['value_label'], r'^0\.\d{4}$'
+    )
     self.assertEqual(
         _data_values(spec, _find_layer(spec, 'rule', has_encoding='y')),
         [{'y': 0.0005, 'label': 'Target CpIC $2,000.00 = 0.0005 per $1'}],
@@ -1020,7 +1090,10 @@ class AnalysisChartsTest(parameterized.TestCase):
         )
     )
     no_target_line = _find_layer(no_target_spec, 'line')
-    self.assertEqual(no_target_line['encoding']['tooltip'][1]['format'], ',.4f')
+    self.assertRegex(
+        _data_values(no_target_spec, no_target_line)[0]['value_label'],
+        r'^0\.\d{4}$',
+    )
 
   @parameterized.named_parameters(
       ('empty', slice(0, 0), None),
@@ -1297,7 +1370,7 @@ class EffectTotalsChartTest(absltest.TestCase):
     (effect,) = self._rows(spec, 1)
     self.assertEqual(
         (effect['point_label'], effect['point_tip'], effect['lower_tip']),
-        ('-€1.5k', '-€1,500', '-€2,000'),
+        ('−€1.5k', '−€1,500', '−€2,000'),
     )
 
   def test_missing_and_outside_values(self):

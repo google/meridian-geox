@@ -80,21 +80,49 @@ DEFAULT_WIDTH = 520
 DEFAULT_HEIGHT = 260
 # Date ticks read 'Apr 3' instead of Vega-Lite's default mix of 'Thu 02',
 # 'Apr 05' and 'April'; a tick on Jan 1 shows the year so windows that cross
-# a year stay readable. Ticks stay at least a day apart so short windows do not
-# repeat a label for sub-daily ticks.
+# a year stay readable.
 DATE_LABEL_EXPR = (
     "timeFormat(datum.value, '%m-%d') === '01-01'"
     " ? timeFormat(datum.value, '%Y') : timeFormat(datum.value, '%b %-d')"
 )
 _DAY_MS = 86_400_000
-DATE_X = alt.X(
-    'date:T',
-    title=None,
-    axis=alt.Axis(
-        labelExpr=DATE_LABEL_EXPR, labelOverlap=True, tickMinStep=_DAY_MS
-    ),
-)
-DATE_TOOLTIP = alt.Tooltip('date:T')
+# Most ticks on a weekly date axis.
+_MAX_WEEK_TICKS = 8
+DATE_TOOLTIP = alt.Tooltip('date:T', title='Date', format='%b %-d, %Y')
+
+
+def date_x(weeks: Sequence[Any] | None = None) -> alt.X:
+  """X encoding of a `date` field with 'Apr 3' ticks.
+
+  Daily ticks stay at least a day apart, so short windows do not repeat a
+  label. Weekly ticks sit on the data's own week starts, which can fall on any
+  weekday, instead of every other day or on Sundays.
+
+  Args:
+    weeks: Week starts of weekly data, or None for daily data.
+
+  Returns:
+    The encoding.
+  """
+  values = alt.Undefined
+  if weeks is not None:
+    starts = sorted(set(weeks))
+    # Ceiling division; at least 1, so an empty frame gets no ticks.
+    step = max(1, -(-len(starts) // _MAX_WEEK_TICKS))
+    values = [
+        alt.DateTime(year=d.year, month=d.month, date=d.day)
+        for d in starts[::step]
+    ]
+  return alt.X(
+      'date:T',
+      title=None,
+      axis=alt.Axis(
+          labelExpr=DATE_LABEL_EXPR,
+          labelOverlap=True,
+          tickMinStep=_DAY_MS if weeks is None else alt.Undefined,
+          values=values,
+      ),
+  )
 
 
 def rule(
