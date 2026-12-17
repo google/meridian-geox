@@ -34,6 +34,7 @@ Label any exploratory (n_candidates=1000) rows.
 
 ## Figures
 ![rank 1, cell_1](../figures/design_final_rank01_cell_1.png)  (one per cell of each design shown)
+Interactive report of lock run <RUN>: [design_report_final_<RUN>.html](design_report_final_<RUN>.html), where Option <n> is "<its name in the report>" (omit if the run skipped it)
 
 ## Pre-registration
 analysis_plan.json written; test <start> to <end>; cooldown to <date>; analysis window <...>.

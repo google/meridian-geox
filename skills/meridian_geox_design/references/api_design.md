@@ -109,6 +109,50 @@ a date in the data (the week's first day); any other date excludes nothing. The
 locked design's JSON keeps `time_granularity` (2 for `WEEKLY`), and the
 analysis reads it from there.
 
+## HTML report (`meridian_geox.visualizations`)
+
+No release up to 1.0.1 has `meridian_geox.visualizations`: check
+`importlib.util.find_spec("meridian_geox.visualizations")`, never the version
+number.
+
+```python
+from meridian_geox.visualizations import design_summarizer
+from meridian_geox.visualizations import maps
+from meridian_geox.visualizations import report_data
+from meridian_geox.visualizations.templates import formatter
+
+summarizer = design_summarizer.DesignSummarizer(
+    geo_metadata=None,  # {location: geo_name} (or a DataFrame) for display names
+    map_config=None,  # the geo map; without it, the report shows a note instead
+    currency_symbol="",  # prefix for spend, e.g. "$"
+)
+html = summarizer.summarize(design_set)  # -> str: one self-contained HTML page
+path = formatter.write_html(html, "design_report_final_<RUN>.html", "geox_project/reports")  # -> str
+# A boundary CSV (columns location, geo_name, geometry_geojson) -> (MapConfig, {location: geo_name}).
+# Optional region_name: "US" / "United States" selects albersUsa instead of the default mercator.
+map_config, geo_names = maps.map_config_from_table("boundaries.csv", region_name=None)
+```
+
+*   `summarize` takes the `DesignSet` of the run that searched (`run_design`,
+    `compare_designs`, or `concat_design_reports`). A design loaded from JSON
+    lacks `counterfactual_conversions`, which the report's pretest fit charts
+    read, so render it in that run, as with `plot_design`.
+*   Unset `target_budget` and `target_cpic` goals come from the design: the
+    HOLDBACK cells' `Budget.budget` and `cost_per_incremental_conversion`.
+    The report then lists the designs that meet every goal first, in library
+    order within each group, and names them `Option 1 (Recommended)`,
+    `Option 2`, … in that order. Its numbers can differ from the library rank,
+    and its first design is "Recommended" even when none meets the goals.
+    `report_data.design_summaries(design_set, goals)` returns that order (each
+    with `design_id`, `rank`, `name`, and `feasible`), where `goals` is
+    `report_data.default_goals(rank_1_design, report_data.DesignGoals())`, as in
+    `summarize`.
+*   `summarize` also takes `target_mde`, `test_start`, `ramp_days`, and
+    `cooldown_days` (for a launch calendar); the template leaves them unset,
+    since the start date comes at the design lock.
+*   The page embeds the input data, like the candidate files. It loads its chart
+    library and fonts from the internet when opened; the data stays in the file.
+
 ## Pitfalls
 
 *   `experiment_duration` takes a `datetime.timedelta` (or a pandas string such

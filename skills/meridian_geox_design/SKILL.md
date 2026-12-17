@@ -126,8 +126,8 @@ Turns `artifacts/prepared_data.csv` into a locked, pre-registered design.
 *   **Outputs:** `artifacts/locked_design.json`, `artifacts/analysis_plan.json`,
     `artifacts/geo_lists/*.csv`, `artifacts/design_metrics_*.csv`,
     `artifacts/candidates_*/<design_id>.json`, `reports/design_report.md`,
-    `figures/design_*.png`, `scripts/02_design.py`,
-    `scripts/02b_lock_design.py`.
+    `reports/design_report_final_<RUN>.html`, `figures/design_*.png`,
+    `scripts/02_design.py`, `scripts/02b_lock_design.py`.
 
 ## Workflow
 
@@ -164,6 +164,12 @@ dates to exclude as weeks, each given by its first day as in
     `design_metrics_<tag>_<RUN>.csv`. Option numbers restart at 1 in every run,
     so keep track of which stamp belongs to which setting (such as the budget
     level).
+*   **HTML report:** a lock run also writes the interactive design report
+    `reports/design_report_final_<RUN>.html` and prints its path
+    ([api_design.md](references/api_design.md)). It needs a `meridian-geox`
+    release with `meridian_geox.visualizations` (no release up to 1.0.1 has
+    it); older releases skip it with a message. Set `CURRENCY` to the currency
+    of the user's budget, if they gave one.
 *   Never change `n_ranked_candidates`, `min_r2`, or `slope_tolerance` silently:
     they change the statistics, not just speed. Changing them needs expert
     sign-off and a deviation (stage `design`), which the lock script records.
@@ -235,6 +241,16 @@ ladder in [troubleshooting.md](references/troubleshooting.md).
     each design shown in the same run, from the in-memory designs: for a design
     loaded from JSON, it silently draws nothing. The script exports every
     candidate first, so a plotting error can't lose the search.
+*   **HTML report:** with the options, give the lock run's report path; the
+    user can compare the designs' geos, fit, and budget there. The report lists
+    the designs that meet its goals (the design's HOLDBACK budget and CpIC)
+    first, under its own option numbers, and calls its first design "Option 1
+    (Recommended)" even when none meets them. The script prints which report
+    option each returned design is: keep this skill's option numbers and add the
+    report's name when you point to it ("Option 5, Option 3 in the report").
+    Its next steps are written for notebook users; here the design lock and the
+    next skills do them. Without geo boundaries, it shows a note where its map
+    would be: set `GEO_BOUNDARIES` only if the user gives a boundary file.
 
 ### 6. Design lock checkpoint
 
@@ -274,7 +290,8 @@ After the user picks:
     [report_template.md](references/report_template.md)).
 *   Per-cell geo lists (`artifacts/geo_lists/cell_k_treatment.csv`,
     `control.csv`, `excluded.csv`).
-*   `design_report.md` and figures.
+*   `design_report.md` (it links the chosen lock run's HTML report) and
+    figures.
 
 Locking means saving the file. Never re-run the search to "recover" a design —
 design IDs (UUIDs) change on every run.
@@ -284,10 +301,13 @@ design IDs (UUIDs) change on every run.
 After the lock, ask with the question tool, with the stage summary in the
 question (Core Principle 9) and the real paths, calling the locked design Option
 N (its `design_id` stays in the files): "Option N is locked: <test dates, cells,
-and MDE in one line>. Report:
-`/full/path/to/geox_project/reports/design_report.md`. Also written: <full paths
-of the plan, the locked design, the geo lists, and the scripts>. Continue to
-launch planning (meridian-geox-implementation) now, or stop here?"
+and MDE in one line>. Reports:
+`/full/path/to/geox_project/reports/design_report.md` and the interactive
+`/full/path/to/geox_project/reports/design_report_final_<RUN>.html`, where it
+is <its name in the report>. Also written: <full paths of the plan, the locked
+design, the geo lists, and the scripts>. Continue to launch planning
+(meridian-geox-implementation) now, or stop here?" Leave out the HTML report if
+the lock run skipped it.
 
 *   **Continue (default, listed first):** load `meridian-geox-implementation`
     and start at its step 1 (verify the lock).

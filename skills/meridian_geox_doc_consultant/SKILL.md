@@ -145,6 +145,6 @@ Meridian MMM modeling (priors, ModelSpec)    | `meridian-doc-consultant`
 geox_project/
   scripts/    00_profile.py 01_prepare_data.py 02_design.py 02b_lock_design.py 02c_targeting_kit.py 03a_inflight_check.py 03b_retrospective_plan.py 03_analyze.py 04_calibrate.py
   artifacts/  prepared_data.csv locked_design.json analysis_plan.json analysis_data.csv analysis_result.json
-  reports/    data_prep_report.md design_report.md launch_checklist.md experiment_protocol.md analysis_report.md calibration_report.md
+  reports/    data_prep_report.md design_report.md design_report_final_<RUN>.html launch_checklist.md experiment_protocol.md analysis_report.md analysis_report.html calibration_report.md
   figures/    *.png
 ```

@@ -21,6 +21,7 @@ Design MDE (relative, compare with percent_lift): <â€¦>. Estimated BAU spend: <â
 
 ## Figures
 ![cell_1](../figures/analysis_cell_1.png)
+Interactive report: [analysis_report.html](analysis_report.html) (omit if the script skipped it)
 
 ## Method
 TBR with design-aware placebo inference on <daily | weekly> data; analysis window <start> to <end>

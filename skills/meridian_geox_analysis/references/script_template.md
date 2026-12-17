@@ -96,6 +96,7 @@ print("wrote artifacts/analysis_plan.json (retrospective, not pre-registered)")
 
 import dataclasses
 import hashlib
+import importlib.util
 import json
 import logging
 import math
@@ -118,6 +119,8 @@ ADVANCED = ("n_placebo_candidates", "n_top_placebos", "min_placebo_r2",
 EXCLUDE_OUTLIER_DATES = True
 CARRY_DESIGN_EXCLUDED_DATES = False  # library default; True only if confirmed at the analysis window checkpoint
 ADVANCED_OVERRIDES = {}  # library defaults; only what the user asked, e.g. {"n_placebo_candidates": 5000}
+CURRENCY = ""  # HTML report: as in scripts/02_design.py, or from the user if there is none
+GEO_BOUNDARIES = None  # HTML report map: as in scripts/02_design.py, or from the user if there is none
 # ------------------------------------
 
 
@@ -345,6 +348,29 @@ out = {
 # Strict JSON: allow_nan=False refuses NaN and Infinity.
 (ROOT / "artifacts" / "analysis_result.json").write_text(json.dumps(out, indent=2, allow_nan=False))
 print("wrote artifacts/analysis_result.json; calibration candidate:", candidate is not None, reasons, warnings_)
+
+# The interactive HTML report (meridian_geox.visualizations; no release up to 1.0.1 has
+# it), from the same result, so its numbers match analysis_result.json. Written last,
+# so a report error loses nothing.
+if importlib.util.find_spec("meridian_geox.visualizations") is None:
+  print(f"HTML analysis report skipped: meridian-geox {geox.__version__} has no meridian_geox.visualizations")
+else:
+  try:
+    from meridian_geox.visualizations import analysis_summarizer  # pylint: disable=g-import-not-at-top
+    from meridian_geox.visualizations import maps  # pylint: disable=g-import-not-at-top
+    from meridian_geox.visualizations.templates import formatter  # pylint: disable=g-import-not-at-top
+
+    map_config, geo_names = maps.map_config_from_table(GEO_BOUNDARIES) if GEO_BOUNDARIES else (None, None)
+    html = analysis_summarizer.AnalysisSummarizer(
+        geo_metadata=geo_names, map_config=map_config, currency_symbol=CURRENCY).summarize(
+            result,
+            data=data,  # its spend columns add the observed spend lines
+            response_is_value=plan["primary_kpi"]["kpi_type"] == "revenue",  # lead with iROAS
+        )
+    report = formatter.write_html(html, "analysis_report.html", str(ROOT / "reports"))
+    print("HTML analysis report:", pathlib.Path(report).resolve())
+  except Exception as e:  # pylint: disable=broad-exception-caught
+    print(f"HTML analysis report failed ({type(e).__name__}: {e}); every other output is saved: report it")
 ```
 
 Notes:
@@ -377,5 +403,9 @@ Notes:
 *   **`ADVANCED_OVERRIDES`:** only for settings the user asked to change; they
     change the statistics. The script records them in `analysis_settings` and
     `overridden_settings`, and the report labels the run (e.g. fast profile).
+*   **HTML report:** written last, after `analysis_result.json` and from the
+    same `result`, so its numbers match it; a report error is printed and loses
+    nothing. Releases without `meridian_geox.visualizations` (up to 1.0.1) skip
+    it with a message.
 *   Never edit `locked_design.json`; any window change is a change-control
     deviation recorded in `analysis_plan.json` before re-running.

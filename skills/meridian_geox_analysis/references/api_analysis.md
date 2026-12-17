@@ -32,6 +32,40 @@ distinct placebos may remain.
 `QualityCheckConfig.exclude_outlier_dates` applies at analysis (pretest dates);
 `exclude_geos_no_response` is design-only.
 
+## HTML report (`meridian_geox.visualizations`)
+
+No release up to 1.0.1 has `meridian_geox.visualizations`: check
+`importlib.util.find_spec("meridian_geox.visualizations")`, never the version
+number.
+
+```python
+from meridian_geox.visualizations import analysis_summarizer
+from meridian_geox.visualizations import maps
+from meridian_geox.visualizations.templates import formatter
+
+summarizer = analysis_summarizer.AnalysisSummarizer(
+    geo_metadata=None,  # {location: geo_name} (or a DataFrame) for display names
+    map_config=None,  # the geo map; without it, the report shows a note instead
+    currency_symbol="",  # prefix for spend, e.g. "$"
+)
+html = summarizer.summarize(result, data=data, response_is_value=False)  # -> str: one HTML page
+path = formatter.write_html(html, "analysis_report.html", "geox_project/reports")  # -> str
+# A boundary CSV (columns location, geo_name, geometry_geojson) -> (MapConfig, {location: geo_name}).
+# Optional region_name: "US" / "United States" selects albersUsa instead of the default mercator.
+map_config, geo_names = maps.map_config_from_table("boundaries.csv", region_name=None)
+```
+
+*   `data` is the analysis data: its spend columns add the observed spend
+    lines. `response_is_value=True` (a revenue KPI) leads with iROAS instead of
+    iCPA. `target_cpic` (optional) isn't taken from the design; leave it unset.
+*   It works with the design loaded from JSON (it falls back to `design.data`).
+*   Its verdict also reads the lift CI: a CI that includes 0 is inconclusive.
+    When the CI excludes 0 but the p-value is at or above alpha (the script's
+    `lift_p_value_disagrees_with_ci` flag), it says "No statistically
+    significant effect (the interval and the p-value disagree)".
+*   The page embeds the analysis data. It loads its chart library and fonts
+    from the internet when opened; the data stays in the file.
+
 ## Weekly data
 
 Versions with `meridian_geox.api.TimeGranularity` (no release up to 1.0.1 has

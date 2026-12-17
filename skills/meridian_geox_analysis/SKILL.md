@@ -108,8 +108,9 @@ Analyzes the locked design over the pre-registered window — once.
     raw post-test data.
 *   **Outputs:** `artifacts/analysis_data.csv`,
     `artifacts/analysis_result.json`, `reports/analysis_report.md`,
-    `figures/analysis_*.png`, `scripts/03_analyze.py`, and
-    `scripts/03b_retrospective_plan.py` for a study without a plan.
+    `reports/analysis_report.html`, `figures/analysis_*.png`,
+    `scripts/03_analyze.py`, and `scripts/03b_retrospective_plan.py` for a
+    study without a plan.
 
 ## Workflow
 
@@ -257,12 +258,22 @@ significance.
 *   `analysis_report.md` — 2 pages from
     [report_template.md](references/report_template.md). Every number must match
     `analysis_result.json`.
+*   `analysis_report.html` — the interactive report, written last by
+    `03_analyze.py` from the same result, so its numbers match
+    `analysis_result.json` ([api_analysis.md](references/api_analysis.md)). It
+    needs a `meridian-geox` release with `meridian_geox.visualizations` (no
+    release up to 1.0.1 has it); older releases skip it with a message. Copy
+    `CURRENCY` and `GEO_BOUNDARIES` from `scripts/02_design.py`, if there is
+    one, or set them from the user's input if there is no `02_design.py`. When
+    the lift CI excludes 0 but the p-value disagrees, the report says the effect
+    isn't significant: call it borderline with both numbers (step 5).
 
 ### 8. Hand-off
 
 End the stage with the case below that applies, and put a summary of the results
-with the files written (Core Principle 10), report first, in its question, or in
-your last message when it asks none.
+with the files written (Core Principle 10), reports first (the HTML report, if
+written, then `analysis_report.md`), in its question, or in your last message
+when it asks none.
 
 *   **`calibration_candidate` is set:** ask with the question tool whether to
     continue to `meridian-geox-mmm-calibration` now (default, listed first) or
