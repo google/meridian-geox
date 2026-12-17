@@ -1902,6 +1902,7 @@ class AnalysisText:
       *,
       target_icpd: Optional[float] = None,
       meets_target: Optional[bool] = None,
+      includes_zero: bool = False,
   ) -> str:
     """Returns the takeaway sentence under the cumulative efficiency chart.
 
@@ -1910,8 +1911,17 @@ class AnalysisText:
       target_icpd: Target on the same scale (`1 / target_cpic`), if set.
       meets_target: Whether `final_icpd` meets `target_icpd`. Set together with
         `target_icpd`, as in `report_data.CumulativeEfficiencySummary`.
+      includes_zero: Whether the final confidence band includes zero, as in
+        `report_data.CumulativeEfficiencySummary`. No efficiency is then
+        confirmed, so the takeaway gives no target verdict.
     """
     metric, unit = 'Cumulative iCPD', self.per_spend_unit
+    if includes_zero:
+      value = self.efficiency(final_icpd)
+      return (
+          f'{metric} is {value} {unit}, but its band includes zero: the'
+          ' efficiency is inconclusive.'
+      )
     if target_icpd is not None and meets_target is not None:
       value_digits, target_digits = icpd_pair_digits(
           final_icpd, target_icpd, meets_target=meets_target,
@@ -2628,6 +2638,13 @@ class AnalysisText:
     # Like the efficiency tile, so small iCPDs do not round to zero.
     digits = icpd_digits(point, min_digits=self.icpd_min_digits)
     low, mid, high = (format_number(v, digits) for v in (lower, point, upper))
+    # As for the lift: an interval across zero confirms no effect, so there is
+    # nothing to compare with the target.
+    if lower <= 0 <= upper:
+      return (
+          f'Point estimate: {mid} ({ci} {low} to {high}); the interval'
+          ' includes zero, so no effect can be confirmed.'
+      )
     versus = ''
     target = self._target_efficiency()
     if target is not None:

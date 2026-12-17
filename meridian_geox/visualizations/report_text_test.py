@@ -704,6 +704,12 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
         text.density_takeaway('icpd', (0.5, 0.3, math.inf), 0.9),
         'Point estimate: 0.500 (90% CI 0.300 to ∞), below your 1.000 target.',
     )
+    # As for the lift, an iCPD interval across zero confirms no effect.
+    self.assertEqual(
+        text.density_takeaway('icpd', (-1.1432, -2.9147, 0.6283), 0.9),
+        'Point estimate: -1.143 (90% CI -2.915 to 0.628); the interval'
+        ' includes zero, so no effect can be confirmed.',
+    )
     self.assertEqual(
         text.density_takeaway('lift', (0.0008, -0.0228, 0.0046), 0.9),
         'Point estimate: +0.1% (90% CI -2.3% to +0.5%); the interval includes'
@@ -733,6 +739,12 @@ class ExecutiveSummaryTextTest(parameterized.TestCase):
          ('Point estimate: 2.77 (90% CI 2.10 to 3.05), at or above your 2.00'
           ' target even in the worst case.'),
          'Point estimate: 1.50 (90% CI 1.02 to 3.05), below your 2.00 target.'],
+    )
+    # No target verdict when the value-mode iCPD interval includes zero.
+    self.assertEqual(
+        value.density_takeaway('icpd', (0.4, -0.3, 1.1), 0.9),
+        'Point estimate: 0.40 (90% CI -0.30 to 1.10); the interval includes'
+        ' zero, so no effect can be confirmed.',
     )
     self.assertEqual(
         report_text.AnalysisText(True).density_takeaway(
@@ -2149,6 +2161,60 @@ class AnalysisTextTest(parameterized.TestCase):
     self.assertEqual(
         text.cumulative_efficiency_takeaway(
             final_icpd, target_icpd=target_icpd, meets_target=meets_target
+        ),
+        expected,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'count_with_target',
+          report_text.AnalysisText(currency_symbol='$'),
+          -1.1432,
+          1.0,
+          False,
+          (
+              'Cumulative iCPD is -1.143 per $1, but its band includes zero:'
+              ' the efficiency is inconclusive.'
+          ),
+      ),
+      (
+          'count_no_target',
+          report_text.AnalysisText(currency_symbol='$'),
+          0.05,
+          None,
+          None,
+          (
+              'Cumulative iCPD is 0.050 per $1, but its band includes zero:'
+              ' the efficiency is inconclusive.'
+          ),
+      ),
+      (
+          'value_mode_with_target',
+          report_text.AnalysisText(response_is_value=True, currency_symbol='$'),
+          0.4,
+          4.0,
+          False,
+          (
+              'Cumulative iCPD is 0.40 per $1, but its band includes zero: the'
+              ' efficiency is inconclusive.'
+          ),
+      ),
+  )
+  def test_cumulative_efficiency_takeaway_band_includes_zero(
+      self,
+      text: report_text.AnalysisText,
+      final_icpd: float,
+      target_icpd: float | None,
+      meets_target: bool | None,
+      expected: str,
+  ):
+    # No target verdict when no efficiency is confirmed.
+    self.assertEqual(
+        text.cumulative_efficiency_takeaway(
+            final_icpd,
+            target_icpd=target_icpd,
+            meets_target=meets_target,
+            includes_zero=True,
         ),
         expected,
     )

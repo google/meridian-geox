@@ -286,6 +286,7 @@ def _cumulative_cell_specs(
         eff_summary.final_icpd,
         target_icpd=eff_summary.target_icpd,
         meets_target=eff_summary.meets_target,
+        includes_zero=eff_summary.includes_zero,
     )
   has_target = target_cpic is not None
   icpd_spec = summarizer_base.chart_spec(

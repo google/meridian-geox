@@ -608,6 +608,24 @@ class AnalysisCardsTest(absltest.TestCase):
         html,
     )
 
+  def test_cumulative_inconclusive_efficiency_skips_target_verdict(self):
+    # 200 ± 400 incremental conversions on 4,000 spend: the final iCPD band
+    # runs from -0.05 to 0.15, so the 1.000 target gets no verdict.
+    result = report_test_utils.make_analysis_result(
+        self.single_design,
+        observed_days=30,
+        lift=200.0,
+        half_width=400.0,
+        icpd=0.05,
+    )
+    html = self._render_cumulative_card(result, currency_symbol='$')
+    self.assertIn(
+        '→ Cumulative iCPD is 0.050 per $1, but its band includes zero: the'
+        ' efficiency is inconclusive.',
+        html,
+    )
+    self.assertNotIn('that your target CpIC implies', html)
+
   def test_cumulative_negative(self):
     negative = report_test_utils.make_analysis_result(
         self.single_design, observed_days=30, lift=-3_000.0, half_width=400.0
@@ -2057,8 +2075,13 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     result = _analysis_result(self.design, lift=100, half_width=400)
     text, html = self._details(result)
     self.assertIn('so no effect can be confirmed.', text)
-    # As on Card 1, no target verdict or line without a significant lift.
-    self.assertIn('Point estimate: 0.500 (90% CI -1.500 to 2.500).', text)
+    # As on Card 1, no target verdict or line without a significant lift; the
+    # iCPD takeaway adds the same zero-interval caveat as the lift chart.
+    self.assertIn(
+        'Point estimate: 0.500 (90% CI -1.500 to 2.500); the interval includes'
+        ' zero, so no effect can be confirmed.',
+        text,
+    )
     self.assertEqual(self._target_rules(html), {})
     titles = self._chart_titles(html)
     # As in v3: the lift and the iCPD.
@@ -2070,7 +2093,11 @@ class ExecutiveSummaryCardTest(absltest.TestCase):
     value_text, value_html = self._details(
         result, response_is_value=True, target_cpic=0.5
     )
-    self.assertIn('Point estimate: 0.50 (90% CI -1.50 to 2.50).', value_text)
+    self.assertIn(
+        'Point estimate: 0.50 (90% CI -1.50 to 2.50); the interval includes'
+        ' zero, so no effect can be confirmed.',
+        value_text,
+    )
     self.assertEqual(self._target_rules(value_html), {})
 
   def test_detailed_results_variants(self):

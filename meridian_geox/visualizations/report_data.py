@@ -3762,11 +3762,15 @@ class CumulativeEfficiencySummary:
       `target_cpic` is set.
     meets_target: Whether `final_icpd >= target_icpd` (within float tolerance),
       or `None` when `target_icpd` is unset.
+    includes_zero: Whether the confidence band includes zero at the end of the
+      window, so no efficiency is confirmed. `False` when a final bound is
+      missing.
   """
 
   final_icpd: float
   target_icpd: float | None = None
   meets_target: bool | None = None
+  includes_zero: bool = False
 
 
 def cumulative_efficiency_summary(
@@ -3806,10 +3810,14 @@ def cumulative_efficiency_summary(
       if target_icpd is None
       else final_icpd >= target_icpd * (1.0 - _GOAL_REL_TOL)
   )
+  lower = float(sliced['lower_bound'].astype(float).iloc[-1])
+  upper = float(sliced['upper_bound'].astype(float).iloc[-1])
   return CumulativeEfficiencySummary(
       final_icpd=final_icpd,
       target_icpd=target_icpd,
       meets_target=meets_target,
+      # A NaN bound compares False, so a missing band never includes zero.
+      includes_zero=lower <= 0.0 <= upper,
   )
 
 

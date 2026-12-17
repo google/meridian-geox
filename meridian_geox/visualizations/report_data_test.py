@@ -4161,6 +4161,26 @@ class CumulativeSummaryTest(parameterized.TestCase):
     self.assertEqual(summary.meets_target, meets_target)
 
   @parameterized.named_parameters(
+      ('across_zero', (-1.14, -2.91, 0.63), True),
+      ('touches_zero', (0.5, 0.0, 1.0), True),
+      ('above_zero', (2.773, 1.3, math.inf), False),
+      ('below_zero', (-0.5, -0.9, -0.1), False),
+      ('missing_bound', (0.5, math.nan, 1.0), False),
+  )
+  def test_cumulative_efficiency_summary_includes_zero(
+      self, final_row: tuple[float, float, float], includes_zero: bool
+  ):
+    # Only the final band counts, as for the cumulative lift's direction.
+    summary = report_data.cumulative_efficiency_summary(
+        self._icpd_metrics([(0.2, -0.4, 0.8), final_row]),
+        self.window,
+        target_cpic=1.0,
+    )
+    self.assertIsNotNone(summary)
+    assert summary is not None
+    self.assertEqual(summary.includes_zero, includes_zero)
+
+  @parameterized.named_parameters(
       ('positive_icpd', 2.0), ('zero_icpd', 0.0), ('negative_icpd', -0.5)
   )
   def test_cumulative_efficiency_summary_from_fixture(self, icpd: float):
