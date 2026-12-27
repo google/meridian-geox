@@ -32,8 +32,6 @@ from unittest import mock
 
 from absl.testing import absltest
 import meridian_geox
-from meridian_geox import api
-from meridian_geox import design
 from meridian_geox import validation
 from meridian_geox.visualizations import design_summarizer
 from meridian_geox.visualizations import maps
@@ -136,7 +134,7 @@ class _Rendered:
     targeting_map: Targeting map given to the summarizer.
   """
 
-  design_set: api.DesignSet
+  design_set: meridian_geox.DesignSet
   page: str
   serialized: Sequence[Any]
   targeting_map: pd.DataFrame
@@ -144,10 +142,10 @@ class _Rendered:
 
 def _summarize(
     data: pd.DataFrame,
-    design_config: api.DesignConfig,
-    constraints: api.Constraints,
+    design_config: meridian_geox.DesignConfig,
+    constraints: meridian_geox.Constraints,
     *,
-    quality_check_config: api.QualityCheckConfig | None = None,
+    quality_check_config: meridian_geox.QualityCheckConfig | None = None,
     **summarize_kwargs: Any,
 ) -> _Rendered:
   """Runs the design on `data` and renders its report with every input.
@@ -165,11 +163,11 @@ def _summarize(
   Returns:
     The design set and its report.
   """
-  design_set = design.run_design(
+  design_set = meridian_geox.run_design(
       data,
       design_config,
       constraints,
-      quality_check_config or api.QualityCheckConfig(),
+      quality_check_config or meridian_geox.QualityCheckConfig(),
   )
   geos = sorted(data['location'].unique())
   map_config, names = maps.map_config_from_table(
@@ -361,7 +359,7 @@ def _csv_rows(payload: str) -> list[dict[str, str]]:
 
 
 def _geo_groups(
-    candidate: api.Design, cell_groups: Mapping[str, str]
+    candidate: meridian_geox.Design, cell_groups: Mapping[str, str]
 ) -> dict[str, str]:
   """Group of each geo of a design, as the geo exports name it.
 
@@ -549,7 +547,7 @@ class DesignReportE2ETest(absltest.TestCase):
 
   def test_single_cell_holdback_with_kept_quality_flags(self):
     data = _example_data('example_design_data_single_cell.csv')
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(days=30),
         design_output_count=3,
         n_candidates=200,
@@ -557,8 +555,10 @@ class DesignReportE2ETest(absltest.TestCase):
     rendered = _summarize(
         data,
         design_config,
-        api.Constraints(budget_constraint=api.Budget(budget=500_000.0)),
-        quality_check_config=api.QualityCheckConfig(
+        meridian_geox.Constraints(
+            budget_constraint=meridian_geox.Budget(budget=500_000.0)
+        ),
+        quality_check_config=meridian_geox.QualityCheckConfig(
             exclude_geos_no_response=False, exclude_outlier_dates=False
         ),
         test_start='2020-04-01',
@@ -576,10 +576,12 @@ class DesignReportE2ETest(absltest.TestCase):
     namespace = {'geox': meridian_geox, 'pd': pd}
     suggested = eval(copies[0], namespace)  # pylint: disable=eval-used
     self.assertEqual(
-        api.Constraints(
+        meridian_geox.Constraints(
             excluded_geos={_FLAGGED_GEO},
             excluded_dates={_OUTLIER_DATE},
-            budget_constraint={'cell_1': api.Budget(budget=500_000.0)},
+            budget_constraint={
+                'cell_1': meridian_geox.Budget(budget=500_000.0)
+            },
         ),
         suggested,
     )
@@ -591,20 +593,20 @@ class DesignReportE2ETest(absltest.TestCase):
     cell_groups = {'cell_1': 'Treatment 1', 'cell_2': 'Treatment 2'}
     rendered = _summarize(
         _example_data('example_design_data_multi_cell_go_dark_heavy_up.csv'),
-        api.DesignConfig(
+        meridian_geox.DesignConfig(
             experiment_duration=datetime.timedelta(days=30),
             experiment_types={
-                'cell_1': api.ExperimentType.GO_DARK,
-                'cell_2': api.ExperimentType.HEAVY_UP,
+                'cell_1': meridian_geox.ExperimentType.GO_DARK,
+                'cell_2': meridian_geox.ExperimentType.HEAVY_UP,
             },
             cell_count=2,
             design_output_count=3,
             n_candidates=200,
         ),
-        api.Constraints(
+        meridian_geox.Constraints(
             budget_constraint={
-                'cell_1': api.Budget(budget_pct=-1.0),
-                'cell_2': api.Budget(budget_pct=1.0),
+                'cell_1': meridian_geox.Budget(budget_pct=-1.0),
+                'cell_2': meridian_geox.Budget(budget_pct=1.0),
             },
             max_conversions_percent=0.3,
         ),
@@ -618,15 +620,15 @@ class DesignReportE2ETest(absltest.TestCase):
   def test_weekly_holdback(self):
     rendered = _summarize(
         _weekly_data(),
-        api.DesignConfig(
+        meridian_geox.DesignConfig(
             experiment_duration=datetime.timedelta(weeks=4),
-            time_granularity=api.TimeGranularity.WEEKLY,
+            time_granularity=meridian_geox.TimeGranularity.WEEKLY,
             design_output_count=3,
             n_candidates=200,
             n_ranked_candidates=20,
         ),
-        api.Constraints(
-            budget_constraint=api.Budget(budget=500_000.0),
+        meridian_geox.Constraints(
+            budget_constraint=meridian_geox.Budget(budget=500_000.0),
             max_conversions_percent=0.4,
         ),
         test_start='2023-04-23',
