@@ -19,9 +19,6 @@ import math
 import os
 from absl.testing import absltest
 import meridian_geox
-from meridian_geox import analysis
-from meridian_geox import api
-from meridian_geox import design
 import pandas as pd
 
 
@@ -45,23 +42,25 @@ class SingleCellE2ETest(absltest.TestCase):
     design_data['location'] = design_data['location'].astype(str)
 
     # 2. Run single cell experiment design.
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(days=30),
-        experiment_types=api.ExperimentType.HOLDBACK,
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        experiment_types=meridian_geox.ExperimentType.HOLDBACK,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.STRATIFIED_SAMPLING,
         cost_per_incremental_conversion=1,
         cell_count=1,
         design_output_count=5,
         n_candidates=1000,
     )
 
-    constraints = api.Constraints(
+    constraints = meridian_geox.Constraints(
         excluded_geos={'105'},
-        budget_constraint=api.Budget(budget=500000),
+        budget_constraint=meridian_geox.Budget(budget=500000),
         max_conversions_percent=0.3,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
 
     self.assertNotEmpty(design_set.designs)
     design_id = design_set.design_metrics.design_id.iloc[0]
@@ -112,23 +111,25 @@ class SingleCellE2ETest(absltest.TestCase):
     ] *= 99999.0
 
     # 2. Run single cell experiment design.
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(days=30),
-        experiment_types=api.ExperimentType.HOLDBACK,
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        experiment_types=meridian_geox.ExperimentType.HOLDBACK,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.STRATIFIED_SAMPLING,
         cost_per_incremental_conversion=1,
         cell_count=1,
         design_output_count=5,
         n_candidates=1000,
     )
 
-    constraints = api.Constraints(
+    constraints = meridian_geox.Constraints(
         excluded_geos={'105'},
-        budget_constraint=api.Budget(budget=500000),
+        budget_constraint=meridian_geox.Budget(budget=500000),
         max_conversions_percent=0.3,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
 
     self.assertNotEmpty(design_set.designs)
     design_id = design_set.design_metrics.design_id.iloc[0]
@@ -180,23 +181,25 @@ class SingleCellE2ETest(absltest.TestCase):
     design_data['location'] = design_data['location'].astype(str)
 
     # 2. Run single cell experiment design.
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(days=30),
-        experiment_types=api.ExperimentType.HOLDBACK,
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+        experiment_types=meridian_geox.ExperimentType.HOLDBACK,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.RANDOM,
         cost_per_incremental_conversion=1,
         cell_count=1,
         design_output_count=5,
         n_candidates=1000,
     )
 
-    constraints = api.Constraints(
+    constraints = meridian_geox.Constraints(
         excluded_geos={'105'},
-        budget_constraint=api.Budget(budget=500000),
+        budget_constraint=meridian_geox.Budget(budget=500000),
         max_conversions_percent=0.3,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
 
     self.assertNotEmpty(design_set.designs)
     design_id = design_set.design_metrics.design_id.iloc[0]
@@ -239,16 +242,16 @@ class SingleCellE2ETest(absltest.TestCase):
         'example_design_stratified_sampling_holdback.json'
     )
     with open(json_path, 'r') as f:
-      selected_design = api.Design.load_from_json(f.read())
+      selected_design = meridian_geox.Design.load_from_json(f.read())
 
     # 3. Run single cell experiment analysis.
-    analysis_config = api.AnalysisConfig(
+    analysis_config = meridian_geox.AnalysisConfig(
         design=selected_design,
         analysis_start_date=pd.to_datetime('2020-04-01'),
         analysis_end_date=pd.to_datetime('2020-04-30'),
     )
 
-    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    analysis_result = meridian_geox.analyze(analysis_data, analysis_config)
     self.assertIn('cell_1', analysis_result.results)
 
     metrics = analysis_result.results['cell_1']
@@ -281,16 +284,16 @@ class SingleCellE2ETest(absltest.TestCase):
         'example_design_stratified_sampling_holdback.json'
     )
     with open(json_path, 'r') as f:
-      selected_design = api.Design.load_from_json(f.read())
+      selected_design = meridian_geox.Design.load_from_json(f.read())
 
     # 3. Run single cell experiment analysis.
-    analysis_config = api.AnalysisConfig(
+    analysis_config = meridian_geox.AnalysisConfig(
         design=selected_design,
         analysis_start_date=pd.to_datetime('2020-04-01'),
         analysis_end_date=pd.to_datetime('2020-04-30'),
     )
 
-    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    analysis_result = meridian_geox.analyze(analysis_data, analysis_config)
     self.assertIn('cell_1', analysis_result.results)
 
     # Validate that quality checks automatically excluded the bad data.
@@ -339,30 +342,32 @@ class SingleCellE2ETest(absltest.TestCase):
     ] *= 99999.0
 
     # 2. Run single cell experiment design.
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(days=30),
-        experiment_types=api.ExperimentType.HOLDBACK,
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        experiment_types=meridian_geox.ExperimentType.HOLDBACK,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.STRATIFIED_SAMPLING,
         cost_per_incremental_conversion=1,
         cell_count=1,
         design_output_count=5,
         n_candidates=500,
     )
 
-    constraints = api.Constraints(
+    constraints = meridian_geox.Constraints(
         excluded_geos={'105'},
-        budget_constraint=api.Budget(budget=500000),
+        budget_constraint=meridian_geox.Budget(budget=500000),
         max_conversions_percent=0.3,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
 
     design_id = design_set.design_metrics.design_id.iloc[0]
     selected_design = design_set.designs[design_id]
 
     # 3. Serialize and deserialize
     design_json = selected_design.export_to_json()
-    loaded_design = api.Design.load_from_json(design_json)
+    loaded_design = meridian_geox.Design.load_from_json(design_json)
 
     # Validate that quality checks automatically excluded the bad data in
     # design.
@@ -374,13 +379,13 @@ class SingleCellE2ETest(absltest.TestCase):
     ] *= 99999.0
 
     # 5. Run single cell experiment analysis.
-    analysis_config = api.AnalysisConfig(
+    analysis_config = meridian_geox.AnalysisConfig(
         design=loaded_design,
         analysis_start_date=pd.to_datetime('2020-04-01'),
         analysis_end_date=pd.to_datetime('2020-04-30'),
     )
 
-    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    analysis_result = meridian_geox.analyze(analysis_data, analysis_config)
     self.assertIn('cell_1', analysis_result.results)
 
     self.assertIsNotNone(analysis_result.quality_check_result)
@@ -422,23 +427,25 @@ class SingleCellE2ETest(absltest.TestCase):
     full_data = pd.DataFrame(rows)
     design_data = full_data[full_data['date'] < dates[16]].copy()
 
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(weeks=4),
         time_granularity=meridian_geox.TimeGranularity.WEEKLY,
-        experiment_types=api.ExperimentType.HOLDBACK,
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        experiment_types=meridian_geox.ExperimentType.HOLDBACK,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.STRATIFIED_SAMPLING,
         cost_per_incremental_conversion=1.0,
         cell_count=1,
         design_output_count=3,
         n_candidates=200,
         n_ranked_candidates=20,
     )
-    constraints = api.Constraints(
-        budget_constraint=api.Budget(budget=500000.0),
+    constraints = meridian_geox.Constraints(
+        budget_constraint=meridian_geox.Budget(budget=500000.0),
         max_conversions_percent=0.4,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
     self.assertNotEmpty(design_set.designs)
 
     design_id = design_set.design_metrics.design_id.iloc[0]
@@ -447,7 +454,9 @@ class SingleCellE2ETest(absltest.TestCase):
     assert selected_design.quality_check_result is not None
     self.assertTrue(selected_design.quality_check_result.quality_metrics.empty)
 
-    loaded_design = api.Design.load_from_json(selected_design.export_to_json())
+    loaded_design = meridian_geox.Design.load_from_json(
+        selected_design.export_to_json()
+    )
     self.assertIsNotNone(loaded_design.design_config)
     assert loaded_design.design_config is not None
     self.assertEqual(
@@ -467,14 +476,14 @@ class SingleCellE2ETest(absltest.TestCase):
     analysis_data.loc[is_test_treated, 'conversions'] += 50.0
     analysis_data.loc[is_test_control, 'spend'] = 0.0
 
-    analysis_config = api.AnalysisConfig(
+    analysis_config = meridian_geox.AnalysisConfig(
         design=loaded_design,
         analysis_start_date=dates[16],
         analysis_end_date=dates[19],
         n_placebo_candidates=200,
         n_top_placebos=50,
     )
-    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    analysis_result = meridian_geox.analyze(analysis_data, analysis_config)
     self.assertIsNotNone(analysis_result.quality_check_result)
     assert analysis_result.quality_check_result is not None
     self.assertTrue(analysis_result.quality_check_result.quality_metrics.empty)
@@ -514,28 +523,30 @@ class MulticellE2ETest(absltest.TestCase):
     design_data['date'] = pd.to_datetime(design_data['date'])
     design_data['location'] = design_data['location'].astype(str)
 
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(days=30),
         experiment_types={
-            'cell_1': api.ExperimentType.GO_DARK,
-            'cell_2': api.ExperimentType.HEAVY_UP,
+            'cell_1': meridian_geox.ExperimentType.GO_DARK,
+            'cell_2': meridian_geox.ExperimentType.HEAVY_UP,
         },
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.STRATIFIED_SAMPLING,
         cell_count=2,
         design_output_count=5,
         n_candidates=1000,
     )
 
-    constraints = api.Constraints(
+    constraints = meridian_geox.Constraints(
         excluded_geos={'105'},
         budget_constraint={
-            'cell_1': api.Budget(budget_pct=-1.0),
-            'cell_2': api.Budget(budget_pct=1.0),
+            'cell_1': meridian_geox.Budget(budget_pct=-1.0),
+            'cell_2': meridian_geox.Budget(budget_pct=1.0),
         },
         max_conversions_percent=0.3,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
 
     self.assertNotEmpty(design_set.designs)
     design_id = design_set.design_metrics.design_id.iloc[0]
@@ -582,15 +593,15 @@ class MulticellE2ETest(absltest.TestCase):
         'example_multicell_design_stratified_sampling_go_dark_heavy_up.json'
     )
     with open(json_path, 'r') as f:
-      selected_design = api.Design.load_from_json(f.read())
+      selected_design = meridian_geox.Design.load_from_json(f.read())
 
-    analysis_config = api.AnalysisConfig(
+    analysis_config = meridian_geox.AnalysisConfig(
         design=selected_design,
         analysis_start_date=pd.to_datetime('2020-04-01'),
         analysis_end_date=pd.to_datetime('2020-04-30'),
     )
 
-    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    analysis_result = meridian_geox.analyze(analysis_data, analysis_config)
     self.assertIn('cell_1', analysis_result.results)
     self.assertIn('cell_2', analysis_result.results)
 
@@ -631,28 +642,30 @@ class MulticellE2ETest(absltest.TestCase):
     full_data = pd.DataFrame(rows)
     design_data = full_data[full_data['date'] < dates[16]].copy()
 
-    design_config = api.DesignConfig(
+    design_config = meridian_geox.DesignConfig(
         experiment_duration=datetime.timedelta(weeks=4),
         experiment_types={
-            'cell_1': api.ExperimentType.GO_DARK,
-            'cell_2': api.ExperimentType.HEAVY_UP,
+            'cell_1': meridian_geox.ExperimentType.GO_DARK,
+            'cell_2': meridian_geox.ExperimentType.HEAVY_UP,
         },
-        methodology=api.Methodology.TBR,
-        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        methodology=meridian_geox.Methodology.TBR,
+        geo_assignment_rule=meridian_geox.GeoAssignmentRule.STRATIFIED_SAMPLING,
         cell_count=2,
         design_output_count=3,
         n_candidates=200,
         n_ranked_candidates=20,
         time_granularity=meridian_geox.TimeGranularity.WEEKLY,
     )
-    constraints = api.Constraints(
+    constraints = meridian_geox.Constraints(
         budget_constraint={
-            'cell_1': api.Budget(budget_pct=-1.0),
-            'cell_2': api.Budget(budget_pct=1.0),
+            'cell_1': meridian_geox.Budget(budget_pct=-1.0),
+            'cell_2': meridian_geox.Budget(budget_pct=1.0),
         },
         max_conversions_percent=0.3,
     )
-    design_set = design.run_design(design_data, design_config, constraints)
+    design_set = meridian_geox.run_design(
+        design_data, design_config, constraints
+    )
     self.assertNotEmpty(design_set.designs)
 
     design_id = design_set.design_metrics.design_id.iloc[0]
@@ -661,7 +674,9 @@ class MulticellE2ETest(absltest.TestCase):
     assert selected_design.quality_check_result is not None
     self.assertTrue(selected_design.quality_check_result.quality_metrics.empty)
 
-    loaded_design = api.Design.load_from_json(selected_design.export_to_json())
+    loaded_design = meridian_geox.Design.load_from_json(
+        selected_design.export_to_json()
+    )
     self.assertIsNotNone(loaded_design.design_config)
     assert loaded_design.design_config is not None
     self.assertEqual(
@@ -686,14 +701,14 @@ class MulticellE2ETest(absltest.TestCase):
         is_test & analysis_data['location'].isin(cell_2_geos), 'conversions'
     ] += 60.0
 
-    analysis_config = api.AnalysisConfig(
+    analysis_config = meridian_geox.AnalysisConfig(
         design=loaded_design,
         analysis_start_date=dates[16],
         analysis_end_date=dates[19],
         n_placebo_candidates=200,
         n_top_placebos=50,
     )
-    analysis_result = analysis.analyze(analysis_data, analysis_config)
+    analysis_result = meridian_geox.analyze(analysis_data, analysis_config)
     self.assertIsNotNone(analysis_result.quality_check_result)
     assert analysis_result.quality_check_result is not None
     self.assertTrue(analysis_result.quality_check_result.quality_metrics.empty)
