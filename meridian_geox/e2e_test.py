@@ -611,6 +611,40 @@ class MulticellE2ETest(absltest.TestCase):
       self.assertGreaterEqual(metrics.lift.p_value, 0.0)
       self.assertLessEqual(metrics.lift.p_value, 1.0)
       self.assertIsNotNone(metrics.percent_lift.point_estimate)
+      if metrics.icpd is None or metrics.descriptive_metrics is None:
+        self.fail(f'Missing spend metrics for {cell_key}.')
+      self.assertTrue(math.isfinite(metrics.icpd.point_estimate))
+      self.assertGreater(metrics.icpd.point_estimate, 0.0)
+      bau_spend = metrics.descriptive_metrics.estimated_bau_spend
+      if bau_spend is None:
+        self.fail(f'Missing estimated_bau_spend for {cell_key}.')
+      self.assertTrue(math.isfinite(bau_spend))
+      self.assertGreater(bau_spend, 300000.0)
+
+    self.assertTrue(
+        (analysis_data['spend_cell_1'] == analysis_data['spend_cell_2']).all()
+    )
+    is_test = analysis_data['date'] >= pd.to_datetime('2020-04-01')
+    pre_spend = analysis_data[~is_test].groupby('location')['spend_cell_1']
+    test_spend = analysis_data[is_test].groupby('location')['spend_cell_1']
+    pre_mean = pre_spend.mean()
+    test_mean = test_spend.mean()
+    ctrl = sorted(selected_design.control_geos)
+    ctrl_trend = float(test_mean.loc[ctrl].sum() / pre_mean.loc[ctrl].sum())
+    self.assertGreater(ctrl_trend, 0.0)
+    cell_1_geos = sorted(selected_design.designs['cell_1'].treatment_geos)
+    self.assertTrue((test_mean.loc[cell_1_geos] == 0.0).all())
+    cell_2_geos = sorted(selected_design.designs['cell_2'].treatment_geos)
+    self.assertTrue(
+        (
+            test_mean.loc[cell_2_geos] > pre_mean.loc[cell_2_geos] * ctrl_trend
+        ).all()
+    )
+    cell_2_ratio = float(
+        test_mean.loc[cell_2_geos].sum()
+        / (pre_mean.loc[cell_2_geos].sum() * ctrl_trend)
+    )
+    self.assertAlmostEqual(cell_2_ratio, 2.0, delta=0.1)
 
   def test_multicell_weekly_design_and_analysis(self):
     dates = pd.date_range('2023-01-01', periods=20, freq='7D')
