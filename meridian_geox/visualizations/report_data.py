@@ -4047,7 +4047,7 @@ def geo_csv_rows(
 
 def _format_location(value: Any) -> str:
   """Converts a non-null location value to a stripped string ID."""
-  if isinstance(value, (float, np.floating)) and value.is_integer():
+  if isinstance(value, (float, np.floating)) and value.is_integer():  # pyrefly: ignore[missing-attribute]
     return str(int(value))
   return str(value).strip()
 
