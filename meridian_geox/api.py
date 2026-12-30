@@ -197,6 +197,28 @@ class Methodology(enum.Enum):
   SDID = 2
 
 
+# Default candidate and placebo counts. SDID uses fewer because each candidate
+# requires an iterative fit.
+DEFAULT_N_CANDIDATES: Mapping[Methodology, int] = types.MappingProxyType({
+    Methodology.TBR: 100_000,
+    Methodology.SDID: 10_000,
+})
+
+
+def _field_was_provided(cls: type[Any], data: Any, field_name: str) -> bool:
+  """Returns whether `field_name` was explicitly supplied in raw input data."""
+  if isinstance(data, Mapping):
+    return field_name in data
+  if not hasattr(data, "kwargs") or not hasattr(data, "args"):
+    return True
+  if field_name in (data.kwargs or ()):
+    return True
+  pos_fields = [
+      f.name for f in dataclasses.fields(cls) if f.init and not f.kw_only
+  ]
+  return len(data.args) > pos_fields.index(field_name)
+
+
 class TestType(enum.Enum):
   ONE_SIDED = 1
   TWO_SIDED = 2
@@ -299,6 +321,19 @@ class DesignConfig:
   # design, it will be applied to all Holdback cells.
   cost_per_incremental_conversion: Union[float, dict[str, float]] = 1.0
 
+  @pydantic.model_validator(mode="wrap")
+  @classmethod
+  def _default_n_candidates(
+      cls: type["DesignConfig"],
+      data: Any,
+      handler: pydantic.ModelWrapValidatorHandler["DesignConfig"],
+  ) -> "DesignConfig":
+    """Sets n_candidates from the methodology when omitted."""
+    config = handler(data)
+    if not _field_was_provided(cls, data, "n_candidates"):
+      config.n_candidates = DEFAULT_N_CANDIDATES[config.methodology]
+    return config
+
   @pydantic.model_validator(mode="after")
   def _normalize(self) -> "DesignConfig":
     """Normalizes the config to a standard format."""
@@ -322,7 +357,12 @@ class DesignConfig:
   # stops once this many valid draws are collected, counting copies, so fewer
   # may remain. With RANDOM geo assignment, all candidates are enumerated if
   # there are at most this many.
-  n_candidates: Annotated[int, pydantic.Field(gt=0)] = 100_000
+  # When omitted, `_default_n_candidates` sets DEFAULT_N_CANDIDATES for
+  # `methodology` (TBR below is only the static default keeping it optional;
+  # `dataclasses.replace` preserves the old value).
+  n_candidates: Annotated[int, pydantic.Field(gt=0)] = DEFAULT_N_CANDIDATES[
+      Methodology.TBR
+  ]
   # Number of fully scored candidates.
   n_ranked_candidates: Annotated[int, pydantic.Field(gt=0)] = 100
   max_candidate_generation_retries: Annotated[int, pydantic.Field(gt=0)] = 10
@@ -474,6 +514,25 @@ class AnalysisConfig:
   # If not provided, will be inferred from the design config.
   test_type: Optional[TestType] = None
 
+  @pydantic.model_validator(mode="wrap")
+  @classmethod
+  def _default_n_placebo_candidates(
+      cls: type["AnalysisConfig"],
+      data: Any,
+      handler: pydantic.ModelWrapValidatorHandler["AnalysisConfig"],
+  ) -> "AnalysisConfig":
+    """Sets n_placebo_candidates from the effective methodology when omitted."""
+    config = handler(data)
+    if not _field_was_provided(cls, data, "n_placebo_candidates"):
+      design_config = config.design.design_config
+      methodology = config.methodology or (
+          design_config.methodology
+          if design_config is not None
+          else Methodology.TBR
+      )
+      config.n_placebo_candidates = DEFAULT_N_CANDIDATES[methodology]
+    return config
+
   @pydantic.model_validator(mode="after")
   def validate_dates(self) -> "AnalysisConfig":
     """Validates the pretest and test date ranges."""
@@ -495,7 +554,12 @@ class AnalysisConfig:
   # Sampling stops once this many valid draws are collected, counting copies,
   # so fewer may remain. With RANDOM geo assignment, all placebo candidates are
   # enumerated if there are at most this many.
-  n_placebo_candidates: Annotated[int, pydantic.Field(gt=0)] = 100_000
+  # When omitted, `_default_n_placebo_candidates` sets DEFAULT_N_CANDIDATES
+  # for `methodology`, else the design's (TBR below is only the static default
+  # keeping it optional; `dataclasses.replace` preserves the old value).
+  n_placebo_candidates: Annotated[int, pydantic.Field(gt=0)] = (
+      DEFAULT_N_CANDIDATES[Methodology.TBR]
+  )
   # Number of top valid placebo candidates used for analysis.
   n_top_placebos: Annotated[int, pydantic.Field(gt=0)] = 500
   # Minimum out-of-sample R-squared score required for a placebo design to be
@@ -510,6 +574,8 @@ class AnalysisConfig:
   # ceil(1 / alpha) - 1 placebos, or ceil(1 / (2 * alpha)) - 1 if one-sided.
   # One-sided tests assume a null distribution symmetric around zero.
   use_absolute_placebo_statistics: bool = False
+  # Counterfactual methodology for analysis; defaults to the design's.
+  methodology: Optional[Methodology] = None
 
 
 @dataclasses.dataclass

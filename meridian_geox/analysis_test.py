@@ -2257,6 +2257,166 @@ class AnalysisTest(parameterized.TestCase):
     self.assertGreater(metrics.descriptive_metrics.estimated_bau_spend, 0.0)
     self.assertLen(metrics.counterfactual_conversions, 15)
 
+  def test_analyze_methodology_override_unregistered_fails_fast(self):
+    data = self._create_sample_data(n_days=11, n_geos=4)
+    study_design = api.Design(
+        designs={
+            'cell_1': api.PerCellDesign(
+                treatment_geos={'G1'},
+                minimum_detectable_effect=0.1,
+                design_implied_cpic=0.0,
+                p_value=0.5,
+                budget=1000.0,
+            )
+        },
+        control_geos={'G2', 'G3', 'G4'},
+        excluded_geos=set(),
+        design_config=api.DesignConfig(
+            n_candidates=10,
+            experiment_duration=datetime.timedelta(days=2),
+            methodology=api.Methodology.TBR,
+        ),
+        constraints=api.Constraints(),
+    )
+    config = api.AnalysisConfig(
+        design=study_design,
+        analysis_start_date=pd.Timestamp('2024-01-07'),
+        analysis_end_date=pd.Timestamp('2024-01-11'),
+        methodology=api.Methodology.SDID,
+    )
+
+    mock_placebos = self.enter_context(
+        absltest.mock.patch.object(
+            analysis, '_get_placebo_masks', autospec=True
+        )
+    )
+    with self.assertRaisesRegex(
+        ValueError, r'Unsupported methodology: Methodology\.SDID'
+    ):
+      analysis.analyze(data, config)
+    mock_placebos.assert_not_called()
+
+  def test_analyze_methodology_override_sdid_design_runs_tbr(self):
+    data = self._create_sample_data(n_days=15, n_geos=6)
+    design_config = api.DesignConfig(
+        n_candidates=20,
+        experiment_duration=datetime.timedelta(days=3),
+        methodology=api.Methodology.SDID,
+        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+        seed=42,
+    )
+    study_design = api.Design(
+        designs={
+            'cell_1': api.PerCellDesign(
+                treatment_geos={'G1', 'G2'},
+                minimum_detectable_effect=0.1,
+                design_implied_cpic=0.0,
+                p_value=0.5,
+                budget=1000.0,
+            )
+        },
+        control_geos={f'G{i}' for i in range(3, 7)},
+        excluded_geos=set(),
+        design_config=design_config,
+        constraints=api.Constraints(max_conversions_percent=0.5),
+        data=data,
+    )
+    config = api.AnalysisConfig(
+        design=study_design,
+        analysis_start_date=pd.Timestamp('2024-01-11'),
+        analysis_end_date=pd.Timestamp('2024-01-15'),
+        methodology=api.Methodology.TBR,
+        n_placebo_candidates=10,
+        n_top_placebos=2,
+        min_placebo_count_error=2,
+    )
+
+    result = analysis.analyze(data, config)
+
+    self.assertIn('cell_1', result.results)
+    self.assertEqual(design_config.methodology, api.Methodology.SDID)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='random',
+          rule=api.GeoAssignmentRule.RANDOM,
+          generator_name='get_random_candidates',
+      ),
+      dict(
+          testcase_name='stratified',
+          rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+          generator_name='get_stratified_sampling_candidates',
+      ),
+  )
+  def test_get_placebo_masks_forwards_methodology_to_generator(
+      self, rule, generator_name
+  ):
+    mock_methodology = absltest.mock.create_autospec(
+        base.CounterfactualMethodology, instance=True
+    )
+    mock_methodology.get_r2.return_value = jnp.array([[0.9], [0.8]])
+    mock_prepare = self.enter_context(
+        absltest.mock.patch.object(
+            analysis.design, 'prepare_data', autospec=True
+        )
+    )
+    mock_prepare.return_value = analysis.design.ProcessedData(
+        selection_train=jnp.zeros((10, 2)),
+        selection_eval=jnp.zeros((5, 2)),
+        estimation_train=jnp.zeros((10, 2)),
+        estimation_eval=jnp.zeros((5, 2)),
+        training_period=[pd.Timestamp('2024-01-01')],
+        filtered_data=pd.DataFrame(),
+        selection_train_spend={},
+    )
+    mock_generator = self.enter_context(
+        absltest.mock.patch.object(
+            analysis.generate_candidates, generator_name, autospec=True
+        )
+    )
+    mock_generator.return_value = jnp.array([[1.0, 0.0], [0.0, 1.0]])
+
+    design_config = api.DesignConfig(
+        n_candidates=2,
+        experiment_duration=datetime.timedelta(days=1),
+        geo_assignment_rule=rule,
+    )
+    design_obj = api.Design(
+        designs={},
+        control_geos=set(),
+        excluded_geos=set(),
+        geo_stratum_labels=jnp.array([0, 0, 1, 1]),
+        data=pd.DataFrame(
+            {api.LOCATION: [], api.DATE: [], api.CONVERSIONS: []}
+        ),
+    )
+    config = api.AnalysisConfig(
+        design=design_obj,
+        analysis_start_date=pd.Timestamp('2024-01-16'),
+        analysis_end_date=pd.Timestamp('2024-01-20'),
+        n_placebo_candidates=2,
+        n_top_placebos=2,
+        min_placebo_r2=0.0,
+        min_placebo_count_warning=0,
+        min_placebo_count_error=0,
+    )
+
+    analysis._get_placebo_masks(
+        design_obj=design_obj,
+        treatment=analysis.TreatmentMask(
+            geos=['G1', 'G2'], mask=jnp.array([1.0, 1.0, 0.0, 0.0])
+        ),
+        design_config=design_config,
+        analysis_config=config,
+        key=jax.random.key(0),
+        methodology=mock_methodology,
+    )
+
+    mock_generator.assert_called_once()
+    self.assertIs(
+        mock_generator.call_args.kwargs['methodology'], mock_methodology
+    )
+
 
 if __name__ == '__main__':
   absltest.main()
