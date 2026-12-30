@@ -1123,6 +1123,94 @@ class DesignTest(parameterized.TestCase):
     self.assertEqual(result.design_metrics.iloc[1]['design_id'], d1_id)
     self.assertEqual(result.design_metrics.iloc[1]['mde'], 0.8)
 
+  def test_compare_designs_skips_failing_config(self):
+    config1 = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5),
+        experiment_types=api.ExperimentType.HOLDBACK,
+        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+        seed=42,
+    )
+    config2 = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5),
+        experiment_types=api.ExperimentType.HOLDBACK,
+        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        seed=43,
+    )
+    d2 = api.Design(
+        designs={
+            'cell_1': api.PerCellDesign(
+                treatment_geos={'geo_3'},
+                minimum_detectable_effect=0.7,
+                design_implied_cpic=1.43,
+                p_value=0.5,
+                budget=1000.0,
+            )
+        },
+        control_geos={'geo_4'},
+        excluded_geos=set(),
+    )
+    ds2 = api.DesignSet(
+        designs={'d2': d2},
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd2',
+            'cell': 'cell_1',
+            'mde': 0.7,
+            'design_methodology': 'STRATIFIED_SAMPLING-TBR',
+        }]),
+    )
+
+    with (
+        mock.patch.object(
+            design,
+            'run_design',
+            side_effect=[ValueError('aa failed'), ds2],
+        ) as mock_run,
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      result = design.compare_designs(
+          pd.DataFrame(),
+          [(config1, api.Constraints()), (config2, api.Constraints())],
+      )
+
+    self.assertEqual(mock_run.call_count, 2)
+    self.assertEqual(list(result.designs.keys()), ['d2'])
+    self.assertTrue(
+        any(
+            'Skipping config 0 (RANDOM-TBR): aa failed' in msg
+            for msg in logs.output
+        ),
+        logs.output,
+    )
+
+  def test_compare_designs_all_configs_fail_raises(self):
+    config1 = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5),
+        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+    )
+    config2 = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5),
+        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+    )
+
+    with mock.patch.object(
+        design,
+        'run_design',
+        side_effect=[ValueError('r2 failed'), ValueError('aa failed')],
+    ):
+      with self.assertRaisesRegex(
+          ValueError,
+          r'Config 0 \(RANDOM-TBR\): r2 failed; '
+          r'Config 1 \(STRATIFIED_SAMPLING-TBR\): aa failed',
+      ):
+        design.compare_designs(
+            pd.DataFrame(),
+            [(config1, api.Constraints()), (config2, api.Constraints())],
+        )
+
+  def test_compare_designs_empty_requirements_raises(self):
+    with self.assertRaisesRegex(ValueError, 'No design sets to concatenate.'):
+      design.compare_designs(pd.DataFrame(), [])
+
   @parameterized.named_parameters(
       dict(
           testcase_name='holdback',

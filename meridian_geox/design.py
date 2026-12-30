@@ -686,11 +686,23 @@ def compare_designs(
     design_requirements: list[tuple[api.DesignConfig, api.Constraints]],
     design_output_count: int = 10,
 ) -> api.DesignSet:
-  """Compares designs based on different design configurations."""
-  design_sets = [
-      run_design(data, config, constraints)
-      for config, constraints in design_requirements
-  ]
+  """Compares designs based on different design configurations.
+
+  Configurations that raise `ValueError` are skipped with a warning so
+  remaining configurations can still be compared.
+  """
+  design_sets = []
+  failures = []
+  for idx, (config, constraints) in enumerate(design_requirements):
+    try:
+      design_sets.append(run_design(data, config, constraints))
+    except ValueError as err:
+      label = f'{config.geo_assignment_rule.name}-{config.methodology.name}'
+      logging.warning('Skipping config %d (%s): %s', idx, label, err)
+      failures.append(f'Config {idx} ({label}): {err}')
+
+  if not design_sets and failures:
+    raise ValueError('; '.join(failures))
 
   return concat_design_reports(
       design_sets, design_output_count=design_output_count
