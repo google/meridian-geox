@@ -299,6 +299,9 @@ class ApiTest(parameterized.TestCase):
     )
     self.assertEqual(weekly_config.time_granularity, api.TimeGranularity.WEEKLY)
 
+  def test_no_valid_candidates_error_is_value_error(self):
+    self.assertTrue(issubclass(api.NoValidCandidatesError, ValueError))
+
 
 if __name__ == '__main__':
   absltest.main()

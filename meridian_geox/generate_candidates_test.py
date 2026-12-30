@@ -1000,6 +1000,80 @@ class GenerateCandidatesTest(parameterized.TestCase):
     mock_check.assert_not_called()
     np.testing.assert_array_equal(mask, jnp.ones(4, dtype=bool))
 
+  @parameterized.named_parameters(
+      dict(testcase_name='default', error_cls=None, expected_exc=ValueError),
+      dict(
+          testcase_name='custom',
+          error_cls=api.NoValidCandidatesError,
+          expected_exc=api.NoValidCandidatesError,
+      ),
+  )
+  def test_combine_valid_batches_empty_error_cls(self, error_cls, expected_exc):
+    kwargs = {} if error_cls is None else {'error_cls': error_cls}
+    with self.assertRaisesRegex(
+        expected_exc, 'Could not find enough valid candidates'
+    ) as ctx:
+      generate_candidates._combine_valid_batches([], n_designs=5, **kwargs)
+    self.assertIs(type(ctx.exception), expected_exc)
+
+  @parameterized.named_parameters(
+      dict(
+          testcase_name='default_empty',
+          conversions=[1.0, 1.0, 10.0, 10.0, 10.0, 10.0],
+          constraints=api.Constraints(
+              max_conversions_percent=0.5, included_control_geos={'G00', 'G01'}
+          ),
+          error_cls=None,
+          expected_exc=ValueError,
+          expected_msg='Could not find enough valid candidates',
+      ),
+      dict(
+          testcase_name='custom_empty',
+          conversions=[1.0, 1.0, 10.0, 10.0, 10.0, 10.0],
+          constraints=api.Constraints(
+              max_conversions_percent=0.5, included_control_geos={'G00', 'G01'}
+          ),
+          error_cls=api.NoValidCandidatesError,
+          expected_exc=api.NoValidCandidatesError,
+          expected_msg='Could not find enough valid candidates',
+      ),
+      dict(
+          testcase_name='too_few_treated',
+          conversions=[10.0] * 6,
+          constraints=api.Constraints(max_conversions_percent=0.3),
+          error_cls=api.NoValidCandidatesError,
+          expected_exc=api.NoValidCandidatesError,
+          expected_msg='minimum treatment geos per cell',
+      ),
+      dict(
+          testcase_name='too_few_control',
+          conversions=[10.0] * 3,
+          constraints=api.Constraints(max_conversions_percent=0.7),
+          error_cls=api.NoValidCandidatesError,
+          expected_exc=api.NoValidCandidatesError,
+          expected_msg='Not enough geos.',
+      ),
+  )
+  def test_random_candidates_error_cls(
+      self, conversions, constraints, error_cls, expected_exc, expected_msg
+  ):
+    design_config = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=1),
+        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+        n_candidates=100,
+    )
+    kwargs = {} if error_cls is None else {'error_cls': error_cls}
+    with self.assertRaisesRegex(expected_exc, expected_msg) as ctx:
+      generate_candidates.get_random_candidates(
+          filtered_data=_conversions_data(conversions),
+          design_config=design_config,
+          constraints=constraints,
+          key=jax.random.key(0),
+          selection_train=jnp.zeros((1, len(conversions))),
+          **kwargs,
+      )
+    self.assertIs(type(ctx.exception), expected_exc)
+
 
 if __name__ == '__main__':
   absltest.main()

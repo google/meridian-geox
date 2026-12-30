@@ -84,6 +84,7 @@ def filter_by_r2(
     error_message: str,
     warning_message: str,
     cell_names: Optional[list[str]] = None,
+    error_cls: type[ValueError] = ValueError,
 ) -> jnp.ndarray:
   """Filters candidates based on R2 scores and checks counts.
 
@@ -98,13 +99,16 @@ def filter_by_r2(
     warning_message: Warning message template.
     cell_names: Optional list of cell names, matching the second dimension of
       r2_scores.
+    error_cls: Exception class raised when fewer than `min_count_error`
+      candidates pass. Defaults to `ValueError`.
 
   Returns:
     A boolean mask indicating which candidates passed.
 
   Raises:
-    ValueError: If r2_scores has more than 2 dimensions, or if the
-      number of passing candidates is less than min_count_error.
+    ValueError: If r2_scores has more than 2 dimensions, or if the number of
+      passing candidates is less than min_count_error (raised as `error_cls`
+      when provided).
   """
   if r2_scores.ndim == 1:
     valid_mask = r2_scores >= min_r2
@@ -133,7 +137,7 @@ def filter_by_r2(
     cell_details = " (" + ", ".join(details) + ")"
 
   if count < min_count_error:
-    raise ValueError(
+    raise error_cls(
         error_message.format(
             count=count,
             min_r2=min_r2,

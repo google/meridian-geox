@@ -177,6 +177,10 @@ class DataSchema(pa.DataFrameModel):
   )
 
 
+class NoValidCandidatesError(ValueError):
+  """Raised when no valid candidates remain for a search or filter."""
+
+
 class ExperimentType(enum.Enum):
   HOLDBACK = 1
   GO_DARK = 2

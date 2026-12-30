@@ -235,7 +235,9 @@ def _filter_results_by_aa_test(
   n_passing = int(jnp.sum(is_valid_aa))
 
   if n_passing == 0:
-    raise ValueError('No designs passed the A/A test (p >= alpha).')
+    raise api.NoValidCandidatesError(
+        'No designs passed the A/A test (p >= alpha).'
+    )
 
   if n_passing < design_config.design_output_count:
     logging.warning(
@@ -281,6 +283,7 @@ def _filter_results_by_min_r2(
           ' Returning all of them.'
       ),
       cell_names=cell_names,
+      error_cls=api.NoValidCandidatesError,
   )
 
   return ScoredCandidates(
@@ -590,6 +593,7 @@ def run_design(
         selection_train=processed_data.selection_train,
         selection_train_spend=processed_data.selection_train_spend,
         methodology=methodology,
+        error_cls=api.NoValidCandidatesError,
     )
   elif (
       design_config.geo_assignment_rule
@@ -611,6 +615,7 @@ def run_design(
             key=sampling_key,
             selection_train_spend=processed_data.selection_train_spend,
             methodology=methodology,
+            error_cls=api.NoValidCandidatesError,
         )
     )
   else:
@@ -619,7 +624,7 @@ def run_design(
     )
 
   if len(candidates) < 2:
-    raise ValueError(
+    raise api.NoValidCandidatesError(
         'At least 2 distinct valid candidates are needed to estimate the'
         f' minimum detectable effect, but found {len(candidates)}. Consider'
         ' relaxing constraints.'
@@ -686,11 +691,40 @@ def compare_designs(
     design_requirements: list[tuple[api.DesignConfig, api.Constraints]],
     design_output_count: int = 10,
 ) -> api.DesignSet:
-  """Compares designs based on different design configurations."""
-  design_sets = [
-      run_design(data, config, constraints)
-      for config, constraints in design_requirements
-  ]
+  """Compares designs based on different design configurations.
+
+  Configurations that raise `NoValidCandidatesError` are skipped with a warning
+  so remaining configurations can still be compared. Other exceptions (such as
+  input validation errors) are propagated.
+
+  Args:
+    data: Historical pretest data.
+    design_requirements: `(design_config, constraints)` pairs to evaluate.
+    design_output_count: Maximum number of top designs to return.
+
+  Returns:
+    A `DesignSet` containing the top designs across succeeding configurations,
+    ranked by MDE.
+
+  Raises:
+    NoValidCandidatesError: If every configuration yields no valid design.
+    ValueError: If `design_requirements` is empty or a configuration fails input
+      validation.
+  """
+  design_sets = []
+  failures = []
+  for idx, (config, constraints) in enumerate(design_requirements):
+    try:
+      design_sets.append(run_design(data, config, constraints))
+    except api.NoValidCandidatesError as err:
+      label = f'{config.geo_assignment_rule.name}-{config.methodology.name}'
+      logging.warning(
+          'Config %d (%s) yielded no valid design: %s', idx, label, err
+      )
+      failures.append(f'Config {idx} ({label}): {err}')
+
+  if not design_sets and failures:
+    raise api.NoValidCandidatesError('; '.join(failures))
 
   return concat_design_reports(
       design_sets, design_output_count=design_output_count

@@ -34,6 +34,7 @@ from .api import ExperimentType
 from .api import GeoAssignmentRule
 from .api import GeoGroup
 from .api import Methodology
+from .api import NoValidCandidatesError
 from .api import QualityCheckConfig
 from .api import QualityCheckResult
 from .api import TestType

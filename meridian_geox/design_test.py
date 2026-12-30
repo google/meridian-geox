@@ -1123,6 +1123,202 @@ class DesignTest(parameterized.TestCase):
     self.assertEqual(result.design_metrics.iloc[1]['design_id'], d1_id)
     self.assertEqual(result.design_metrics.iloc[1]['mde'], 0.8)
 
+  def test_compare_designs_skips_no_valid_candidates_error(self):
+    config1 = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5),
+        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+    )
+    config2 = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5),
+        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+    )
+    ds2 = api.DesignSet(
+        designs={
+            'd2': api.Design(
+                designs={
+                    'cell_1': api.PerCellDesign(
+                        treatment_geos={'geo_3'},
+                        minimum_detectable_effect=0.7,
+                        design_implied_cpic=1.43,
+                        p_value=0.5,
+                        budget=1000.0,
+                    )
+                },
+                control_geos={'geo_4'},
+                excluded_geos=set(),
+            )
+        },
+        design_metrics=pd.DataFrame([{
+            'design_id': 'd2',
+            'cell': 'cell_1',
+            'mde': 0.7,
+            'design_methodology': 'STRATIFIED_SAMPLING-TBR',
+        }]),
+    )
+
+    with (
+        mock.patch.object(
+            design,
+            'run_design',
+            side_effect=[api.NoValidCandidatesError('aa failed'), ds2],
+        ) as mock_run,
+        self.assertLogs(level='WARNING') as logs,
+    ):
+      result = design.compare_designs(
+          pd.DataFrame(),
+          [(config1, api.Constraints()), (config2, api.Constraints())],
+      )
+
+    self.assertEqual(mock_run.call_count, 2)
+    self.assertEqual(list(result.designs), ['d2'])
+    self.assertTrue(
+        any(
+            'Config 0 (RANDOM-TBR)' in msg and 'aa failed' in msg
+            for msg in logs.output
+        ),
+        logs.output,
+    )
+
+  def test_compare_designs_all_no_valid_candidates_raises(self):
+    requirements = [
+        (
+            api.DesignConfig(
+                experiment_duration=datetime.timedelta(days=5),
+                geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+            ),
+            api.Constraints(),
+        ),
+        (
+            api.DesignConfig(
+                experiment_duration=datetime.timedelta(days=5),
+                geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+            ),
+            api.Constraints(),
+        ),
+    ]
+    with mock.patch.object(
+        design,
+        'run_design',
+        side_effect=[
+            api.NoValidCandidatesError('r2 failed'),
+            api.NoValidCandidatesError('aa failed'),
+        ],
+    ):
+      with self.assertRaisesRegex(
+          api.NoValidCandidatesError,
+          r'Config 0 \(RANDOM-TBR\): r2 failed; '
+          r'Config 1 \(STRATIFIED_SAMPLING-TBR\): aa failed',
+      ):
+        design.compare_designs(pd.DataFrame(), requirements)
+
+  def test_compare_designs_propagates_other_value_error(self):
+    config = api.DesignConfig(experiment_duration=datetime.timedelta(days=5))
+    with mock.patch.object(
+        design,
+        'run_design',
+        side_effect=ValueError('Data validation failed: bad input'),
+    ) as mock_run:
+      with self.assertRaisesRegex(
+          ValueError, 'Data validation failed: bad input'
+      ) as ctx:
+        design.compare_designs(
+            pd.DataFrame(),
+            [(config, api.Constraints()), (config, api.Constraints())],
+        )
+
+    self.assertIs(type(ctx.exception), ValueError)
+    self.assertEqual(mock_run.call_count, 1)
+
+  def test_compare_designs_empty_requirements_raises_value_error(self):
+    with self.assertRaisesRegex(
+        ValueError, 'No design sets to concatenate.'
+    ) as ctx:
+      design.compare_designs(pd.DataFrame(), [])
+    self.assertIs(type(ctx.exception), ValueError)
+
+  def test_filters_raise_no_valid_candidates_error(self):
+    config = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=5), alpha=0.1, min_r2=0.8
+    )
+
+    def _scored(p_value: float, r2: float) -> design.ScoredCandidates:
+      return design.ScoredCandidates(
+          candidates=jnp.array([[0, 0, 1, 1]]),
+          mde_abs=jnp.array([[1.0]]),
+          mde_pct=jnp.array([[0.1]]),
+          p_values=jnp.array([[p_value]]),
+          r2_scores=jnp.array([[r2]]),
+          observed_conversions=jnp.zeros((1, 1, 5)),
+          counterfactual_conversions=jnp.zeros((1, 1, 5)),
+      )
+
+    with self.assertRaisesRegex(
+        api.NoValidCandidatesError, 'No designs passed the A/A test'
+    ):
+      design._filter_results_by_aa_test(_scored(0.05, 0.9), config)
+    with self.assertRaisesRegex(
+        api.NoValidCandidatesError, 'No designs passed the min R2 check'
+    ):
+      design._filter_results_by_min_r2(_scored(0.5, 0.7), config)
+
+  def test_run_and_compare_designs_no_valid_candidates_error(self):
+    data = pd.DataFrame([
+        {
+            api.DATE: date,
+            api.LOCATION: f'geo_{i}',
+            api.CONVERSIONS: 100.0 + (date.day % 7) * 5.0,
+        }
+        for date, i in itertools.product(
+            pd.date_range(start='2023-01-01', periods=10), range(6)
+        )
+    ])
+    random_config = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=2),
+        geo_assignment_rule=api.GeoAssignmentRule.RANDOM,
+        seed=42,
+    )
+    strat_config = api.DesignConfig(
+        experiment_duration=datetime.timedelta(days=2),
+        geo_assignment_rule=api.GeoAssignmentRule.STRATIFIED_SAMPLING,
+        num_strata=2,
+        n_candidates=5,
+        max_candidate_generation_retries=1,
+        seed=42,
+    )
+    single_candidate = api.Constraints(
+        max_conversions_percent=0.4,
+        included_control_geos={f'geo_{i}' for i in range(2, 6)},
+    )
+    cases = [
+        (random_config, single_candidate, 'At least 2 distinct valid'),
+        (
+            random_config,
+            api.Constraints(max_conversions_percent=0.3),
+            'minimum treatment geos per cell',
+        ),
+        (
+            strat_config,
+            api.Constraints(
+                max_conversions_percent=0.4,
+                included_control_geos={f'geo_{i}' for i in range(1, 6)},
+            ),
+            'Could not find enough valid candidates',
+        ),
+    ]
+    for cfg, constraints, pattern in cases:
+      with self.subTest(pattern=pattern):
+        with self.assertRaisesRegex(api.NoValidCandidatesError, pattern):
+          design.run_design(data, cfg, constraints)
+
+    result = design.compare_designs(
+        data,
+        [
+            (random_config, single_candidate),
+            (random_config, api.Constraints(max_conversions_percent=0.4)),
+        ],
+    )
+    self.assertNotEmpty(result.designs)
+
   @parameterized.named_parameters(
       dict(
           testcase_name='holdback',

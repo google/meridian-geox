@@ -492,11 +492,13 @@ def _distinct_rows(masks: jnp.ndarray) -> jnp.ndarray:
 
 
 def _combine_valid_batches(
-    valid_batches: Sequence[jnp.ndarray], n_designs: int
+    valid_batches: Sequence[jnp.ndarray],
+    n_designs: int,
+    error_cls: type[ValueError] = ValueError,
 ) -> jnp.ndarray:
   """Returns the first `n_designs` distinct rows of the valid batches."""
   if not valid_batches:
-    raise ValueError(
+    raise error_cls(
         'Could not find enough valid candidates satisfying design constraints'
         ' and/or methodology candidate compatibility criteria. Consider'
         ' relaxing constraints.'
@@ -522,6 +524,7 @@ def get_stratified_sampling_candidates(
     key: jax.Array,
     selection_train_spend: Optional[dict[str, jnp.ndarray]] = None,
     methodology: Optional[base.CounterfactualMethodology] = None,
+    error_cls: type[ValueError] = ValueError,
 ) -> jnp.ndarray:
   """Generates distinct stratified sampling candidates subject to constraints.
 
@@ -537,6 +540,8 @@ def get_stratified_sampling_candidates(
     methodology: The counterfactual methodology used to filter incompatible
       candidates. Defaults to the methodology registered for
       `design_config.methodology`.
+    error_cls: Exception class raised when no valid candidate is found. Defaults
+      to `ValueError`.
 
   Returns:
     An int32 mask of treatment geos of shape (n, n_geos), whose
@@ -544,6 +549,10 @@ def get_stratified_sampling_candidates(
     value at index i is 0 if geo i is a control geo, and c in
     {1, ..., cell_count} if geo i is a treatment geo in cell c. The geos are in
     increasing order of name.
+
+  Raises:
+    ValueError: If no candidate satisfies the constraints (raised as
+      `error_cls` when provided).
   """
   if methodology is None:
     methodology = registry.get_methodology(design_config.methodology)
@@ -638,7 +647,9 @@ def get_stratified_sampling_candidates(
       valid_candidates_list.append(valid_batch)
       current_count += len(valid_batch)
 
-  return _combine_valid_batches(valid_candidates_list, n_designs)
+  return _combine_valid_batches(
+      valid_candidates_list, n_designs, error_cls=error_cls
+  )
 
 
 def _ranks_to_cells(
@@ -763,6 +774,7 @@ def get_random_candidates(
     selection_train: jnp.ndarray,
     selection_train_spend: Optional[dict[str, jnp.ndarray]] = None,
     methodology: Optional[base.CounterfactualMethodology] = None,
+    error_cls: type[ValueError] = ValueError,
 ) -> jnp.ndarray:
   """Generates distinct random candidates for experiment design.
 
@@ -776,6 +788,8 @@ def get_random_candidates(
     methodology: The counterfactual methodology used to filter incompatible
       candidates. Defaults to the methodology registered for
       `design_config.methodology`.
+    error_cls: Exception class raised when there are too few geos or no valid
+      candidate is found. Defaults to `ValueError`.
 
   Returns:
     A float32 mask of treatment geos of shape (n, n_geos), whose
@@ -788,7 +802,8 @@ def get_random_candidates(
 
   Raises:
     ValueError: If there are too few geos for 2 treatment geos per cell and 2
-      control geos, or if no candidate satisfies the constraints.
+      control geos, or if no candidate satisfies the constraints (raised as
+      `error_cls` when provided).
   """
   if methodology is None:
     methodology = registry.get_methodology(design_config.methodology)
@@ -827,13 +842,13 @@ def get_random_candidates(
     n_treated = int(n_available)
 
   if 2 * design_config.cell_count > n_treated:
-    raise ValueError(
+    raise error_cls(
         'Not enough geos to satisfy minimum treatment geos per cell constraint.'
     )
 
   # Ensure at least 2 control units.
   if n_geos - n_treated < 2:
-    raise ValueError('Not enough geos.')
+    raise error_cls('Not enough geos.')
 
   # Aggregate conversions per geo.
   geo_conversions = filtered_data.groupby('location')['conversions'].sum()
@@ -858,7 +873,7 @@ def get_random_candidates(
         )
     ]
     if len(candidates) == 0:
-      raise ValueError(
+      raise error_cls(
           'Could not find enough valid candidates satisfying design constraints'
           ' and/or methodology candidate compatibility criteria. Consider'
           ' relaxing constraints.'
@@ -907,4 +922,6 @@ def get_random_candidates(
       valid_candidates_list.append(valid_batch)
       current_count += len(valid_batch)
 
-  return _combine_valid_batches(valid_candidates_list, n_designs)
+  return _combine_valid_batches(
+      valid_candidates_list, n_designs, error_cls=error_cls
+  )
