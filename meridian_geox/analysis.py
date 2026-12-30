@@ -150,9 +150,6 @@ def _get_placebo_masks(
   Returns:
     (N_placebos, N_geos) Placebo masks.
   """
-  # TODO: Forward `methodology` to the candidate generators below
-  # so placebo candidate compatibility checks use the same methodology instance
-  # once cl/1007828737 (which adds the `methodology` argument) is submitted.
   if design_obj.data is None:
     raise ValueError('Design data is required for placebo mask generation.')
 
@@ -177,6 +174,7 @@ def _get_placebo_masks(
             key=key,
             selection_train=processed_placebo_data.selection_train,
             selection_train_spend=processed_placebo_data.selection_train_spend,
+            methodology=methodology,
         )
     )
   elif (
@@ -198,6 +196,7 @@ def _get_placebo_masks(
             ],
             key=key,
             selection_train_spend=processed_placebo_data.selection_train_spend,
+            methodology=methodology,
         )
     )
   else:
@@ -296,6 +295,10 @@ def _prepare_design_config(
   design_config = dataclasses.replace(
       analysis_config.design.design_config,
       n_candidates=analysis_config.n_placebo_candidates,
+      methodology=(
+          analysis_config.methodology
+          or analysis_config.design.design_config.methodology
+      ),
   )
 
   if analysis_config.alpha is None:
