@@ -245,10 +245,10 @@ class CounterfactualMethodology(abc.ABC):
   """Abstract base class for GeoX counterfactual methodologies.
 
   Subclasses implement `_fit_and_predict_single` (and optionally override
-  `check_candidate_compatibility` or `get_r2`). The base class defines the
-  lifecycle interface for out-of-sample R-squared screening, simplified
-  design-aware MDE calculation, and post-experiment studentized placebo
-  inference.
+  `_fit_and_predict_batch`, `check_candidate_compatibility`, or `get_r2`). The
+  base class defines the lifecycle interface for out-of-sample R-squared
+  screening, simplified design-aware MDE calculation, and post-experiment
+  studentized placebo inference.
   """
 
   @abc.abstractmethod
@@ -275,6 +275,39 @@ class CounterfactualMethodology(abc.ABC):
       the treated group.
     """
     raise NotImplementedError()
+
+  def _fit_and_predict_batch(
+      self,
+      data_train: jnp.ndarray,
+      data_eval: jnp.ndarray,
+      treatment_group_masks: jnp.ndarray,
+      control_group_masks: jnp.ndarray,
+  ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    """Fits and predicts counterfactuals for batched design and cell masks.
+
+    Defaults to nested `jax.vmap` over `_fit_and_predict_single`. Overrides must
+    match it per `(design, cell)` slice, handle `B == 0`, `K == 0`, and all-zero
+    masks safely (no hang or `NaN` leak), and be `jax.jit`-compatible because
+    `get_r2` and `_get_mde` call this inside `jax.jit`.
+    `_compute_placebo_effects` calls it outside `jax.jit`, so overrides should
+    apply `jax.jit` internally if needed for performance.
+
+    Args:
+      data_train: (T_train, N_geos) training series.
+      data_eval: (T_eval, N_geos) evaluation series.
+      treatment_group_masks: (B, K, N_geos) binary float32 treated masks.
+      control_group_masks: (B, N_geos) binary float32 shared control masks.
+
+    Returns:
+      (y_train, y_pred_train, y_eval, y_pred_eval) of shapes (B, K, T_train) and
+      (B, K, T_eval).
+    """
+    fit_cells = jax.vmap(
+        self._fit_and_predict_single, in_axes=(None, None, 0, None)
+    )
+    return jax.vmap(fit_cells, in_axes=(None, None, 0, 0))(
+        data_train, data_eval, treatment_group_masks, control_group_masks
+    )
 
   def check_candidate_compatibility(
       self,
@@ -319,32 +352,23 @@ class CounterfactualMethodology(abc.ABC):
       r2_vals: (N_designs, k_cells) Out-of-sample R-squared on validation
         period.
     """
+    treat_masks = (
+        treatment_masks[:, None, :] == cell_ids[None, :, None]
+    ).astype(jnp.float32)
+    control_masks = (treatment_masks == 0.0).astype(jnp.float32)
+    _, _, y_val, y_pred_val = self._fit_and_predict_batch(
+        data_pre, data_val, treat_masks, control_masks
+    )
 
-    def _get_one_r2(mask: jnp.ndarray) -> jnp.ndarray:
-      control_mask = (mask == 0.0).astype(jnp.float32)
-      treat_masks = (mask == cell_ids[:, None]).astype(jnp.float32)
+    mse = jnp.mean(jnp.square(y_val - y_pred_val), axis=2)
+    var_y = jnp.var(y_val, axis=2)
+    safe_var_y = jnp.where(var_y > _VAR_EPS, var_y, 1.0)
+    r2 = jnp.where(var_y > _VAR_EPS, 1.0 - (mse / safe_var_y), 0.0)
 
-      def _get_cell_eval(treat_mask: jnp.ndarray):
-        _, _, y_val, y_pred_val = self._fit_and_predict_single(
-            data_pre, data_val, treat_mask, control_mask
-        )
-        return y_val, y_pred_val
-
-      y_val_by_cell, y_pred_by_cell = jax.vmap(_get_cell_eval)(treat_masks)
-
-      mse_by_cell = jnp.mean(jnp.square(y_val_by_cell - y_pred_by_cell), axis=1)
-      var_y_by_cell = jnp.var(y_val_by_cell, axis=1)
-      safe_var_y = jnp.where(var_y_by_cell > _VAR_EPS, var_y_by_cell, 1.0)
-      r2_by_cell = jnp.where(
-          var_y_by_cell > _VAR_EPS, 1.0 - (mse_by_cell / safe_var_y), 0.0
-      )
-
-      n_control = jnp.sum(control_mask)
-      n_treated_by_cell = jnp.sum(treat_masks, axis=1)
-      is_valid = (n_control > 0) & jnp.all(n_treated_by_cell > 0)
-      return jnp.where(is_valid, r2_by_cell, jnp.nan)
-
-    return jax.vmap(_get_one_r2)(treatment_masks)
+    n_control = jnp.sum(control_masks, axis=1, keepdims=True)
+    n_treated = jnp.sum(treat_masks, axis=2)
+    is_valid = (n_control > 0) & jnp.all(n_treated > 0, axis=1, keepdims=True)
+    return jnp.where(is_valid, r2, jnp.nan)
 
   @functools.partial(jax.jit, static_argnames=('self', 'test_type'))
   def _get_mde(
@@ -357,60 +381,40 @@ class CounterfactualMethodology(abc.ABC):
       test_type: api.TestType = api.TestType.TWO_SIDED,
   ) -> MdeResults:
     """Calculates MDE using simplified design-aware placebo method."""
-
-    def _get_effect(mask: jnp.ndarray, treatment_cell_id: jnp.ndarray):
-      treat_mask = (mask == treatment_cell_id).astype(jnp.float32)
-      control_mask = (mask == 0.0).astype(jnp.float32)
-      y_pre, y_pred_pre, y_val, y_pred = self._fit_and_predict_single(
-          data_pre, data_val, treat_mask, control_mask
-      )
-
-      n_treated = jnp.sum(treat_mask)
-      real_effect = jnp.mean(y_val - y_pred)
-      baseline = jnp.mean(y_val)
-
-      y_full = jnp.concatenate([y_pre, y_val])
-      y_pred_full = jnp.concatenate([y_pred_pre, y_pred])
-
-      return real_effect, baseline, n_treated * y_full, n_treated * y_pred_full
-
-    def _get_mde_and_p_value(effects: jnp.ndarray, baselines: jnp.ndarray):
-      se = jnp.std(effects)
-      mde_abs_val = se * z_score_sum
-
-      mde_abs = jnp.full_like(effects, mde_abs_val)
-      safe_baselines = jnp.where(baselines > _BASELINE_EPS, baselines, 1.0)
-      mde_pct = jnp.where(
-          baselines > _BASELINE_EPS, mde_abs / safe_baselines, jnp.nan
-      )
-
-      z_scores = effects / jnp.maximum(se, _SE_EPS)
-      if test_type == api.TestType.TWO_SIDED:
-        p_value = 2.0 * (1.0 - stats.norm.cdf(jnp.abs(z_scores)))
-      else:
-        p_value = 1.0 - stats.norm.cdf(z_scores)
-      p_value = jnp.where(se > _SE_EPS, p_value, 1.0)
-
-      return mde_abs, mde_pct, p_value
-
-    _get_effect_over_masks = jax.vmap(_get_effect, in_axes=(0, None))
-    effects, baselines, observed, counterfactual = jax.vmap(
-        _get_effect_over_masks,
-        in_axes=(None, 0),
-    )(treatment_masks, cell_ids)
-
-    mde_abs, mde_pct, p_values = jax.vmap(_get_mde_and_p_value, in_axes=(0, 0))(
-        effects, baselines
+    treat_masks = (
+        treatment_masks[:, None, :] == cell_ids[None, :, None]
+    ).astype(jnp.float32)
+    control_masks = (treatment_masks == 0.0).astype(jnp.float32)
+    y_pre, y_pred_pre, y_val, y_pred = self._fit_and_predict_batch(
+        data_pre, data_val, treat_masks, control_masks
     )
 
+    effects = jnp.mean(y_val - y_pred, axis=2)
+    baselines = jnp.mean(y_val, axis=2)
+    n_treated = jnp.sum(treat_masks, axis=2, keepdims=True)
+    observed = n_treated * jnp.concatenate([y_pre, y_val], axis=2)
+    counterfactual = n_treated * jnp.concatenate([y_pred_pre, y_pred], axis=2)
+
+    se = jnp.std(effects, axis=0)
+    mde_abs = jnp.broadcast_to(se * z_score_sum, effects.shape)
+    safe_baselines = jnp.where(baselines > _BASELINE_EPS, baselines, 1.0)
+    mde_pct = jnp.where(
+        baselines > _BASELINE_EPS, mde_abs / safe_baselines, jnp.nan
+    )
+
+    z_scores = effects / jnp.maximum(se, _SE_EPS)
+    if test_type == api.TestType.TWO_SIDED:
+      p_value = 2.0 * (1.0 - stats.norm.cdf(jnp.abs(z_scores)))
+    else:
+      p_value = 1.0 - stats.norm.cdf(z_scores)
+    p_value = jnp.where(se > _SE_EPS, p_value, 1.0)
+
     return MdeResults(
-        mde_abs=jnp.transpose(mde_abs),
-        mde_pct=jnp.transpose(mde_pct),
-        p_value=jnp.transpose(p_values),
-        observed_conversions=jnp.transpose(observed, axes=(1, 0, 2)),
-        counterfactual_conversions=jnp.transpose(
-            counterfactual, axes=(1, 0, 2)
-        ),
+        mde_abs=mde_abs,
+        mde_pct=mde_pct,
+        p_value=p_value,
+        observed_conversions=observed,
+        counterfactual_conversions=counterfactual,
     )
 
   def get_mde(
@@ -447,55 +451,6 @@ class CounterfactualMethodology(abc.ABC):
         test_type,
     )
 
-  def _compute_placebo_effect_from_mask(
-      self,
-      data_pretest: jnp.ndarray,
-      data_pretest_train: jnp.ndarray,
-      data_pretest_val: jnp.ndarray,
-      data_test: jnp.ndarray,
-      mask: jnp.ndarray,
-      p_mask: jnp.ndarray,
-      treatment_cell_id: float,
-  ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
-    """Computes test effect and out-of-sample RMSE for a single placebo mask.
-
-    Args:
-      data_pretest: (T_pre, N_geos) Pre-period data.
-      data_pretest_train: (T_pre_train, N_geos) Training pre-period data.
-      data_pretest_val: (T_pre_val, N_geos) Validation pre-period data.
-      data_test: (T_test, N_geos) Test-period data.
-      mask: (N_geos,) Treatment mask (0.0 for control, positive integer cell ID
-        for treatment).
-      p_mask: (N_geos,) Placebo treatment mask (0.0 for control, positive
-        integer cell ID for placebo treatment).
-      treatment_cell_id: The Cell ID to use for the treated group.
-
-    Returns:
-      Placebo treatment response, Placebo predicted response, Placebo RMSE
-      (out-of-sample), Placebo log RMSE (out-of-sample).
-    """
-    valid_control_mask = ((mask == 0.0) & (p_mask == 0.0)).astype(jnp.float32)
-    p_treatment_mask = (p_mask == treatment_cell_id).astype(jnp.float32)
-
-    # Part 1: Fit on training split to calculate out-of-sample validation RMSE.
-    _, _, py_val, py_pred_val = self._fit_and_predict_single(
-        data_pretest_train,
-        data_pretest_val,
-        p_treatment_mask,
-        valid_control_mask,
-    )
-    p_rmse, p_log_rmse = _compute_validation_rmses(py_val, py_pred_val)
-
-    # Part 2: Fit on combined pretest for the actual test prediction.
-    _, _, py_test, py_pred = self._fit_and_predict_single(
-        data_pretest,
-        data_test,
-        p_treatment_mask,
-        valid_control_mask,
-    )
-
-    return py_test, py_pred, p_rmse, p_log_rmse
-
   def _compute_placebo_effects(
       self,
       data_pretest: jnp.ndarray,
@@ -507,18 +462,30 @@ class CounterfactualMethodology(abc.ABC):
       treatment_cell_id: float,
   ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
     """Computes test effects and validation RMSEs across a batch of placebos."""
-    return jax.vmap(
-        self._compute_placebo_effect_from_mask,
-        in_axes=(None, None, None, None, None, 0, None),
-    )(
-        data_pretest,
+    valid_control_masks = (
+        (mask[None, :] == 0.0) & (placebo_masks == 0.0)
+    ).astype(jnp.float32)
+    p_treatment_masks = (placebo_masks == treatment_cell_id).astype(jnp.float32)
+
+    # Part 1: Fit on training split to calculate out-of-sample validation RMSE.
+    _, _, py_val, py_pred_val = self._fit_and_predict_batch(
         data_pretest_train,
         data_pretest_val,
-        data_test,
-        mask,
-        placebo_masks,
-        treatment_cell_id,
+        p_treatment_masks[:, None, :],
+        valid_control_masks,
     )
+    p_rmse, p_log_rmse = jax.vmap(_compute_validation_rmses)(
+        py_val[:, 0, :], py_pred_val[:, 0, :]
+    )
+
+    # Part 2: Fit on combined pretest for the actual test prediction.
+    _, _, py_test, py_pred = self._fit_and_predict_batch(
+        data_pretest,
+        data_test,
+        p_treatment_masks[:, None, :],
+        valid_control_masks,
+    )
+    return py_test[:, 0, :], py_pred[:, 0, :], p_rmse, p_log_rmse
 
   @functools.partial(jax.jit, static_argnames=('self',))
   def _compute_icpd(

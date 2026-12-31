@@ -44,6 +44,47 @@ class _MeanDiffMethodology(base.CounterfactualMethodology):
     return y_train, y_pred_train, y_eval, y_pred_eval
 
 
+class _BatchOnlyMethodology(base.CounterfactualMethodology):
+  """Methodology verifying scoring dispatches to `_fit_and_predict_batch`."""
+
+  def __init__(self):
+    self.batch_calls: list[tuple[tuple[int, ...], ...]] = []
+
+  def _fit_and_predict_single(
+      self,
+      data_train: jnp.ndarray,
+      data_eval: jnp.ndarray,
+      treatment_group_mask: jnp.ndarray,
+      control_group_mask: jnp.ndarray,
+  ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    del data_train, data_eval, treatment_group_mask, control_group_mask
+    raise AssertionError('Expected _fit_and_predict_batch to be called.')
+
+  def _fit_and_predict_batch(
+      self,
+      data_train: jnp.ndarray,
+      data_eval: jnp.ndarray,
+      treatment_group_masks: jnp.ndarray,
+      control_group_masks: jnp.ndarray,
+  ) -> tuple[jnp.ndarray, jnp.ndarray, jnp.ndarray, jnp.ndarray]:
+    for masks in (treatment_group_masks, control_group_masks):
+      if masks.dtype != jnp.float32:
+        raise AssertionError(f'Expected float32 masks, got {masks.dtype}.')
+    self.batch_calls.append((
+        data_train.shape,
+        data_eval.shape,
+        treatment_group_masks.shape,
+        control_group_masks.shape,
+    ))
+    fit_cells = jax.vmap(
+        _MeanDiffMethodology()._fit_and_predict_single,
+        in_axes=(None, None, 0, None),
+    )
+    return jax.vmap(fit_cells, in_axes=(None, None, 0, 0))(
+        data_train, data_eval, treatment_group_masks, control_group_masks
+    )
+
+
 class BaseMethodologyTest(parameterized.TestCase):
 
   def test_compute_group_mean(self):
@@ -370,9 +411,7 @@ class BaseMethodologyTest(parameterized.TestCase):
         expected,
     )
 
-  def test_compute_placebo_effect_from_mask_excludes_original_treated_geos(
-      self,
-  ):
+  def test_compute_placebo_effects_excludes_original_treated_geos(self):
     methodology = _MeanDiffMethodology()
     # Geo 0: originally treated (mask=1, +1000 offset catches control leak).
     # Geo 1: placebo cell 2 (p_mask=2), train intercept +5, val [0, 164] (clips
@@ -398,22 +437,22 @@ class BaseMethodologyTest(parameterized.TestCase):
     p_mask = jnp.array([0.0, 2.0, 0.0, 0.0, 3.0])
 
     py_test, py_pred, p_rmse, p_log_rmse = (
-        methodology._compute_placebo_effect_from_mask(
+        methodology._compute_placebo_effects(
             data_pretest=data_pretest,
             data_pretest_train=data_pretest_train,
             data_pretest_val=data_pretest_val,
             data_test=data_test,
             mask=mask,
-            p_mask=p_mask,
+            placebo_masks=p_mask[None, :],
             treatment_cell_id=2.0,
         )
     )
     # Val pred [75, 85] vs [0, 164] -> p_rmse = sqrt(5933),
     # p_log_rmse = sqrt(0.5 * (log(0.082/75)^2 + log(164/85)^2)) = 4.84376936.
-    self._assert_allclose(py_test, [106.0, 126.0])
-    self._assert_allclose(py_pred, [96.0, 106.0])
-    self._assert_allclose(p_rmse, np.sqrt(5933.0))
-    self._assert_allclose(p_log_rmse, 4.84376936)
+    self._assert_allclose(py_test[0], [106.0, 126.0])
+    self._assert_allclose(py_pred[0], [96.0, 106.0])
+    self._assert_allclose(p_rmse[0], np.sqrt(5933.0))
+    self._assert_allclose(p_log_rmse[0], 4.84376936)
 
   @parameterized.named_parameters(
       dict(testcase_name='positive_spend', incremental_spend_sign=1.0),
@@ -1055,6 +1094,138 @@ class BaseMethodologyTest(parameterized.TestCase):
     # Cross-cell block is negatively proportional to the within-cell block.
     np.testing.assert_allclose(
         covariance[:2, 2:], -1.5 * covariance[:2, :2], rtol=5e-5, atol=5e-5
+    )
+
+  def test_get_r2_and_get_mde_route_through_fit_and_predict_batch(self):
+    # 3 designs x 2 cells (N_designs != k_cells) to catch axis swaps.
+    data_pre = jnp.array([[10.0, 12.0, 20.0, 10.0], [20.0, 22.0, 30.0, 20.0]])
+    data_val = jnp.array([[30.0, 33.0, 40.0, 30.0], [50.0, 53.0, 62.0, 50.0]])
+    masks = jnp.array([
+        [1.0, 0.0, 2.0, 0.0],
+        [0.0, 1.0, 2.0, 0.0],
+        [1.0, 1.0, 2.0, 0.0],
+    ])
+    cell_ids = jnp.array([1.0, 2.0])
+    ref = _MeanDiffMethodology()
+
+    r2_method = _BatchOnlyMethodology()
+    r2 = r2_method.get_r2(data_pre, data_val, masks, cell_ids)
+    self.assertEqual(r2.shape, (3, 2))
+    self._assert_allclose(r2, ref.get_r2(data_pre, data_val, masks, cell_ids))
+    self.assertEqual(
+        r2_method.batch_calls, [((2, 4), (2, 4), (3, 2, 4), (3, 4))]
+    )
+
+    mde_method = _BatchOnlyMethodology()
+    mde = mde_method.get_mde(
+        data_pre, data_val, masks, z_score_sum=1.96, cell_ids=cell_ids
+    )
+    ref_mde = ref.get_mde(
+        data_pre, data_val, masks, z_score_sum=1.96, cell_ids=cell_ids
+    )
+    self.assertEqual(mde.mde_abs.shape, (3, 2))
+    self.assertEqual(mde.mde_pct.shape, (3, 2))
+    self.assertEqual(mde.p_value.shape, (3, 2))
+    self.assertEqual(mde.observed_conversions.shape, (3, 2, 4))
+    self.assertEqual(mde.counterfactual_conversions.shape, (3, 2, 4))
+    self._assert_allclose(mde.mde_abs, ref_mde.mde_abs)
+    self._assert_allclose(mde.mde_pct, ref_mde.mde_pct)
+    self._assert_allclose(mde.p_value, ref_mde.p_value)
+    self._assert_allclose(
+        mde.observed_conversions, ref_mde.observed_conversions
+    )
+    self._assert_allclose(
+        mde.counterfactual_conversions, ref_mde.counterfactual_conversions
+    )
+    self.assertEqual(
+        mde_method.batch_calls, [((2, 4), (2, 4), (3, 2, 4), (3, 4))]
+    )
+
+  def test_compute_placebo_effects_routes_through_fit_and_predict_batch(self):
+    # Geo 0 is originally treated (mask=1, +1000) and must stay excluded from
+    # placebo controls; row 0 uses controls {2, 3} while rows 1-2 use {3}.
+    p_train = jnp.array([
+        [1000.0, 10.0, 15.0, 10.0],
+        [1000.0, 20.0, 25.0, 20.0],
+    ])
+    p_val = jnp.array([
+        [1000.0, 30.0, 35.0, 30.0],
+        [1000.0, 44.0, 45.0, 40.0],
+    ])
+    p_test = jnp.array([[1000.0, 55.0, 58.0, 50.0]])
+    placebo_method = _BatchOnlyMethodology()
+    py_test, py_pred, p_rmse, p_log_rmse = (
+        placebo_method._compute_placebo_effects(
+            data_pretest=jnp.concatenate([p_train, p_val], axis=0),
+            data_pretest_train=p_train,
+            data_pretest_val=p_val,
+            data_test=p_test,
+            mask=jnp.array([1.0, 0.0, 0.0, 0.0]),
+            placebo_masks=jnp.array([
+                [0.0, 1.0, 0.0, 0.0],
+                [0.0, 2.0, 1.0, 0.0],
+                [0.0, 1.0, 1.0, 0.0],
+            ]),
+            treatment_cell_id=1.0,
+        )
+    )
+    self.assertEqual(py_test.shape, (3, 1))
+    self.assertEqual(py_pred.shape, (3, 1))
+    self.assertEqual(p_rmse.shape, (3,))
+    self.assertEqual(p_log_rmse.shape, (3,))
+    self._assert_allclose(py_test, [[55.0], [58.0], [56.5]])
+    self._assert_allclose(py_pred, [[52.5], [55.0], [53.0]])
+    self._assert_allclose(p_rmse, [np.sqrt(8.0), 0.0, np.sqrt(2.0)])
+    self._assert_allclose(
+        p_log_rmse,
+        [
+            np.sqrt(0.5) * np.log(44.0 / 40.0),
+            0.0,
+            np.sqrt(0.5) * np.log(44.5 / 42.5),
+        ],
+    )
+    self.assertEqual(
+        placebo_method.batch_calls,
+        [
+            ((2, 4), (2, 4), (3, 1, 4), (3, 4)),
+            ((4, 4), (1, 4), (3, 1, 4), (3, 4)),
+        ],
+    )
+
+  def test_get_r2_multicell_empty_cell_and_empty_batch(self):
+    methodology = _MeanDiffMethodology()
+    data_pre = jnp.array([[10.0, 20.0, 30.0], [20.0, 30.0, 40.0]])
+    data_val = jnp.array([[30.0, 40.0, 50.0], [50.0, 60.0, 70.0]])
+    cell_ids = jnp.array([1.0, 2.0])
+
+    masks = jnp.array([
+        [1.0, 2.0, 0.0],  # valid in both cells
+        [1.0, 0.0, 0.0],  # missing cell 2 -> entire row is NaN
+    ])
+    r2 = methodology.get_r2(data_pre, data_val, masks, cell_ids)
+    self._assert_allclose(r2, [[1.0, 1.0], [np.nan, np.nan]])
+
+    empty_masks = jnp.empty((0, 3), dtype=jnp.float32)
+    self.assertEqual(
+        methodology.get_r2(data_pre, data_val, empty_masks, cell_ids).shape,
+        (0, 2),
+    )
+    empty_mde = methodology.get_mde(
+        data_pre, data_val, empty_masks, z_score_sum=1.96, cell_ids=cell_ids
+    )
+    self.assertEqual(empty_mde.mde_abs.shape, (0, 2))
+    self.assertEqual(empty_mde.observed_conversions.shape, (0, 2, 4))
+    empty_placebo = methodology._compute_placebo_effects(
+        data_pretest=jnp.concatenate([data_pre, data_val], axis=0),
+        data_pretest_train=data_pre,
+        data_pretest_val=data_val,
+        data_test=jnp.ones((3, 3)),
+        mask=masks[0],
+        placebo_masks=empty_masks,
+        treatment_cell_id=1.0,
+    )
+    self.assertEqual(
+        [arr.shape for arr in empty_placebo], [(0, 3), (0, 3), (0,), (0,)]
     )
 
 
